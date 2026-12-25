@@ -66,6 +66,10 @@ export interface EpisodeCard {
 const QUERY_ROW_LIMIT = 50;
 const FORBIDDEN_SQL =
   /\b(insert|update|delete|drop|alter|create|attach|detach|vacuum|reindex|pragma|begin|commit|rollback|savepoint|release|grant|revoke|analyze)\b/i;
+// Table-valued pragma functions (`pragma_table_list`, `pragma_table_info`, …)
+// are SELECT-shaped, so the bare-word guard above cannot see them (`_` is a
+// word character); block the whole pragma_* family explicitly.
+const PRAGMA_FUNCTION_SQL = /\bpragma_\w*/i;
 const REPLACE_INTO_SQL = /\breplace\s+into\b/i;
 
 export function memoryEpisodes(ctx: MemoryToolContext, input: ListEpisodesInput = {}): EpisodeCard[] {
@@ -162,7 +166,16 @@ export function assertReadOnlySql(sql: string): string {
   if (stripped.length === 0) throw new Error("SQL is empty");
   if (stripped.includes(";")) throw new Error("Only a single SQL statement is allowed");
   if (!/^(select|with)\b/i.test(stripped)) throw new Error("Only SELECT or WITH … SELECT is allowed");
-  if (FORBIDDEN_SQL.test(stripped)) throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  if (FORBIDDEN_SQL.test(stripped)) {
+    throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  }
+  // Quoted pragma functions (`"pragma_table_list"`, `[pragma_…]`, `` `pragma_…` ``)
+  // would be invisible to the stripped scan, which blanks identifier contents;
+  // the guard scan preserves them while still blanking string literals, so
+  // `"pragma_…"` as a table is rejected but `'pragma_…'` as data is allowed.
+  if (PRAGMA_FUNCTION_SQL.test(sqlForGuardScan(sql))) {
+    throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  }
   if (REPLACE_INTO_SQL.test(stripped)) throw new Error("REPLACE INTO is rejected");
   if (/\binto\b/i.test(stripped) && !/\binsert\b/i.test(stripped)) {
     // SELECT … INTO is not valid read-only usage here.
@@ -272,11 +285,21 @@ function sqlForGuardScan(sql: string): string {
     } else if (ch === '"' || ch === "`" || ch === "[") {
       const close = ch === "[" ? "]" : ch;
       i += 1;
-      while (i < sql.length && sql[i] !== close) {
+      while (i < sql.length) {
+        if (sql[i] === close) {
+          // A doubled quote/backtick is an escaped quote inside the identifier,
+          // not its end; bracket identifiers have no escape (first `]` closes).
+          if (close !== "]" && sql[i + 1] === close) {
+            out += close;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
         out += sql[i];
         i += 1;
       }
-      i += 1;
       out += " ";
     } else {
       out += ch;

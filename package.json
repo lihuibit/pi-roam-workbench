@@ -26,8 +26,8 @@
     }
   },
   "scripts": {
-    "check": "tsc --noEmit -p packages/memory-core/tsconfig.json",
-    "test": "node --test packages/memory-core/test/*.test.ts"
+    "check": "tsc --noEmit -p packages/memory-core/tsconfig.json && tsc --noEmit -p plugins/workbench/tsconfig.json",
+    "test": "node --test packages/memory-core/test/*.test.ts plugins/workbench/test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

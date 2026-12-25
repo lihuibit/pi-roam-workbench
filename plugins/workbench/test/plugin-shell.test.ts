@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { messages } from "../messages.ts";
+import { workbenchPlugin } from "../plugin.ts";
+import serverFacet from "../server.ts";
+import workerFacet from "../worker.ts";
+
+const pluginDir = fileURLToPath(new URL("../", import.meta.url));
+
+describe("pi-roam 1.11.0 plugin shell", () => {
+  it("plugin.json matches the manifest schema fields, with no entrypoint fields", () => {
+    const manifest = JSON.parse(readFileSync(`${pluginDir}plugin.json`, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(manifest).sort(), [
+      "$schema",
+      "description",
+      "icon",
+      "name",
+      "requires",
+      "title",
+      "version",
+    ]);
+    assert.equal(manifest.$schema, "https://pi.dev/schemas/pi-roam-plugin.schema.json");
+    assert.equal(manifest.name, "lihui.workbench");
+    assert.equal(manifest.version, "0.1.0");
+    assert.equal(manifest.title, "Workbench");
+    assert.equal(manifest.icon, "smart_toy");
+    assert.deepEqual(manifest.requires, ["pi.sessions"]);
+    assert.equal(typeof manifest.description, "string");
+    assert.ok((manifest.description as string).length > 0);
+  });
+
+  it("plugin.ts maker names every declaration under the plugin name", () => {
+    assert.equal(workbenchPlugin.name, "lihui.workbench");
+    assert.equal(workbenchPlugin.id("counter"), "lihui.workbench.counter");
+  });
+
+  it("server and worker facets are defineFacet setups; web.tsx is a JSX-free skeleton", () => {
+    for (const facet of [serverFacet, workerFacet]) {
+      assert.equal(typeof facet.setup, "function");
+      facet.setup({ serve: () => {} }, { contribute: () => {} });
+    }
+    const web = readFileSync(`${pluginDir}web.tsx`, "utf8");
+    assert.match(web, /export default defineFacet\(/);
+    assert.ok(!web.includes("react"), "web.tsx must not import React");
+    assert.ok(!/<[A-Z]/.test(web), "web.tsx skeleton carries no JSX components yet");
+    assert.equal(messages.en.title, "Workbench");
+  });
+
+  it("declares zero external runtime dependencies", () => {
+    const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
+    assert.equal(pkg.dependencies, undefined);
+    assert.deepEqual(pkg.peerDependencies, { "@earendil-works/pi-roam": "^1.11.0" });
+    const dev = (pkg.devDependencies ?? {}) as Record<string, string>;
+    assert.ok(!("react" in dev) && !("@earendil-works/pi-roam" in dev));
+    assert.equal(pkg.type, "module");
+  });
+});
