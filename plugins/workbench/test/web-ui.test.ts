@@ -94,7 +94,9 @@ function textOf(node: unknown): string {
 }
 
 function env(overrides: Partial<UiEnv> = {}): UiEnv {
-  return { h: descriptorElementFactory satisfies ElementFactory, ...overrides };
+  // These presentational suites assert the Chinese catalog verbatim;
+  // the locale is explicit here (production detects the browser's).
+  return { h: descriptorElementFactory satisfies ElementFactory, locale: "zh", ...overrides };
 }
 
 function registrationDeps(overrides: Partial<Parameters<typeof registerWorkbenchWeb>[1]> = {}) {
@@ -417,7 +419,7 @@ describe("Bot session header", () => {
   });
 
   it("unknown usage and a queued rollover are shown honestly", () => {
-    const model = botHeaderModel(headerFixture({ contextTokens: null, usableTokens: null, percent: null, pendingRollover: true }));
+    const model = botHeaderModel(headerFixture({ contextTokens: null, usableTokens: null, percent: null, pendingRollover: true }), "zh");
     assert.equal(model.visible, true);
     assert.match(model.usageLabel, /上下文未知|context unknown/);
     const tree = BotSessionHeader(
@@ -575,16 +577,16 @@ describe("creation form model: slug, auto-ID, validation, bridge input", () => {
       botName: "Planner Bot",
       model: "",
     };
-    assert.equal(validateCreateWorkspaceBotForm(valid), null);
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceName: " " }), "请填写工作区名称");
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "" }), "请填写工作区目录");
-    assert.match(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "relative/path" }) ?? "", /绝对路径/);
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceId: "" }), "请填写工作区 ID");
-    assert.match(validateCreateWorkspaceBotForm({ ...valid, workspaceId: "Bad ID" }) ?? "", /工作区 ID/);
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, botName: "" }), "请填写 Bot 名称");
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, botId: " " }), "请填写 Bot ID");
-    assert.match(validateCreateWorkspaceBotForm({ ...valid, botId: "-bad" }) ?? "", /Bot ID/);
-    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "~/proj" }), null);
+    assert.equal(validateCreateWorkspaceBotForm(valid, "zh"), null);
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceName: " " }, "zh"), "请填写工作区名称");
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "" }, "zh"), "请填写工作区目录");
+    assert.match(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "relative/path" }, "zh") ?? "", /绝对路径/);
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceId: "" }, "zh"), "请填写工作区 ID");
+    assert.match(validateCreateWorkspaceBotForm({ ...valid, workspaceId: "Bad ID" }, "zh") ?? "", /工作区 ID/);
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, botName: "" }, "zh"), "请填写 Bot 名称");
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, botId: " " }, "zh"), "请填写 Bot ID");
+    assert.match(validateCreateWorkspaceBotForm({ ...valid, botId: "-bad" }, "zh") ?? "", /Bot ID/);
+    assert.equal(validateCreateWorkspaceBotForm({ ...valid, workspaceDir: "~/proj" }, "zh"), null);
   });
 
   it("builds the bridge input (trimmed, empty model omitted, model kept)", () => {

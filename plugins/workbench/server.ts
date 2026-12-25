@@ -26,6 +26,8 @@
 // (`requestId = "result:" + exec_id`, `delivered` flipped only after
 // the send succeeds). `cancelled` is a lock reconciliation never breaks.
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readdirSync, rmdirSync } from "node:fs";
 import {
   MAX_COGNITION_HISTORY,
   openMemory,
@@ -136,8 +138,15 @@ export const MAX_HISTORY_SHOWN = MAX_COGNITION_HISTORY;
 export interface WorkbenchServerOptions {
   /** Defaults to `~/.config/pi/workbench/` (see `WorkbenchStore`). */
   dataDir?: string;
-  /** Host session creation; required only to create a not-yet-bound Bot session. */
-  sessionHost?: SessionHost;
+  /**
+   * Host session creation; required only to create a not-yet-bound Bot
+   * session. Either a fixed host (direct construction; its lifetime is
+   * the caller's) or a supplier read at every use — the production
+   * facet passes a supplier returning the currently ALIVE Served
+   * instance's per-instance host, never a host captured from the first
+   * instance (its `PartSelf` handles are released on unmount).
+   */
+  sessionHost?: SessionHost | (() => SessionHost | undefined);
   /**
    * When set (> 0), the delegation reconciler timer starts with the
    * server and stops on `close()`/`dispose()` — the production default
@@ -281,6 +290,37 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Per-call `SessionHost` carried through the async context of one RPC:
+ * every Served instance wraps its dispatch in ITS OWN host (built from
+ * that instance's `PartSelf`), so a call always uses the currently
+ * alive instance's handles — never a host cached from an instance that
+ * has since unmounted (its handles then throw "released").
+ */
+const sessionHostContext = new AsyncLocalStorage<SessionHost>();
+
+/**
+ * Remove a layer directory only when it still holds nothing (the
+ * rollback of a just-created, never-used Bot/workspace layer).
+ * Best-effort: any content or filesystem error leaves the tree intact.
+ */
+function removeDirIfEmpty(dir: string): void {
+  try {
+    if (readdirSync(dir).length === 0) rmdirSync(dir);
+  } catch {
+    // Absent or non-empty: keep it.
+  }
+}
+
+/** Whether a host is usable right now; a throwing/absent probe means alive (static hosts). */
+function sessionHostIsAlive(host: SessionHost): boolean {
+  try {
+    return host.isAlive?.() !== false;
+  } catch {
+    return false;
+  }
+}
+
 export class WorkbenchServer implements WorkbenchBridge {
   readonly store: WorkbenchStore;
   /** Startup recovery disabling auto-compaction on persisted Bot sessions. */
@@ -289,7 +329,14 @@ export class WorkbenchServer implements WorkbenchBridge {
   lastIdleSweepError: Error | null = null;
   /** Last reconciliation failure, when it is not thrown to a caller. */
   lastReconcileError: Error | null = null;
-  private readonly sessionHost: SessionHost | undefined;
+  private readonly sessionHostOption: SessionHost | (() => SessionHost | undefined) | undefined;
+  /**
+   * Per-instance hosts registered by Served-instance factories
+   * (newest last). Only pure server state is shared across instances;
+   * chord handles bound to one instance's `PartSelf` never outlive
+   * that instance in a cache — dead entries are pruned on resolution.
+   */
+  private readonly activeSessionHosts = new Set<SessionHost>();
   private readonly stewardModelCallback: StewardModelCallback | undefined;
   private readonly contextUsage: BotContextUsageSource | undefined;
   private readonly listIdleBots: WorkbenchServerOptions["listIdleBots"];
@@ -315,7 +362,7 @@ export class WorkbenchServer implements WorkbenchBridge {
 
   constructor(options: WorkbenchServerOptions = {}) {
     this.store = new WorkbenchStore(options.dataDir !== undefined ? { dataDir: options.dataDir } : {});
-    this.sessionHost = options.sessionHost;
+    this.sessionHostOption = options.sessionHost;
     this.stewardModelCallback = options.stewardModelCallback;
     this.contextUsage = options.contextUsage;
     this.listIdleBots = options.listIdleBots;
@@ -329,8 +376,14 @@ export class WorkbenchServer implements WorkbenchBridge {
     // that already has a bound session, so the setting survives restarts,
     // and run delegation crash recovery (creating/running/undelivered
     // rows from before the crash are resumed and delivered once).
-    // Failures are isolated per Bot inside the recovery summary.
-    this.startupRecovery = this.recoverBotSessionsOnStartup();
+    // Failures are isolated per Bot inside the recovery summary. The
+    // sweep starts on a microtask, not synchronously: the production
+    // facet constructs this shared server and synchronously registers
+    // the first Served instance's per-instance session host right
+    // after construction, and recovery must resolve THAT host (an
+    // alive `PartSelf`'s), never a headless snapshot from before
+    // registration.
+    this.startupRecovery = Promise.resolve().then(() => this.recoverBotSessionsOnStartup());
     this.startupRecovery.catch(() => {});
     // Production servers pass an interval and reconcile on a timer for
     // their whole lifetime (a finished execution session must reach
@@ -341,9 +394,79 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
   }
 
+  /**
+   * Register one Served instance's per-instance session host (built
+   * from that instance's `PartSelf` handles). Returns the unregister
+   * function; background work (reconciler/idle sweep) resolves the
+   * newest still-alive registered host, so it never touches a
+   * released instance's handles. Dead hosts are pruned on resolution
+   * (chord gives no reliable dispose notification to prune eagerly).
+   */
+  registerSessionHost(host: SessionHost): () => void {
+    this.activeSessionHosts.add(host);
+    this.pruneDeadSessionHosts();
+    return () => {
+      this.activeSessionHosts.delete(host);
+    };
+  }
+
+  /** Drop registered hosts whose `PartSelf` liveness probe reports released. */
+  private pruneDeadSessionHosts(): void {
+    for (const host of this.activeSessionHosts) {
+      if (!sessionHostIsAlive(host)) this.activeSessionHosts.delete(host);
+    }
+  }
+
+  /**
+   * The host for the current call, by precedence: the per-call host of
+   * the dispatching Served instance (async context), then the newest
+   * alive registered per-instance host (background timers), then the
+   * configured supplier/fixed host. A released instance's host is
+   * never returned when any alive alternative exists.
+   */
+  resolveSessionHost(): SessionHost | undefined {
+    const perCall = sessionHostContext.getStore();
+    if (perCall && sessionHostIsAlive(perCall)) return perCall;
+    const registered = [...this.activeSessionHosts].reverse();
+    for (const host of registered) {
+      if (sessionHostIsAlive(host)) return host;
+      this.activeSessionHosts.delete(host);
+    }
+    const option = this.sessionHostOption;
+    if (typeof option === "function") {
+      try {
+        const supplied = (option as () => SessionHost | undefined)();
+        if (supplied && sessionHostIsAlive(supplied)) return supplied;
+      } catch {
+        // A throwing supplier (released instance) falls through to none.
+      }
+      return undefined;
+    }
+    if (option && sessionHostIsAlive(option)) return option;
+    return undefined;
+  }
+
+  /** The currently resolvable session host (diagnostics/tests); same rules as call-time resolution. */
+  currentSessionHost(): SessionHost | undefined {
+    return this.resolveSessionHost();
+  }
+
+  /**
+   * Run `run` with `host` as this call's session host (the bridge/UI
+   * dispatchers wrap every RPC of their Served instance like this).
+   * The host reaches every nested server step — session creation,
+   * compaction disabling, delegation dispatch/delivery — through the
+   * async context, while background timers outside any call resolve
+   * an alive registered host instead.
+   */
+  async runWithSessionHost<T>(host: SessionHost, run: () => Promise<T> | T): Promise<T> {
+    return sessionHostContext.run(host, run);
+  }
+
   close(): void {
     this.stopIdleSweep();
     this.stopDelegationReconciler();
+    this.activeSessionHosts.clear();
     this.delegationObservedWorking.clear();
     this.delegationDispatchedAt.clear();
     for (const memory of this.memories.values()) {
@@ -370,7 +493,10 @@ export class WorkbenchServer implements WorkbenchBridge {
    * session agent is told `setCompaction({ enabled: false })` for the
    * bound conversation.
    */
-  ensureBotSession(botId: string): Promise<BotRecord> {
+  ensureBotSession(botId: string, sessionHost?: SessionHost): Promise<BotRecord> {
+    if (sessionHost) {
+      return this.runWithSessionHost(sessionHost, () => this.ensureBotSession(botId));
+    }
     const bot = this.store.getBot(botId);
     if (!bot) return Promise.reject(new Error(`Unknown bot: ${botId}`));
     if (bot.sessionId !== null) {
@@ -405,8 +531,9 @@ export class WorkbenchServer implements WorkbenchBridge {
       if (bot.sessionId === null) continue;
       try {
         this.memoryFor(bot.botId);
-        const agent = this.sessionHost?.sessionAgent?.(bot.sessionId);
-        const conversation = this.sessionHost?.primaryConversationKey?.(bot.sessionId);
+        const sessionHost = this.resolveSessionHost();
+        const agent = sessionHost?.sessionAgent?.(bot.sessionId);
+        const conversation = sessionHost?.primaryConversationKey?.(bot.sessionId);
         if (!agent || conversation === undefined) {
           result.missing.push(bot.botId);
           continue;
@@ -866,7 +993,7 @@ export class WorkbenchServer implements WorkbenchBridge {
     let error: string | null = null;
     if (cancelled.exec_session !== null) {
       try {
-        const control = this.sessionHost?.sessionControl?.(cancelled.exec_session);
+        const control = this.resolveSessionHost()?.sessionControl?.(cancelled.exec_session);
         if (!control) throw new Error(`No session control for execution session: ${cancelled.exec_session}`);
         await control.stop();
       } catch (stopError) {
@@ -1014,17 +1141,100 @@ export class WorkbenchServer implements WorkbenchBridge {
    * workspace (reusing it when already registered) and its Bot, then
    * create/bind the Bot's long-lived session exactly once.
    */
-  async createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView> {
+  async createWorkspaceBot(
+    input: CreateWorkspaceBotInput,
+    sessionHost?: SessionHost,
+  ): Promise<WorkbenchBotView> {
+    if (sessionHost) {
+      return this.runWithSessionHost(sessionHost, () => this.createWorkspaceBot(input));
+    }
     if (!input || typeof input !== "object" || !input.workspace || !input.bot) {
       throw new TypeError("createWorkspaceBot requires { workspace, bot }");
     }
     const workspaceId = input.workspace.workspaceId;
-    if (!this.store.getWorkspace(workspaceId)) {
-      this.store.registerWorkspace(input.workspace);
+    const workspaceCreated = this.store.getWorkspace(workspaceId) === undefined;
+    let botCreated = false;
+    try {
+      if (workspaceCreated) {
+        this.store.registerWorkspace(input.workspace);
+      }
+      this.store.registerBot({ ...input.bot, workspaceId });
+      botCreated = true;
+      const bot = await this.ensureBotSession(input.bot.botId);
+      return this.workbenchBotView(bot);
+    } catch (error) {
+      // Roll back rows created by THIS call before rethrowing, so a
+      // retry with the same ids can succeed instead of dying on
+      // "Bot already registered" with a permanently unbound Bot.
+      if (botCreated || workspaceCreated) {
+        this.rollbackCreatedBot(input.bot.botId, workspaceCreated ? workspaceId : null, botCreated);
+      }
+      throw error;
     }
-    this.store.registerBot({ ...input.bot, workspaceId });
-    const bot = await this.ensureBotSession(input.bot.botId);
+  }
+
+  /**
+   * The UI bridge's session retry, as a sidebar view: create/bind the
+   * Bot's session (the same idempotent `ensureBotSession`) and return
+   * its refreshed view so the rail can open the newly bound session.
+   */
+  async ensureBotSessionView(botId: string, sessionHost?: SessionHost): Promise<WorkbenchBotView> {
+    const bot = await this.ensureBotSession(botId, sessionHost);
     return this.workbenchBotView(bot);
+  }
+
+  /**
+   * Undo a failed `createWorkspaceBot`'s registrations. The newly
+   * inserted Bot row is removed only while it is still UNBOUND
+   * (`sessionId === null` — session creation never succeeded, so no
+   * Pi Roam session is orphaned and a same-id retry starts clean);
+   * a Bot whose session WAS bound before a later step failed (e.g.
+   * disabling auto-compaction) keeps its row, so the rail's clickable
+   * retry can finish initialization against the same bound session
+   * instead of creating a duplicate. A Bot row that pre-existed this
+   * call is never touched. The workspace row created by this call is
+   * removed when no Bots remain bound to it, and freshly created
+   * still-empty layer directories are removed best-effort. Rollback
+   * failures never mask the original error.
+   */
+  private rollbackCreatedBot(botId: string, createdWorkspaceId: string | null, botCreated: boolean): void {
+    try {
+      if (botCreated) {
+        const current = this.store.getBot(botId);
+        if (current && current.sessionId !== null) return;
+        if (current) {
+          this.evictBotRuntime(botId);
+          this.store.removeBot(botId);
+          removeDirIfEmpty(this.store.botDir(botId));
+        }
+      }
+      if (createdWorkspaceId !== null) {
+        const remaining = this.store.listBots().filter((bot) => bot.workspaceId === createdWorkspaceId);
+        if (remaining.length === 0) {
+          this.store.removeWorkspace(createdWorkspaceId);
+          removeDirIfEmpty(this.store.workspaceDir(createdWorkspaceId));
+        }
+      }
+    } catch {
+      // Best effort: the original creation error is what the caller sees.
+    }
+  }
+
+  /** Close and forget one Bot's cached in-process memory/steward (rollback path). */
+  private evictBotRuntime(botId: string): void {
+    const memory = this.memories.get(botId);
+    if (memory) {
+      try {
+        memory.close();
+      } catch {
+        // already closed
+      }
+      this.memories.delete(botId);
+    }
+    for (const key of [...this.stewards.keys()]) {
+      if (key === botId || key.startsWith(`${botId}\0`)) this.stewards.delete(key);
+    }
+    this.pendingSessions.delete(botId);
   }
 
   /**
@@ -1141,7 +1351,7 @@ export class WorkbenchServer implements WorkbenchBridge {
 
       if (current.status === "running") {
         if (current.exec_session === null) return outcome("unchanged", "running delegation has no execution session");
-        const control = this.sessionHost?.sessionControl?.(current.exec_session);
+        const control = this.resolveSessionHost()?.sessionControl?.(current.exec_session);
         if (!control) {
           const error = `No session control for execution session: ${current.exec_session}`;
           this.delegationErrors.set(current.exec_id, error);
@@ -1316,7 +1526,7 @@ export class WorkbenchServer implements WorkbenchBridge {
   /** Stop a just-created session whose delegation was cancelled mid-make (best effort). */
   private async stopSessionQuietly(sessionId: string): Promise<void> {
     try {
-      await this.sessionHost?.sessionControl?.(sessionId)?.stop();
+      await this.resolveSessionHost()?.sessionControl?.(sessionId)?.stop();
     } catch {
       // Best effort: the row is already locked cancelled either way.
     }
@@ -1329,7 +1539,8 @@ export class WorkbenchServer implements WorkbenchBridge {
         return null;
       }
       if (current.exec_session === null) {
-        if (!this.sessionHost) {
+        const sessionHost = this.resolveSessionHost();
+        if (!sessionHost) {
           throw new Error("No session host configured; cannot create an execution session");
         }
         const bot = this.store.getBot(current.bot_id);
@@ -1341,14 +1552,14 @@ export class WorkbenchServer implements WorkbenchBridge {
         // of creating a duplicate orphan.
         const execName = `workbench-exec-${current.exec_id}`;
         let execSession: string | undefined;
-        if (this.sessionHost.findSessionByName) {
+        if (sessionHost.findSessionByName) {
           // Member call on the session host (`this` = sessionHost):
           // never detach `findSessionByName` into a bare variable.
-          execSession = (await this.sessionHost.findSessionByName(execName)) || undefined;
+          execSession = (await sessionHost.findSessionByName(execName)) || undefined;
         }
         if (execSession === undefined) {
           const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
-          const made = await this.sessionHost.makeWorkspace({
+          const made = await sessionHost.makeWorkspace({
             name: execName,
             model,
             location: workspace.dir,
@@ -1374,7 +1585,7 @@ export class WorkbenchServer implements WorkbenchBridge {
         }
         if (current.exec_session === null) return null;
       }
-      const control = this.sessionHost?.sessionControl?.(current.exec_session);
+      const control = this.resolveSessionHost()?.sessionControl?.(current.exec_session);
       if (!control) throw new Error(`No session control for execution session: ${current.exec_session}`);
       const briefEvent = memory.getEvent(current.brief_event);
       if (!briefEvent) throw new Error(`Missing brief event [#e${current.brief_event}] for delegation: ${current.exec_id}`);
@@ -1419,7 +1630,7 @@ export class WorkbenchServer implements WorkbenchBridge {
     try {
       if (delegation.status === "cancelled" || delegation.delivered === 1) return null;
       this.ensureDelegationEpisode(memory, delegation);
-      const control = this.sessionHost?.sessionControl?.(delegation.bot_session);
+      const control = this.resolveSessionHost()?.sessionControl?.(delegation.bot_session);
       if (!control) throw new Error(`No session control for bot session: ${delegation.bot_session}`);
       await control.send({
         text: this.deliveryText(memory, delegation),
@@ -1535,12 +1746,13 @@ export class WorkbenchServer implements WorkbenchBridge {
   // -- internals -------------------------------------------------------------
 
   private async createBotSession(bot: BotRecord): Promise<BotRecord> {
-    if (!this.sessionHost) {
+    const sessionHost = this.resolveSessionHost();
+    if (!sessionHost) {
       throw new Error(`No session host configured; cannot create a session for bot: ${bot.botId}`);
     }
     const workspace = this.store.getWorkspace(bot.workspaceId);
     if (!workspace) throw new Error(`Unknown workspace: ${bot.workspaceId}`);
-    const made = await this.sessionHost.makeWorkspace({
+    const made = await sessionHost.makeWorkspace({
       name: bot.name,
       model: bot.mainModel,
       location: workspace.dir,
@@ -1563,9 +1775,10 @@ export class WorkbenchServer implements WorkbenchBridge {
    * host has no agent or cannot name the primary conversation.
    */
   private async disableAutoCompaction(sessionId: string): Promise<boolean> {
-    const agent = this.sessionHost?.sessionAgent?.(sessionId);
+    const sessionHost = this.resolveSessionHost();
+    const agent = sessionHost?.sessionAgent?.(sessionId);
     if (!agent) return false;
-    const conversation = this.sessionHost?.primaryConversationKey?.(sessionId);
+    const conversation = sessionHost?.primaryConversationKey?.(sessionId);
     if (conversation === undefined) return false;
     await agent.setCompaction({ conversation, compaction: { enabled: false } });
     return true;
@@ -1690,46 +1903,83 @@ export class WorkbenchServer implements WorkbenchBridge {
  * to the server object (the sole writer). The factory runs per addressed
  * session in real chord; the implementation is the same server either way.
  */
+/** Options for a bridge/UI implementation built for one Served instance. */
+export interface BridgeImplementationOptions {
+  /**
+   * The dispatching instance's own per-instance session host, built
+   * from ITS `PartSelf`: every RPC of this implementation runs with
+   * it as the call's host, so `createWorkspaceBot`/delegation/etc.
+   * use this instance's live handles even though the underlying
+   * server object is shared across instances.
+   */
+  sessionHost?: SessionHost | undefined;
+}
+
+/** Run one RPC under the instance host when the server object supports it (stubs just run directly). */
+function callWithInstanceHost<T>(
+  target: object,
+  sessionHost: SessionHost | undefined,
+  run: () => Promise<T> | T,
+): Promise<T> {
+  const candidate = target as { runWithSessionHost?: (host: SessionHost, run: () => Promise<unknown>) => Promise<unknown> };
+  if (sessionHost && typeof candidate.runWithSessionHost === "function") {
+    // Member call on the server (`this` = server): never detach it.
+    return candidate.runWithSessionHost(sessionHost, async () => run()) as Promise<T>;
+  }
+  return Promise.resolve().then(run);
+}
+
 export function workbenchBridgeImplementation(
   bridge: WorkbenchBridge,
+  options: BridgeImplementationOptions = {},
 ): Record<string, (args: WorkbenchBridgeCallArgs, context: object) => Promise<unknown>> {
+  const withHost = <T>(run: () => Promise<T> | T): Promise<T> =>
+    callWithInstanceHost(bridge, options.sessionHost, run);
   return {
-    resolveBot: async (args) => bridge.resolveBot(args.sessionId),
-    botSession: async (args) => bridge.botSession(args.sessionId),
-    renderContext: async (args) => bridge.renderContext(args.sessionId),
+    resolveBot: async (args) => withHost(() => bridge.resolveBot(args.sessionId)),
+    botSession: async (args) => withHost(() => bridge.botSession(args.sessionId)),
+    renderContext: async (args) => withHost(() => bridge.renderContext(args.sessionId)),
     memoryTool: async (args) =>
-      bridge.memoryTool(
-        args.sessionId,
-        args.tool as MemoryToolName,
-        args.input as MemoryToolInput,
+      withHost(() =>
+        bridge.memoryTool(
+          args.sessionId,
+          args.tool as MemoryToolName,
+          args.input as MemoryToolInput,
+        ),
       ),
     evaluateSteward: async (args) =>
-      bridge.evaluateSteward(args.sessionId, args.input as StewardInput),
+      withHost(() => bridge.evaluateSteward(args.sessionId, args.input as StewardInput)),
     claimStewardOperation: async (args) =>
-      bridge.claimStewardOperation(
-        args.sessionId,
-        args.input as StewardOperationClaimInput,
+      withHost(() =>
+        bridge.claimStewardOperation(
+          args.sessionId,
+          args.input as StewardOperationClaimInput,
+        ),
       ),
     markStewardOperationExecuted: async (args) =>
-      bridge.markStewardOperationExecuted(
-        args.sessionId,
-        args.input as MarkStewardOperationExecutedInput,
+      withHost(() =>
+        bridge.markStewardOperationExecuted(
+          args.sessionId,
+          args.input as MarkStewardOperationExecutedInput,
+        ),
       ),
     releaseStewardOperation: async (args) =>
-      bridge.releaseStewardOperation(
-        args.sessionId,
-        args.input as ReleaseStewardOperationInput,
+      withHost(() =>
+        bridge.releaseStewardOperation(
+          args.sessionId,
+          args.input as ReleaseStewardOperationInput,
+        ),
       ),
     completeCompaction: async (args) =>
-      bridge.completeCompaction(args.sessionId, args.input as CompleteCompactionInput),
+      withHost(() => bridge.completeCompaction(args.sessionId, args.input as CompleteCompactionInput)),
     completeRollover: async (args) =>
-      bridge.completeRollover(args.sessionId, args.input as CompleteRolloverInput),
+      withHost(() => bridge.completeRollover(args.sessionId, args.input as CompleteRolloverInput)),
     delegateToAgent: async (args) =>
-      bridge.delegateToAgent(args.sessionId, args.input as DelegateToAgentInput),
+      withHost(() => bridge.delegateToAgent(args.sessionId, args.input as DelegateToAgentInput)),
     checkDelegation: async (args) =>
-      bridge.checkDelegation(args.sessionId, (args.input ?? {}) as CheckDelegationInput),
+      withHost(() => bridge.checkDelegation(args.sessionId, (args.input ?? {}) as CheckDelegationInput)),
     cancelDelegation: async (args) =>
-      bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput),
+      withHost(() => bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput)),
   };
 }
 
@@ -1759,27 +2009,35 @@ export interface WorkbenchUiServer {
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
+  ensureBotSessionView(botId: string): Promise<WorkbenchBotView>;
 }
 
 /** The UI bridge implementation served on `WorkbenchUiContract`, dispatching wire args to the server. */
 export function workbenchUiImplementation(
   server: WorkbenchUiServer,
+  options: BridgeImplementationOptions = {},
 ): Record<WorkbenchUiMethodName, (args: Record<string, unknown>, context: object) => Promise<unknown>> {
+  const withHost = <T>(run: () => Promise<T> | T): Promise<T> =>
+    callWithInstanceHost(server, options.sessionHost, run);
   return {
-    workbenchSnapshot: async () => server.workbenchSnapshot(),
-    botHeader: async (args) => server.botHeader(args.sessionId as string),
+    workbenchSnapshot: async () => withHost(() => server.workbenchSnapshot()),
+    botHeader: async (args) => withHost(() => server.botHeader(args.sessionId as string)),
     requestBotRollover: async (args) =>
-      server.requestBotRolloverForSession(
-        args.sessionId as string,
-        typeof args.reason === "string" && args.reason.length > 0 ? args.reason : "manual",
+      withHost(() =>
+        server.requestBotRolloverForSession(
+          args.sessionId as string,
+          typeof args.reason === "string" && args.reason.length > 0 ? args.reason : "manual",
+        ),
       ),
-    readConventions: async (args) => server.readConventions(args.botId as string),
-    saveConventions: async (args) => server.saveConventions(args.botId as string, args.content as string),
-    cognitionPanel: async (args) => server.cognitionPanel(args.botId as string),
+    readConventions: async (args) => withHost(() => server.readConventions(args.botId as string)),
+    saveConventions: async (args) =>
+      withHost(() => server.saveConventions(args.botId as string, args.content as string)),
+    cognitionPanel: async (args) => withHost(() => server.cognitionPanel(args.botId as string)),
     rollbackCognition: async (args) =>
-      server.rollbackCognition(args.botId as string, args.historyName as string),
+      withHost(() => server.rollbackCognition(args.botId as string, args.historyName as string)),
     createWorkspaceBot: async (args) =>
-      server.createWorkspaceBot(args.input as CreateWorkspaceBotInput),
+      withHost(() => server.createWorkspaceBot(args.input as CreateWorkspaceBotInput)),
+    ensureBotSession: async (args) => withHost(() => server.ensureBotSessionView(args.botId as string)),
   };
 }
 
@@ -1812,72 +2070,102 @@ export interface DefaultServerFacetOptions {
   dataDir?: string;
   /** Reconciler interval; defaults to `DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS`. */
   delegationReconcileIntervalMs?: number;
+  /**
+   * Per-instance host builder (tests): given one Served instance's
+   * `PartSelf`, return the session host bound to THAT instance's
+   * handles. Production uses `sessionHostForPartSelf`; a host built
+   * for one instance must never be reused for another (released
+   * handles throw "pi.things.things: released").
+   */
+  sessionHostForSelf?: ((self: PartSelf | undefined) => SessionHost | undefined) | undefined;
+}
+
+/** Locate the `PartSelf` among served-factory args (params, principal, [admitted,] self). */
+export function partSelfFromFactoryArgs(args: readonly unknown[]): PartSelf | undefined {
+  return args.find(
+    (candidate): candidate is PartSelf =>
+      candidate !== null &&
+      typeof candidate === "object" &&
+      typeof (candidate as PartSelf).registry === "function" &&
+      typeof (candidate as PartSelf).get === "function",
+  );
 }
 
 /**
- * The production server the default facet builds: a real Pi Roam
- * `SessionHost` (`createPiRoamSessionHost`) over this object's own
- * facet self — `ServerRuntime`/`Things` reads happen at use time
- * through the served factory's `PartSelf` — plus the always-on
- * delegation reconciler timer. Headlessly (no peer modules, or no
- * self), it degrades to a hostless server whose delegations stay
- * `creating` with a recorded error instead of throwing at startup.
+ * Build the real Pi Roam `SessionHost` for ONE Served instance from
+ * its factory-window `PartSelf`. Real chord: `self.get` is valid
+ * ONLY inside the served factory, so capture the Things reference
+ * and the ThisDevice `OneThing` reference NOW and hand them to the
+ * adapter as plain references; the `ServerRuntime` registry HANDLE
+ * is kept and its `.value` read lazily at call time (matching Pi
+ * Roam's own `self.registry(ServerRuntime)` pattern): the value may
+ * be unpopulated during factory setup and may change on reload.
+ * The returned host is bound to THIS instance's lifetime — callers
+ * must build a fresh one per Served instance (the default facet
+ * does), never cache it on a shared singleton.
+ */
+export function sessionHostForPartSelf(self: PartSelf | undefined): SessionHost | undefined {
+  if (self === undefined || piRoamServerPeer === null || piRoamSessionsPeer === null) {
+    return undefined;
+  }
+  let things: ReturnType<PartSelf["get"]> | undefined;
+  try {
+    things = self.get(piRoamServerPeer.Things, {});
+  } catch {
+    things = undefined;
+  }
+  let runtimeHandle: { readonly value: PiRoamServerRuntimeValue | undefined } | undefined;
+  try {
+    runtimeHandle = self.registry<PiRoamServerRuntimeValue>(ServerRuntimeToken);
+  } catch {
+    runtimeHandle = undefined;
+  }
+  // Factory-window ThisDevice capture: a direct `OneThing` handle as
+  // a fallback for local-machine resolution. Captured alongside
+  // `Things` because `self.get` is factory-only; the adapter still
+  // invokes every method on it as a member call.
+  let thisDeviceOneThing: unknown;
+  const oneThingContract = piRoamServerPeer.OneThing;
+  if (oneThingContract !== undefined) {
+    const thisDeviceName = (piRoamEnvironmentsPeer?.ThisDevice as { name?: unknown } | undefined)?.name;
+    const thisDeviceKindName =
+      typeof thisDeviceName === "string" && thisDeviceName.length > 0
+        ? thisDeviceName
+        : "pi.environments.this-device";
+    try {
+      thisDeviceOneThing = self.get(oneThingContract, { kind: thisDeviceKindName });
+    } catch {
+      thisDeviceOneThing = undefined;
+    }
+  }
+  const handle = runtimeHandle;
+  return createPiRoamSessionHost({
+    self,
+    ...(things !== undefined ? { things } : {}),
+    ...(handle !== undefined ? { getServerRuntime: () => handle.value } : {}),
+    ...(thisDeviceOneThing !== undefined ? { thisDeviceOneThing } : {}),
+  });
+}
+
+/**
+ * A directly-constructed production server for ONE `PartSelf`'s
+ * lifetime: a real Pi Roam `SessionHost` (`sessionHostForPartSelf`)
+ * over the given self, plus the always-on delegation reconciler
+ * timer. Headlessly (no peer modules, or no self), it degrades to a
+ * hostless server whose delegations stay `creating` with a recorded
+ * error instead of throwing at startup.
+ *
+ * WARNING: the built host captures handles bound to `self`'s Served
+ * instance. Direct callers own that lifetime; the default FACET must
+ * never cache this server across instances (see
+ * `createDefaultServerFacet` — the shared server there holds no
+ * captured host at all and each instance brings its own).
  */
 export function buildProductionWorkbenchServer(
   self: PartSelf | undefined,
   options: DefaultServerFacetOptions = {},
 ): WorkbenchServer {
-  // Real chord: `self.get` is valid ONLY inside the served factory, so
-  // capture the Things reference and the ThisDevice `OneThing`
-  // reference NOW (the factory window) and hand them to the adapter
-  // as plain references. The `ServerRuntime` registry HANDLE is kept
-  // and its `.value` read lazily at call time (via `getServerRuntime`,
-  // matching Pi Roam's own `self.registry(ServerRuntime)` pattern in
-  // its sessions store): the value may be unpopulated during factory
-  // setup and may change on reload, so snapshotting `.value` once
-  // here could pin `undefined` (or a stale runtime) forever.
-  let sessionHost: SessionHost | undefined;
-  if (self !== undefined && piRoamServerPeer !== null && piRoamSessionsPeer !== null) {
-    let things: ReturnType<PartSelf["get"]> | undefined;
-    try {
-      things = self.get(piRoamServerPeer.Things, {});
-    } catch {
-      things = undefined;
-    }
-    let runtimeHandle: { readonly value: PiRoamServerRuntimeValue | undefined } | undefined;
-    try {
-      runtimeHandle = self.registry<PiRoamServerRuntimeValue>(ServerRuntimeToken);
-    } catch {
-      runtimeHandle = undefined;
-    }
-    // Factory-window ThisDevice capture: a direct `OneThing` handle
-    // as a fallback for local-machine resolution (the control
-    // contract reads `(await ctx.get(OneThing, { kind: ThisDevice
-    // .name })).thing.value` the same way). Captured alongside
-    // `Things` because `self.get` is factory-only; the adapter still
-    // invokes every method on it as a member call.
-    let thisDeviceOneThing: unknown;
-    const oneThingContract = piRoamServerPeer.OneThing;
-    if (oneThingContract !== undefined) {
-      const thisDeviceName = (piRoamEnvironmentsPeer?.ThisDevice as { name?: unknown } | undefined)?.name;
-      const thisDeviceKindName =
-        typeof thisDeviceName === "string" && thisDeviceName.length > 0
-          ? thisDeviceName
-          : "pi.environments.this-device";
-      try {
-        thisDeviceOneThing = self.get(oneThingContract, { kind: thisDeviceKindName });
-      } catch {
-        thisDeviceOneThing = undefined;
-      }
-    }
-    const handle = runtimeHandle;
-    sessionHost = createPiRoamSessionHost({
-      self,
-      ...(things !== undefined ? { things } : {}),
-      ...(handle !== undefined ? { getServerRuntime: () => handle.value } : {}),
-      ...(thisDeviceOneThing !== undefined ? { thisDeviceOneThing } : {}),
-    });
-  }
+  const sessionHost = sessionHostForPartSelf(self);
   return new WorkbenchServer({
     ...(options.dataDir !== undefined ? { dataDir: options.dataDir } : {}),
     ...(sessionHost !== undefined ? { sessionHost } : {}),
@@ -1887,34 +2175,67 @@ export function buildProductionWorkbenchServer(
 }
 
 /**
- * The default (production) server facet: serves the bridge contract
- * with a factory that builds the production server ONCE, from the
- * factory's `PartSelf` (where `ServerRuntime` and `Things` live in a
- * real host). This — not a bare `new WorkbenchServer()` — is what
- * `export default` serves, so `delegate_to_agent` can create and
- * reach real execution sessions under Pi Roam.
+ * The default (production) server facet. The `WorkbenchServer`
+ * singleton is built ONCE holding only pure Node/SQLite state (the
+ * store, in-memory delegation tracking, the reconciler timer —
+ * NO chord handles). Every Served instance (bridge or UI, mounted
+ * and unmounted freely by `useHeld`) builds its OWN session host
+ * from its factory `PartSelf` (`sessionHostForPartSelf`), registers
+ * it as an active host, and dispatches its RPCs under it — so when
+ * instance #1 unmounts and chord releases its handles, instance
+ * #2's calls use instance #2's live handles and never see
+ * "pi.things.things: released". Background work (the reconciler
+ * timer, outside any RPC) resolves the newest still-alive
+ * registered host, pruning released ones.
  */
 export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}): Facet {
   return defineFacet((host, _self) => {
     let server: WorkbenchServer | undefined;
-    // Remote factory args are (params, principal, self) — or (params,
-    // principal, admitted, self) for admitted contracts — so locate
-    // the PartSelf among them instead of assuming a position.
-    const ours = (...args: unknown[]): WorkbenchServer => {
-      const self = args.find(
-        (candidate): candidate is PartSelf =>
-          candidate !== null &&
-          typeof candidate === "object" &&
-          typeof (candidate as PartSelf).registry === "function" &&
-          typeof (candidate as PartSelf).get === "function",
-      );
-      server ??= buildProductionWorkbenchServer(self, options);
+    /** Per-instance hosts of currently (or formerly) mounted Served instances, newest last. */
+    const activeHosts = new Set<SessionHost>();
+    const pickActiveHost = (): SessionHost | undefined => {
+      const newestFirst = [...activeHosts].reverse();
+      for (const candidate of newestFirst) {
+        if (sessionHostIsAlive(candidate)) return candidate;
+        activeHosts.delete(candidate);
+      }
+      return undefined;
+    };
+    const ensureServer = (instanceHost: SessionHost | undefined): WorkbenchServer => {
+      if (!server) {
+        // No captured chord handles here: the host supplier reads the
+        // facet's alive-instance set at call time, so the shared
+        // server works whichever instance is currently mounted.
+        server = new WorkbenchServer({
+          ...(options.dataDir !== undefined ? { dataDir: options.dataDir } : {}),
+          sessionHost: pickActiveHost,
+          delegationReconcileIntervalMs:
+            options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+        });
+      }
+      if (instanceHost) {
+        activeHosts.add(instanceHost);
+        server.registerSessionHost(instanceHost);
+      }
       return server;
     };
-    host.serve(WorkbenchBridgeContract, (...args: unknown[]) =>
-      workbenchBridgeImplementation(ours(...args)),
-    );
-    host.serve(WorkbenchUiContract, (...args: unknown[]) => workbenchUiImplementation(ours(...args)));
+    // Remote factory args are (params, principal, self) — or (params,
+    // principal, admitted, self) for admitted contracts — so locate
+    // the PartSelf among them instead of assuming a position, build
+    // THIS instance's host from it, and serve its RPCs under it.
+    const forInstance = (...args: unknown[]): { server: WorkbenchServer; sessionHost: SessionHost | undefined } => {
+      const self = partSelfFromFactoryArgs(args);
+      const sessionHost = (options.sessionHostForSelf ?? sessionHostForPartSelf)(self);
+      return { server: ensureServer(sessionHost), sessionHost };
+    };
+    host.serve(WorkbenchBridgeContract, (...args: unknown[]) => {
+      const { server: ours, sessionHost } = forInstance(...args);
+      return workbenchBridgeImplementation(ours, { sessionHost });
+    });
+    host.serve(WorkbenchUiContract, (...args: unknown[]) => {
+      const { server: ours, sessionHost } = forInstance(...args);
+      return workbenchUiImplementation(ours, { sessionHost });
+    });
   });
 }
 

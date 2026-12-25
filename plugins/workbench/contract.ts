@@ -645,6 +645,12 @@ export interface WorkbenchUiBridge {
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
+  /**
+   * Create/bind the Bot's session on retry (a `sessionId === null` Bot
+   * whose first creation failed): returns the refreshed Bot view, whose
+   * `bot.sessionId` is the newly bound session.
+   */
+  ensureBotSession(botId: string): Promise<WorkbenchBotView>;
 }
 
 /** The UI bridge contract's method names, in interface order. */
@@ -657,6 +663,7 @@ export const WORKBENCH_UI_METHODS = [
   "cognitionPanel",
   "rollbackCognition",
   "createWorkspaceBot",
+  "ensureBotSession",
 ] as const;
 
 export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
@@ -665,9 +672,9 @@ export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
  * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
  * the server host). Declared through the real peer when present —
  * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
- * hostAddress: () => Server(), methods: { …all 8 } })` — so real chord
+ * hostAddress: () => Server(), methods: { …all 9 } })` — so real chord
  * `setUp`/`contractData` accept it; headlessly the marked structural
- * fallback below (function `hostAddress`, all 8 methods) is used.
+ * fallback below (function `hostAddress`, all 9 methods) is used.
  */
 export interface WorkbenchUiContractShape {
   readonly kind: "remote";
@@ -686,7 +693,8 @@ function declareUiContract(): WorkbenchUiContractShape {
     // workbenchSnapshot {}, botHeader {sessionId}, requestBotRollover
     // {sessionId, reason}, readConventions {botId}, saveConventions
     // {botId, content}, cognitionPanel {botId}, rollbackCognition
-    // {botId, historyName}, createWorkspaceBot {input}.
+    // {botId, historyName}, createWorkspaceBot {input},
+    // ensureBotSession {botId}.
     const args = (): unknown =>
       piRoamPeer.obj({
         botId: piRoamPeer.opt(piRoamPeer.str()),
@@ -705,6 +713,7 @@ function declareUiContract(): WorkbenchUiContractShape {
       cognitionPanel: piRoamPeer.method(args()),
       rollbackCognition: piRoamPeer.method(args()),
       createWorkspaceBot: piRoamPeer.method(args()),
+      ensureBotSession: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,
@@ -756,5 +765,6 @@ export function createWorkbenchUiClient(
     cognitionPanel: (botId) => call("cognitionPanel", { botId }),
     rollbackCognition: (botId, historyName) => call("rollbackCognition", { botId, historyName }),
     createWorkspaceBot: (input) => call("createWorkspaceBot", { input }),
+    ensureBotSession: (botId) => call("ensureBotSession", { botId }),
   };
 }

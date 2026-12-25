@@ -28,6 +28,16 @@
 //
 // Every peer-shaped piece is injectable via deps, so tests drive the
 // adapter with real-shaped fakes and no chord host of its own.
+//
+// LIFETIME (hotfix): a host built here captures handles bound to ONE
+// Served instance's `PartSelf` (`Things`, the `ServerRuntime` registry
+// handle, the `ThisDevice` `OneThing`). It must therefore be built
+// PER SERVED INSTANCE and never cached on a cross-instance singleton:
+// when that instance unmounts chord releases its handles and every
+// later call throws "pi.things.things: released". The production
+// facet builds a fresh host per instance (see `server.ts`);
+// `isAlive()` lets the shared server prune a released instance's host
+// and fall back to any currently alive instance's host.
 
 import * as piRoamEnvironmentsModule from "@earendil-works/pi-roam/v1/environments";
 import * as piRoamServerModule from "@earendil-works/pi-roam/v1/server";
@@ -234,6 +244,16 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
     deps.rootMainConversationKey ??
     (typeof piRoamSessionsPeer?.ROOT_MAIN === "string" ? piRoamSessionsPeer.ROOT_MAIN : undefined);
 
+  /**
+   * The last machine/runtime resolution failure, surfaced in the
+   * folder-binding error (never swallowed): a bare `catch {}` here hid
+   * real faults (e.g. a detached `#private` host method, or a released
+   * `PartSelf` registry getter) behind an opaque "no local machine id
+   * resolvable" message. Declared before `readRuntime` so registry
+   * getter failures are recorded there too.
+   */
+  let lastMachineIdError: string | undefined;
+
   // Read the ServerRuntime lazily on every use: the registry value may
   // not exist yet during factory setup (or may be replaced on reload),
   // so a one-time snapshot at construction could pin `undefined` (or a
@@ -246,8 +266,12 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
       try {
         const supplied = deps.getServerRuntime();
         if (supplied !== undefined) return supplied;
-      } catch {
-        // Fall through to the direct/self sources below.
+      } catch (error) {
+        // Recorded (not swallowed): a throwing getter usually means this
+        // host's `PartSelf` was released — the folder-binding error and
+        // the server's dead-host pruning both surface it. Fall through
+        // to the direct/self sources below.
+        lastMachineIdError = error instanceof Error ? error.message : String(error);
       }
     }
     if (deps.runtime !== undefined) return deps.runtime;
@@ -255,7 +279,8 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
     if (self !== undefined) {
       try {
         return self.registry(ServerRuntimeToken).value as PiRoamServerRuntimeValue | undefined;
-      } catch {
+      } catch (error) {
+        lastMachineIdError = error instanceof Error ? error.message : String(error);
         return undefined;
       }
     }
@@ -318,13 +343,6 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
     contractName(piRoamEnvironmentsPeer?.ThisDevice) ??
     "pi.environments.this-device";
   let cachedMachineId: string | undefined = deps.machineId;
-  /**
-   * The last machine-resolution failure, surfaced in the folder-binding
-   * error (never swallowed): a bare `catch {}` here hid real faults
-   * (e.g. a detached `#private` host method) behind an opaque
-   * "no local machine id resolvable" message.
-   */
-  let lastMachineIdError: string | undefined;
 
   /** Machine id from an `OneThing` reference's thing (`.value`, else a watched `.value`). */
   const machineIdFromThing = async (thing: any, watchContext: unknown): Promise<string | undefined> => {
@@ -555,6 +573,35 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
 
     primaryConversationKey() {
       return rootMain;
+    },
+
+    /**
+     * Liveness for the server's dead-host pruning: this host is bound
+     * to ONE Served instance's `PartSelf` (captured `Things`/`OneThing`
+     * references and the `ServerRuntime` registry handle). Once that
+     * instance unmounts, chord releases those handles — the registry
+     * read (or the getter over the captured handle) then throws
+     * "released", and the host must never be reused. Only plain ids
+     * are cached across calls (`cachedPiWorkspace`, `cachedMachineId`,
+     * `agentThingIds` — strings, not handles), so a live instance's
+     * host stays correct for its whole lifetime.
+     */
+    isAlive() {
+      // Probe ONLY the captured factory-window handle: reading its
+      // `.value` at call time is the one registry access real chord
+      // allows outside the factory (a fresh `self.registry()` call
+      // there throws even while the instance is perfectly alive —
+      // verified against real chord in the MF1/PR#8 suites). When
+      // chord releases the instance, the captured handle's `.value`
+      // getter throws "released" instead of yielding a runtime.
+      if (deps.getServerRuntime) {
+        try {
+          void deps.getServerRuntime();
+        } catch {
+          return false;
+        }
+      }
+      return true;
     },
   };
 }

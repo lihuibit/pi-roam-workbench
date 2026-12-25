@@ -106,18 +106,6 @@ export const Translations: unknown = TranslationsToken;
 export const webPeerLoaded: boolean =
   realCodingRailSections !== undefined && realSessionParts !== undefined;
 
-/** The peer's `command(self, cmd)` registrar, when loaded. */
-export const realCommandFn: ((self: unknown, cmd: unknown) => void) | undefined =
-  typeof webPeerModule?.["command"] === "function"
-    ? (webPeerModule["command"] as (self: unknown, cmd: unknown) => void)
-    : undefined;
-
-/** The peer's `pageHold(self, component)` helper, when loaded. */
-export const realPageHoldFn: ((self: unknown, component: unknown) => void) | undefined =
-  typeof webPeerModule?.["pageHold"] === "function"
-    ? (webPeerModule["pageHold"] as (self: unknown, component: unknown) => void)
-    : undefined;
-
 /** The peer's `useCommand` hook, when loaded (browser only; wrappers call it there). */
 export const realUseCommand: ((cmd: unknown, handler: unknown) => void) | undefined =
   typeof webPeerModule?.["useCommand"] === "function"
@@ -128,6 +116,142 @@ export const realUseCommand: ((cmd: unknown, handler: unknown) => void) | undefi
 export const realUseHeld: ((...args: unknown[]) => unknown) | undefined =
   typeof webPeerModule?.["useHeld"] === "function"
     ? (webPeerModule["useHeld"] as (...args: unknown[]) => unknown)
+    : undefined;
+
+/**
+ * The peer transcript module's `sidePart` entry builder, when loaded
+ * (Pi Roam 1.11.0 `/v1/web/transcript`: builds a `slot: "side"`
+ * `SessionPart` from `{ token, title, icon, component, commands? }` —
+ * verified against `plugins/transcript/contract.web.ts` and the files/
+ * debug/vcs plugins' registrations). Member call on the peer module
+ * namespace (`this` preserved) via {@link buildSidePartEntry}.
+ */
+export const realSidePartEntryBuilder: ((entry: unknown) => unknown) | undefined =
+  typeof transcriptPeer?.["sidePart"] === "function"
+    ? (transcriptPeer["sidePart"] as (entry: unknown) => unknown)
+    : undefined;
+
+/** The real `ComposerParts` registry, when the peer web modules loaded. */
+export const realComposerParts: unknown = transcriptPeer?.["ComposerParts"];
+
+/** Headless fallback for `transcriptPlugin.registry("composer-parts", v1)` — same name+version. */
+export const FallbackComposerParts = createRegistryToken<unknown>("pi.transcript.composer-parts", 1);
+
+/** The `ComposerParts` token contributions use: real peer when present, fallback otherwise. */
+export const ComposerPartsToken: unknown = realComposerParts ?? FallbackComposerParts;
+
+/**
+ * This plugin's side-entry token (`<plugin>.memory`): a
+ * `SidePartToken<undefined>` is structurally just `{ part }` (the
+ * value type is phantom), so the same object serves the real
+ * `sidePart` builder and `useSessionSide().open(token)`.
+ */
+export const WorkbenchMemorySideToken: { readonly part: string } = {
+  part: workbenchPlugin.id("memory"),
+};
+
+/**
+ * The side entry's icon: the peer's `MenuBookIcon` (a book — the
+ * memory pane) when the web peer loaded, else a null-drawing component
+ * (headless only; tests assert shapes, never pixels).
+ */
+export const WorkbenchSideIcon: unknown =
+  typeof webPeerModule?.["MenuBookIcon"] === "function" ||
+  (typeof webPeerModule?.["MenuBookIcon"] === "object" && webPeerModule?.["MenuBookIcon"] !== null)
+    ? webPeerModule["MenuBookIcon"]
+    : () => null;
+
+/** What a side entry needs, before the host's `sidePart` builder shapes it. */
+export interface WorkbenchSideEntryInput {
+  /** The entry's token (`WorkbenchMemorySideToken`). */
+  readonly token: { readonly part: string };
+  /** Tab/menu title (`MessageData` from the catalog, or a plain string headlessly). */
+  readonly title: unknown;
+  /** The entry's icon component. */
+  readonly icon: unknown;
+  /** The entry component: receives `{ session, conversation, route }` via the real builder. */
+  readonly component: unknown;
+  /** Command handlers component: receives `{ session, conversation, open }`; mounts `useCommand`. */
+  readonly commands?: unknown;
+  /** Where it opens the first time (default `beside`). */
+  readonly placement?: "beside" | "below" | "grouped" | undefined;
+  /** How it opens (default `menu`: offered in the area's "+" menu). */
+  readonly opens?: "menu" | "open" | undefined;
+}
+
+/**
+ * Build this plugin's `slot: "side"` `SessionPart` exactly as the
+ * peer's `sidePart` does: with the real peer loaded, member-call the
+ * real builder on the transcript module namespace; headlessly, a
+ * structural twin with the identical output shape (the host-shaped
+ * `commands` wrapper included: `{ session, conversation, side }` →
+ * `{ session, conversation, open }`, mirroring `sidePart`'s own
+ * `HostedCommands`).
+ */
+export function buildSidePartEntry(entry: WorkbenchSideEntryInput): unknown {
+  if (realSidePartEntryBuilder !== undefined) {
+    // Member call on the peer module namespace (`this` preserved).
+    return (transcriptPeer as { sidePart: (input: unknown) => unknown })["sidePart"](entry);
+  }
+  const commands =
+    entry.commands === undefined
+      ? undefined
+      : ({ session, conversation, side }: { session: unknown; conversation: unknown; side: { open: (token: unknown, value?: unknown, options?: unknown) => void } }) =>
+          elementFactory(entry.commands, {
+            session,
+            conversation,
+            open: (value?: unknown, options?: unknown) => side.open(entry.token, value, options),
+          });
+  return {
+    slot: "side",
+    part: entry.token.part,
+    title: entry.title,
+    icon: entry.icon,
+    component: entry.component,
+    pieceOf: () => [] as readonly string[],
+    placement: entry.placement ?? "beside",
+    opens: entry.opens ?? "menu",
+    tabs: "one",
+    tabTitle: () => undefined,
+    keepMounted: false,
+    ...(commands === undefined ? {} : { commands }),
+  };
+}
+
+/** The peer transcript module's `composerPart` registrar, when loaded. */
+export const realComposerPartFn: ((self: WebContributeSelf, part: unknown) => void) | undefined =
+  typeof transcriptPeer?.["composerPart"] === "function"
+    ? (transcriptPeer["composerPart"] as (self: WebContributeSelf, part: unknown) => void)
+    : undefined;
+
+/** Per-self fallback composer-parts collections (see `registerComposerPart`). */
+const fallbackComposerPartCollections = new WeakMap<object, unknown[]>();
+
+/**
+ * Contribute one `ComposerParts` entry exactly as the peer's
+ * `composerPart()` does; headlessly it collects into the fallback
+ * token under the same name+version (one growing contribution per
+ * facet setup, chord `collect` semantics, as `registerWebCommand`).
+ */
+export function registerComposerPart(self: WebContributeSelf, part: unknown): void {
+  if (realComposerPartFn !== undefined) {
+    // Member call on the peer module namespace (`this` preserved).
+    (transcriptPeer as { composerPart: (s: unknown, p: unknown) => void })["composerPart"](self, part);
+    return;
+  }
+  let collected = fallbackComposerPartCollections.get(self);
+  if (collected === undefined) {
+    collected = [];
+    fallbackComposerPartCollections.set(self, collected);
+    self.contribute(ComposerPartsToken, collected);
+  }
+  collected.push(part);
+}
+
+/** The peer's `useSessionSide` hook, when loaded (composer badge wrapper only). */
+export const realUseSessionSide: (() => { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined) | undefined =
+  typeof transcriptPeer?.["useSessionSide"] === "function"
+    ? (transcriptPeer["useSessionSide"] as () => { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined)
     : undefined;
 
 /** The peer's `useLinks` hook, when loaded (browser only; wrappers call it there). */
@@ -286,10 +410,6 @@ export function registerWebCommand(self: WebContributeSelf, cmd: unknown): void 
     (webPeerModule as { command: (s: unknown, c: unknown) => void })["command"](self, cmd);
     return;
   }
-  if (realCommandFn) {
-    realCommandFn(self, cmd);
-    return;
-  }
   let collected = fallbackCommandCollections.get(self);
   if (collected === undefined) {
     collected = [];
@@ -313,10 +433,6 @@ export function registerPageHold(self: WebContributeSelf, component: unknown): v
   if (webPeerModule && typeof webPeerModule["pageHold"] === "function") {
     // Member call on the peer module namespace (`this` preserved).
     (webPeerModule as { pageHold: (s: unknown, c: unknown) => void })["pageHold"](self, component);
-    return;
-  }
-  if (realPageHoldFn) {
-    realPageHoldFn(self, component);
     return;
   }
   self.contribute(FallbackPageHold, [component]);

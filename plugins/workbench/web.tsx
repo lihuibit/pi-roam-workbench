@@ -1,9 +1,12 @@
 // The web facet (one per browser tab): the workbench's additive UI
 // for Pi Roam 1.11.0 — a `CodingRailSections` body group (workspaces
-// with their Bots and execution sessions), a `SessionParts` header
-// item shown only on Bot sessions (part/epoch/usage + the rollover
-// button, plus the conventions and cognition panels), and the
-// command-palette entries. Registration itself lives in `ui.ts`
+// with their Bots and execution sessions), `SessionParts` items
+// shown only on Bot sessions (a header item for `placed` hosts, and
+// the memory SIDE entry the Coding App actually renders — same
+// wrapper: part/epoch/usage + rollover, plus conventions/cognition
+// panels; its `commands` mount `Ctrl+K → Start new segment`), a
+// `ComposerParts` badge pill, and the command-palette entries.
+// Registration itself lives in `ui.ts`
 // (`registerWorkbenchWeb`); the React wrappers with their hooks live
 // in `web-wrappers.ts` (every hook at component top level, `useHeld`
 // first); this file only wires the facet.
@@ -20,21 +23,33 @@
 import { defineFacet } from "./host.ts";
 import { registerWorkbenchWeb } from "./ui.ts";
 import {
+  buildSidePartEntry,
   CodingRailSectionsToken,
+  registerComposerPart,
   SessionPartsToken,
   TranslationsToken,
+  WorkbenchMemorySideToken,
+  WorkbenchSideIcon,
   registerPageHold,
   registerWebCommand,
   webMessageTitle,
   workbenchTranslations,
 } from "./web-host.ts";
 import {
+  BotComposerBadgeWrapper,
   BotSessionHeaderWrapper,
+  BotSideCommandsWrapper,
   WorkbenchCommandHoldWrapper,
   WorkbenchRailSectionWrapper,
 } from "./web-wrappers.ts";
 
-export { BotSessionHeaderWrapper, WorkbenchCommandHoldWrapper, WorkbenchRailSectionWrapper };
+export {
+  BotComposerBadgeWrapper,
+  BotSessionHeaderWrapper,
+  BotSideCommandsWrapper,
+  WorkbenchCommandHoldWrapper,
+  WorkbenchRailSectionWrapper,
+};
 
 export default defineFacet((_host, self) => {
   registerWorkbenchWeb(self, {
@@ -48,5 +63,16 @@ export default defineFacet((_host, self) => {
     railSectionComponent: WorkbenchRailSectionWrapper,
     botHeaderComponent: BotSessionHeaderWrapper,
     commandHoldComponent: WorkbenchCommandHoldWrapper,
+    // The Coding App never renders `slot: "header"` (`placed ===
+    // false` there), so the memory side entry — same wrapper, built
+    // by the host's real `sidePart` — is what mounts in a Bot chat,
+    // its `commands` mounting Ctrl+K rollover via `SessionCommands`.
+    botSideComponent: BotSessionHeaderWrapper,
+    botSideCommandsComponent: BotSideCommandsWrapper,
+    sidePartFactory: buildSidePartEntry,
+    sideToken: WorkbenchMemorySideToken,
+    sideIcon: WorkbenchSideIcon,
+    composerBadgeComponent: BotComposerBadgeWrapper,
+    composerPartFn: registerComposerPart,
   });
 });

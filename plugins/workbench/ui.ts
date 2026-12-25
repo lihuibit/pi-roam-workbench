@@ -7,11 +7,13 @@
 // functions directly with a descriptor factory and a fake env.
 //
 // Extension discipline (non-negotiable): this module registers ONLY
-// additive places — a `CodingRailSections` body group, a
-// `SessionParts` header item, declared commands, and one page hold
-// for command handlers. It never registers, replaces, or wraps the
-// rail's own view token, so `pi-roam-threads` (which replaces it)
-// and this plugin coexist in the same sidebar.
+// additive places — a `CodingRailSections` body group, `SessionParts`
+// items (header for `placed` hosts, side entry for the Coding App,
+// which never renders the header), one `ComposerParts` badge,
+// declared commands, and one page hold for command handlers. It
+// never registers, replaces, or wraps the rail's own view token, so
+// `pi-roam-threads` (which replaces it) and this plugin coexist in
+// the same sidebar.
 
 import type {
   BotHeaderView,
@@ -20,7 +22,10 @@ import type {
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
-import { messages } from "./messages.ts";
+import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
+
+export type { MessageLocale } from "./messages.ts";
+export { resolveWorkbenchLocale } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import type { ElementFactory } from "./web-host.ts";
 
@@ -107,20 +112,24 @@ const SAFE_FORM_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /**
  * Client-side validation mirroring the server store's rules (safe-slug
- * ids, non-empty names, a directory): the first problem as a Chinese
- * message, or `null` when the values may be submitted. RPC errors are
- * surfaced separately by the wrappers.
+ * ids, non-empty names, a directory): the first problem as a message
+ * in the active locale, or `null` when the values may be submitted.
+ * RPC errors are surfaced separately by the wrappers.
  */
-export function validateCreateWorkspaceBotForm(values: CreateWorkspaceBotFormValues): string | null {
-  if (values.workspaceName.trim().length === 0) return messages.zh.workspaceNameRequired;
+export function validateCreateWorkspaceBotForm(
+  values: CreateWorkspaceBotFormValues,
+  locale?: string | null | undefined,
+): string | null {
+  const m = messages[resolveWorkbenchLocale(locale)];
+  if (values.workspaceName.trim().length === 0) return m.workspaceNameRequired;
   const dir = values.workspaceDir.trim();
-  if (dir.length === 0) return messages.zh.workspaceDirRequired;
-  if (!dir.startsWith("/") && dir !== "~" && !dir.startsWith("~/")) return messages.zh.workspaceDirAbsolute;
-  if (values.workspaceId.trim().length === 0) return messages.zh.workspaceIdRequired;
-  if (!SAFE_FORM_ID.test(values.workspaceId.trim())) return messages.zh.workspaceIdInvalid;
-  if (values.botName.trim().length === 0) return messages.zh.botNameRequired;
-  if (values.botId.trim().length === 0) return messages.zh.botIdRequired;
-  if (!SAFE_FORM_ID.test(values.botId.trim())) return messages.zh.botIdInvalid;
+  if (dir.length === 0) return m.workspaceDirRequired;
+  if (!dir.startsWith("/") && dir !== "~" && !dir.startsWith("~/")) return m.workspaceDirAbsolute;
+  if (values.workspaceId.trim().length === 0) return m.workspaceIdRequired;
+  if (!SAFE_FORM_ID.test(values.workspaceId.trim())) return m.workspaceIdInvalid;
+  if (values.botName.trim().length === 0) return m.botNameRequired;
+  if (values.botId.trim().length === 0) return m.botIdRequired;
+  if (!SAFE_FORM_ID.test(values.botId.trim())) return m.botIdInvalid;
   return null;
 }
 
@@ -177,6 +186,30 @@ export interface UiEnv {
   onToggleConventionsPanel?: ((botId: string) => void) | undefined;
   /** Cognition panel collapse/expand toggle. */
   onToggleCognitionPanel?: ((botId: string) => void) | undefined;
+  /**
+   * Active UI locale (`"en"`/`"zh"`): every string a component renders
+   * follows it, matching Pi Roam's `Translations` title language (no
+   * mixed EN/ZH body copy). Absent → browser-detected.
+   */
+  locale?: MessageLocale | undefined;
+  /**
+   * A Bot with no bound session (`sessionId === null`) was clicked:
+   * initialize its session through the UI bridge
+   * (`ensureBotSession`), then open the newly bound session (or show
+   * the failure). Such Bots are never permanently disabled.
+   */
+  onEnsureBotSession?: ((botId: string) => void) | undefined;
+  /**
+   * The composer badge was pressed: open this Bot session's memory
+   * side panel (the wrapper resolves `useSessionSide().open(token)`,
+   * falling back to a rollover request outside a session area).
+   */
+  onComposerPress?: ((sessionId: string) => void) | undefined;
+}
+
+/** The locale one component renders in: explicit prop > env > browser-detected. */
+export function workbenchUiLocale(env: UiEnv, explicit?: string | null | undefined): MessageLocale {
+  return resolveWorkbenchLocale(explicit ?? env.locale);
 }
 
 // Inline styles (no stylesheet in this facet): one cohesive set for the
@@ -326,13 +359,16 @@ export interface BotHeaderModel {
 }
 
 /** Reduce a header (or its absence) to what the header item draws. Non-Bot sessions render nothing. */
-export function botHeaderModel(header: BotHeaderView | null | undefined): BotHeaderModel {
+export function botHeaderModel(
+  header: BotHeaderView | null | undefined,
+  locale?: string | null | undefined,
+): BotHeaderModel {
   if (!header) {
     return { visible: false, part: null, epoch: null, usageLabel: "", pendingRollover: false };
   }
   const usage =
     header.contextTokens === null
-      ? messages.zh.contextUnknown
+      ? messages[resolveWorkbenchLocale(locale)].contextUnknown
       : header.percent !== null
         ? `${header.contextTokens} / ${header.usableTokens} tokens (${header.percent}%)`
         : `${header.contextTokens} tokens`;
@@ -409,6 +445,8 @@ export function diffLines(oldText: string, newText: string): DiffLine[] {
 /** The creation form's props: its current values (controlled; the wrapper owns state). */
 export interface CreateWorkspaceBotFormProps {
   readonly values?: CreateWorkspaceBotFormValues | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -421,6 +459,7 @@ export interface CreateWorkspaceBotFormProps {
  */
 export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const values = props.values ?? initialCreateWorkspaceBotFormState().values;
   const field = (
     label: string,
@@ -445,12 +484,12 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
   return h(
     "form",
     { "data-workbench-create": "", style: formStyle },
-    field(messages.zh.workspaceName, "data-create-workspace-name", "workspaceName", messages.zh.workspaceName),
-    field(messages.zh.workspaceDir, "data-create-workspace-dir", "workspaceDir", "/path/to/project"),
-    field(messages.zh.workspaceId, "data-create-workspace-id", "workspaceId", messages.zh.workspaceId),
-    field(messages.zh.botName, "data-create-bot-name", "botName", messages.zh.botName),
-    field(messages.zh.botId, "data-create-bot-id", "botId", messages.zh.botId),
-    field(messages.zh.botModel, "data-create-model", "model", messages.zh.botModel),
+    field(m.workspaceName, "data-create-workspace-name", "workspaceName", m.workspaceName),
+    field(m.workspaceDir, "data-create-workspace-dir", "workspaceDir", "/path/to/project"),
+    field(m.workspaceId, "data-create-workspace-id", "workspaceId", m.workspaceId),
+    field(m.botName, "data-create-bot-name", "botName", m.botName),
+    field(m.botId, "data-create-bot-id", "botId", m.botId),
+    field(m.botModel, "data-create-model", "model", m.botModel),
     h(
       "div",
       { style: { display: "flex", gap: 8, marginTop: 4 } },
@@ -462,7 +501,7 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
           "data-create-submit": "",
           onClick: () => env.onSubmitCreateWorkspaceBot?.(values),
         },
-        messages.zh.create,
+        m.create,
       ),
       ...(env.onCloseCreateWorkspaceBot === undefined
         ? []
@@ -475,7 +514,7 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
                 "data-create-cancel": "",
                 onClick: () => env.onCloseCreateWorkspaceBot?.(),
               },
-              messages.zh.cancel,
+              m.cancel,
             ),
           ]),
     ),
@@ -495,6 +534,7 @@ export interface CreateWorkspaceBotModalProps extends CreateWorkspaceBotFormProp
 
 export function CreateWorkspaceBotModal(props: CreateWorkspaceBotModalProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   return h(
     "div",
     {
@@ -510,21 +550,21 @@ export function CreateWorkspaceBotModal(props: CreateWorkspaceBotModalProps, env
         "data-workbench-create-modal-card": "",
         role: "dialog",
         "aria-modal": "true",
-        "aria-label": messages.zh.newWorkspaceBot,
+        "aria-label": m.newWorkspaceBot,
         style: modalCardStyle,
       },
       h(
         "div",
         { style: modalHeaderStyle },
-        h("span", { style: { fontWeight: 600, fontSize: 15 } }, messages.zh.newWorkspaceBot),
+        h("span", { style: { fontWeight: 600, fontSize: 15 } }, m.newWorkspaceBot),
         h(
           "button",
           {
             type: "button",
             style: closeButtonStyle,
             "data-create-close": "",
-            "aria-label": messages.zh.close,
-            title: messages.zh.close,
+            "aria-label": m.close,
+            title: m.close,
             onClick: () => env.onCloseCreateWorkspaceBot?.(),
           },
           "×",
@@ -543,6 +583,8 @@ export interface WorkbenchRailSectionProps {
   readonly createOpen?: boolean | undefined;
   /** The inline creation form's values (used when `createOpen`). */
   readonly createValues?: CreateWorkspaceBotFormValues | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -560,12 +602,13 @@ export function WorkbenchRailSection(
 ): unknown {
   if (!props.snapshot) return null;
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const groups = groupWorkbenchSnapshot(props.snapshot).map((group) => {
     const bots = group.bots.map((view) => {
       const sessionId = view.bot.sessionId;
       const status = view.session
-        ? `${messages.zh.part} ${view.session.part} · ${messages.zh.epoch} ${view.session.epoch}`
-        : messages.zh.noBotSession;
+        ? `${m.part} ${view.session.part} · ${m.epoch} ${view.session.epoch}`
+        : m.noBotSession;
       const executions = view.executions.map((exec) =>
         h(
           "div",
@@ -586,10 +629,23 @@ export function WorkbenchRailSection(
           {
             type: "button",
             "data-open-session": sessionId ?? "",
-            disabled: sessionId === null,
+            // An unbound Bot stays clickable: clicking initializes its
+            // session (wrapper calls `ensureBotSession`, refreshes,
+            // opens it) instead of a permanently disabled dead button.
+            ...(sessionId === null
+              ? {
+                  "data-ensure-session": view.bot.botId,
+                  "data-session-unbound": "",
+                  title: m.initializeSession,
+                }
+              : {}),
             style: { padding: "3px 6px", border: "none", background: "transparent", color: "inherit", cursor: "pointer", fontSize: 13 },
             onClick: () => {
-              if (sessionId !== null) env.onOpenSession?.(sessionId);
+              if (sessionId !== null) {
+                env.onOpenSession?.(sessionId);
+              } else {
+                env.onEnsureBotSession?.(view.bot.botId);
+              }
             },
           },
           `${view.bot.name} — ${status}`,
@@ -607,7 +663,7 @@ export function WorkbenchRailSection(
   const children: unknown[] = [...groups];
   if (groups.length === 0) {
     children.push(
-      h("div", { "data-workbench-empty": "", style: emptyStateStyle }, messages.zh.emptyWorkspaces),
+      h("div", { "data-workbench-empty": "", style: emptyStateStyle }, m.emptyWorkspaces),
     );
   }
   children.push(
@@ -621,7 +677,7 @@ export function WorkbenchRailSection(
         "aria-expanded": props.createOpen ?? false,
         onClick: () => env.onToggleCreateWorkspaceBot?.(),
       },
-      `+ ${messages.zh.newWorkspaceBot}`,
+      `+ ${m.newWorkspaceBot}`,
     ),
   );
   if (props.createOpen) {
@@ -639,6 +695,8 @@ export interface BotSessionHeaderProps {
   readonly session: string;
   readonly conversation?: string | undefined;
   readonly header?: BotHeaderView | null | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -649,7 +707,9 @@ export interface BotSessionHeaderProps {
  * session gets `null` here.
  */
 export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unknown {
-  const model = botHeaderModel(props.header);
+  const locale = workbenchUiLocale(env, props.locale);
+  const m = messages[locale];
+  const model = botHeaderModel(props.header, locale);
   if (!model.visible || !props.header) return null;
   const { h } = env;
   const metaStyle = { fontSize: 12, opacity: 0.85 } as const;
@@ -657,12 +717,12 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
     h(
       "span",
       { "data-bot-header-part": "", style: metaStyle },
-      `${messages.zh.part} ${model.part} · ${messages.zh.epoch} ${model.epoch}`,
+      `${m.part} ${model.part} · ${m.epoch} ${model.epoch}`,
     ),
     h("span", { "data-bot-header-usage": "", style: metaStyle }, model.usageLabel),
   ];
   if (model.pendingRollover) {
-    children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, messages.zh.pendingRolloverNote));
+    children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, m.pendingRolloverNote));
   }
   children.push(
     h(
@@ -673,7 +733,7 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
         "data-bot-rollover-button": "",
         onClick: () => env.onRollover?.(props.header?.sessionId ?? props.session),
       },
-      messages.zh.rolloverButton,
+      m.rolloverButton,
     ),
   );
   return h(
@@ -695,6 +755,64 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
   );
 }
 
+/** The composer badge's props: the session shown, and its header data when it is a Bot's. */
+export interface BotComposerBadgeProps {
+  readonly session: string;
+  readonly header?: BotHeaderView | null | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
+}
+
+/**
+ * Composer badge (`ComposerParts` `below` slot): a compact
+ * `Part X · Epoch Y` + context-usage pill with a press target, so a
+ * Bot session reads as a Workbench Bot session the moment its chat
+ * opens — no "+" (Add a view) press needed. Renders ONLY on
+ * registered Bot sessions (`header` resolved by the host wrapper);
+ * every other session (and a new-session composer, which has no
+ * session) gets `null`. Pressing it fires `onComposerPress`.
+ */
+export function BotComposerBadge(props: BotComposerBadgeProps, env: UiEnv): unknown {
+  const locale = workbenchUiLocale(env, props.locale);
+  const m = messages[locale];
+  const model = botHeaderModel(props.header, locale);
+  if (!model.visible || !props.header) return null;
+  const { h } = env;
+  const metaStyle = { fontSize: 12, opacity: 0.85 } as const;
+  return h(
+    "span",
+    {
+      "data-bot-composer-badge": props.header.botId,
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        padding: "3px 8px",
+        border: "1px solid rgba(127,127,127,0.35)",
+        borderRadius: 999,
+        background: "rgba(127,127,127,0.06)",
+        fontSize: 12,
+      },
+    },
+    h(
+      "span",
+      { "data-bot-composer-part": "", style: metaStyle },
+      `${m.part} ${model.part} · ${m.epoch} ${model.epoch}`,
+    ),
+    h("span", { "data-bot-composer-usage": "", style: metaStyle }, model.usageLabel),
+    h(
+      "button",
+      {
+        type: "button",
+        style: { ...secondaryButtonStyle, padding: "2px 8px", fontSize: 12 },
+        "data-bot-composer-press": "",
+        onClick: () => env.onComposerPress?.(props.header?.sessionId ?? props.session),
+      },
+      m.memoryTitle,
+    ),
+  );
+}
+
 /** The conventions panel's props: the Bot, its saved text, and the editor draft when editing. */
 export interface ConventionsPanelProps {
   readonly botId: string;
@@ -702,6 +820,8 @@ export interface ConventionsPanelProps {
   readonly draft?: string | undefined;
   /** Whether the editor body is shown under the toggle header (default: shown). */
   readonly expanded?: boolean | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -713,6 +833,7 @@ export interface ConventionsPanelProps {
  */
 export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const value = props.draft ?? props.content;
   const expanded = props.expanded ?? true;
   const toggle = h(
@@ -724,7 +845,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
       "aria-expanded": expanded,
       onClick: () => env.onToggleConventionsPanel?.(props.botId),
     },
-    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.conventionsTitle}`,
+    `${expanded ? m.collapse : m.expand} ${m.conventionsTitle}`,
   );
   if (!expanded) {
     return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, toggle);
@@ -758,7 +879,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
         "data-conventions-save": "",
         onClick: () => void env.onSaveConventions?.(props.botId, value),
       },
-      messages.zh.save,
+      m.save,
     ),
   );
 }
@@ -769,6 +890,8 @@ export interface CognitionPanelProps {
   readonly selectedHistoryName?: string | undefined;
   /** Whether the panel body is shown under the toggle header (default: shown). */
   readonly expanded?: boolean | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -782,6 +905,7 @@ export interface CognitionPanelProps {
 export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown {
   if (!props.panel) return null;
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const { panel } = props;
   const expanded = props.expanded ?? true;
   const toggle = h(
@@ -793,7 +917,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
       "aria-expanded": expanded,
       onClick: () => env.onToggleCognitionPanel?.(panel.botId),
     },
-    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.cognitionTitle}`,
+    `${expanded ? m.collapse : m.expand} ${m.cognitionTitle}`,
   );
   if (!expanded) {
     return h("section", { "data-cognition-panel": panel.botId, style: panelStyle }, toggle);
@@ -818,7 +942,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
           "data-cognition-rollback": entry.name,
           onClick: () => void env.onRollbackCognition?.(panel.botId, entry.name),
         },
-        messages.zh.rollback,
+        m.rollback,
       ),
     ),
   );
@@ -863,10 +987,10 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
       },
       panel.current,
     ),
-    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, messages.zh.pendingChecksTitle),
-    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, "(none)")]),
-    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, "history"),
-    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, messages.zh.noHistory)]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.pendingChecksTitle),
+    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.none)]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.historyTitle),
+    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.noHistory)]),
     ...(diff === null ? [] : [diff]),
   );
 }
@@ -947,12 +1071,59 @@ export interface WorkbenchWebRegistrationDeps {
   translations?: unknown;
   /** Body-group order: after the coding app's Places (50), before later groups. */
   order?: number | undefined;
+  /**
+   * The memory side entry's component (`slot: "side"`): receives
+   * `{ session, conversation, route }` through the host's `sidePart`
+   * builder (or the host-shaped props headlessly). The Bot header
+   * wrapper serves both slots: the Coding App never renders
+   * `slot: "header"` (`placed === false` there), so the side entry is
+   * what actually mounts in a Bot chat — header + conventions +
+   * cognition. Absent: no side entry is contributed.
+   */
+  botSideComponent?: unknown;
+  /**
+   * The side entry's command handlers component (`sidePart`'s
+   * `commands`): mounted by the host's `SessionCommands` in every
+   * session view with a side area, so `Ctrl+K → Start new segment`
+   * exists in a Bot chat even before the side panel opens. Draws
+   * nothing; calls `useCommand` at its top level.
+   */
+  botSideCommandsComponent?: unknown;
+  /**
+   * Builds the `slot: "side"` entry from
+   * `{ token, title, icon, component, commands }` — the peer's real
+   * `sidePart` when loaded (`web-host.ts` `buildSidePartEntry`), a
+   * structural twin with the same output shape headlessly.
+   */
+  sidePartFactory?: ((entry: {
+    readonly token: { readonly part: string };
+    readonly title: unknown;
+    readonly icon: unknown;
+    readonly component: unknown;
+    readonly commands?: unknown;
+  }) => unknown) | undefined;
+  /** The side entry's token (`{ part }`); defaults to `<plugin>.memory`. */
+  sideToken?: { readonly part: string } | undefined;
+  /** The side entry's icon component (peer icon or headless stand-in). */
+  sideIcon?: unknown;
+  /**
+   * The composer badge component (`ComposerParts`, `below` slot):
+   * compact Part/Epoch/usage pill for Bot sessions only. Absent: no
+   * composer part is contributed.
+   */
+  composerBadgeComponent?: unknown;
+  /** Contributes one `ComposerParts` entry (peer `composerPart()` or fallback). */
+  composerPartFn?: ((self: { contribute(token: unknown, value: unknown): void }, part: unknown) => void) | undefined;
 }
 
 /** The ids `registerWorkbenchWeb` declared, for callers/tests that audit registration. */
 export interface WorkbenchWebRegistration {
   readonly railSectionPart: string;
   readonly botHeaderPart: string;
+  /** The memory side entry's part (`<plugin>.memory`), or `null` when none was contributed. */
+  readonly botSidePart: string | null;
+  /** The composer badge's part (`<plugin>.composer-badge`), or `null` when none was contributed. */
+  readonly composerBadgePart: string | null;
   readonly commandIds: readonly string[];
   /** Whether the catalogs were contributed to the `Translations` registry. */
   readonly translationsContributed: boolean;
@@ -995,9 +1166,64 @@ export function registerWorkbenchWeb(
       Section: deps.railSectionComponent,
     },
   ]);
-  self.contribute(deps.SessionParts, [
+  // Session parts in ONE contribution (chord refuses a second
+  // contribution to the same registry from one facet): the header
+  // item for `placed === true` hosts, plus — because the Coding App
+  // never renders the header (`placed === false` there, so
+  // `parts.header` is dropped for `SessionTitle`) — the memory SIDE
+  // entry, which is what actually mounts in a Bot chat: same
+  // wrapper (header + conventions + cognition, `null` on non-Bot
+  // sessions), its `commands` mounting `Ctrl+K → Start new segment`
+  // through the host's `SessionCommands` even before the panel
+  // opens. The side entry's shape is built by the host's `sidePart`
+  // (real peer) or its structural twin (headless).
+  const sideToken = deps.sideToken ?? { part: workbenchPlugin.id("memory") };
+  const sessionParts: unknown[] = [
     { slot: "header", part: botHeaderPart, component: deps.botHeaderComponent },
-  ]);
+  ];
+  let botSidePart: string | null = null;
+  if (deps.botSideComponent !== undefined) {
+    const sideEntryInput = {
+      token: sideToken,
+      title: deps.titleFor("memoryTitle"),
+      icon: deps.sideIcon,
+      component: deps.botSideComponent,
+      ...(deps.botSideCommandsComponent === undefined ? {} : { commands: deps.botSideCommandsComponent }),
+    };
+    const sideEntry =
+      deps.sidePartFactory !== undefined
+        ? deps.sidePartFactory(sideEntryInput)
+        : {
+            slot: "side",
+            part: sideToken.part,
+            title: sideEntryInput.title,
+            icon: sideEntryInput.icon,
+            component: sideEntryInput.component,
+            pieceOf: () => [] as readonly string[],
+            placement: "beside",
+            opens: "menu",
+            tabs: "one",
+            tabTitle: () => undefined,
+            keepMounted: false,
+            ...("commands" in sideEntryInput ? { commands: sideEntryInput.commands } : {}),
+          };
+    sessionParts.push(sideEntry);
+    botSidePart = sideToken.part;
+  }
+  self.contribute(deps.SessionParts, sessionParts);
+  // Composer badge: the compact Part/Epoch pill under the field, so a
+  // Bot session is recognizable before any "+" press. Bot-only is
+  // enforced by the badge wrapper itself (non-Bot sessions resolve
+  // no header and draw nothing).
+  let composerBadgePart: string | null = null;
+  if (deps.composerBadgeComponent !== undefined && deps.composerPartFn !== undefined) {
+    composerBadgePart = workbenchPlugin.id("composer-badge");
+    deps.composerPartFn(self, {
+      slot: "below",
+      part: composerBadgePart,
+      component: deps.composerBadgeComponent,
+    });
+  }
   for (const cmd of workbenchCommandObjects(deps.titleFor)) {
     deps.commandFn(self, cmd);
   }
@@ -1005,6 +1231,8 @@ export function registerWorkbenchWeb(
   return {
     railSectionPart,
     botHeaderPart,
+    botSidePart,
+    composerBadgePart,
     commandIds: WORKBENCH_COMMANDS.map((def) => def.id),
     translationsContributed,
   };
