@@ -4,6 +4,7 @@ import {
   WorkbenchBridgeContract,
   WorkbenchUiContract,
   WORKBENCH_BRIDGE_METHODS,
+  WORKBENCH_UI_METHODS,
   type WorkbenchBridge,
 } from "../contract.ts";
 import { registerWorkbenchWeb } from "../ui.ts";
@@ -336,6 +337,33 @@ describe("declared contracts (real chord declaration, fallback when peer absent)
       // the declaration — made with hostAddress: () => Server() and all
       // 15 methods — was registered.
       assert.equal(typeof (WorkbenchBridgeContract as { fingerprint?: unknown }).fingerprint, "string");
+    }
+  });
+
+  it("every returning method declares a non-void return schema (QA Round 4 P1)", () => {
+    // In Chord, single-argument method(input) declares a VOID
+    // method: cross-process calls then return null/undefined (or
+    // worse) instead of the impl's value. Every bridge/UI method
+    // returns a value, so every declaration must pass the 2nd
+    // return-schema argument. Lock it at the declaration site.
+    const contractSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "..", "contract.ts"),
+      "utf8",
+    );
+    assert.ok(
+      !/\.method\(args\(\)\)/.test(contractSource),
+      "no single-argument (void) method() declarations remain in contract.ts",
+    );
+    const declared = [...contractSource.matchAll(/\.method\(args\(\), piRoamPeer\.unknown\(\)\)/g)];
+    assert.equal(declared.length, WORKBENCH_BRIDGE_METHODS.length + WORKBENCH_UI_METHODS.length);
+    if (piRoamPeer === null) {
+      // Standalone fallback declarations carry the same non-void result.
+      for (const entry of [
+        ...Object.values(WorkbenchBridgeContract.methods),
+        ...Object.values(WorkbenchUiContract.methods),
+      ]) {
+        assert.equal((entry as { result?: unknown }).result, "unknown");
+      }
     }
   });
 
@@ -1653,6 +1681,25 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         };
         assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.botId, "pm");
         assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.sessionId, "bot-session-pr8-1");
+
+        // QA Round 4 P1: returning methods must deliver their VALUES
+        // over the wire (single-arg method() = void broke this on
+        // real cross-process IPC). botHeader + requestBotRollover are
+        // representative returning UI methods.
+        const header = (await uiRef["botHeader"]!({ sessionId: "bot-session-pr8-1" }, BG)) as {
+          botId?: unknown;
+          part?: unknown;
+          epoch?: unknown;
+        };
+        assert.equal(header?.botId, "pm", "botHeader returns its value over Chord");
+        assert.equal(typeof header?.part, "number");
+        assert.equal(typeof header?.epoch, "number");
+        const rollover = (await uiRef["requestBotRollover"]!(
+          { sessionId: "bot-session-pr8-1", reason: "manual" },
+          BG,
+        )) as { pending_rollover?: unknown; part?: unknown };
+        assert.equal(rollover?.pending_rollover, "manual", "requestBotRollover returns its record");
+        assert.equal(typeof rollover?.part, "number");
 
         assert.deepEqual(hostErrors, []);
       } finally {
