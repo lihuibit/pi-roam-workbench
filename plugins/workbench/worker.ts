@@ -378,7 +378,14 @@ export interface BotWorkerOptions {
   /** Steward-operation lease duration in ms; defaults server-side. */
   operationLeaseMs?: number | undefined;
   bridge: WorkbenchBridge;
-  harness: Harness;
+  /**
+   * The session's Durable harness, or a LAZY getter for it (QA
+   * Round 5 P0): on cold start `SessionHarness` registry may not be
+   * contributed yet when the worker object is created, so the
+   * production facet passes `() => harnessReg.value?.durable` and
+   * every method resolves the CURRENT harness at call time.
+   */
+  harness: Harness | (() => Harness | undefined);
   /** Host-supplied context-size estimate; absent results fall back to pending-only evaluation. */
   getContextTokens?:
     | ((api: RunEndApi, context: Context) => Promise<number | undefined> | number | undefined)
@@ -717,7 +724,7 @@ function hostIdentitySectionPresent(messages: readonly Message[]): boolean {
 export class BotWorker {
   readonly sessionId: string;
   private readonly bridge: WorkbenchBridge;
-  private readonly harness: Harness;
+  private readonly harnessOption: Harness | (() => Harness | undefined);
   private readonly getContextTokens: BotWorkerOptions["getContextTokens"];
   private readonly stewardSignals: (() => Partial<RunEndMetrics>) | undefined;
   private readonly handoffInput: (() => HandoffInput) | undefined;
@@ -769,7 +776,7 @@ export class BotWorker {
     }
     this.sessionId = options.sessionId;
     this.bridge = options.bridge;
-    this.harness = options.harness;
+    this.harnessOption = options.harness;
     this.getContextTokens = options.getContextTokens;
     this.stewardSignals = options.stewardSignals;
     this.handoffInput = options.handoffInput;
@@ -780,19 +787,17 @@ export class BotWorker {
     this.ownerToken = options.ownerToken ?? randomUUID();
     this.operationLeaseMs = options.operationLeaseMs;
     this.primaryConversationIdOption = options.primaryConversationId;
-    const pollMs = options.pendingPollMs ?? DEFAULT_PENDING_POLL_MS;
-    if (!Number.isFinite(pollMs) || pollMs < 0) {
+    const pollMs = options.pendingPollMs;
+    if (pollMs !== undefined && (!Number.isFinite(pollMs) || pollMs < 0)) {
       throw new RangeError(`Invalid pendingPollMs: ${options.pendingPollMs}`);
     }
-    if (pollMs > 0) {
-      // Idle wake (QA Round 1 P1-1): an idle Bot has no run-end coming,
-      // so the worker itself polls for persisted pending steward work
-      // and executes it at the next genuine boundary. Unref'd: never
-      // keeps the process alive; lease claiming dedupes across workers.
-      this.pendingPollTimer = setInterval(() => {
-        void this.pollPendingRollover().catch(() => undefined);
-      }, pollMs);
-      this.pendingPollTimer.unref?.();
+    // QA Round 5 P1 #2: NO timer starts in the constructor unless the
+    // caller explicitly opted in with `pendingPollMs`. The production
+    // facet constructs workers during Chord's staging pass
+    // (`recordFactory`), where a constructor timer would leak forever
+    // holding INERT proxies; it starts polling only inside `onLive`.
+    if (pollMs !== undefined && pollMs > 0) {
+      this.startPendingPoll(pollMs);
     }
     if (options.pollOnStart === true) {
       // QA Round 3 P1 #1: check pending work NOW, not at the first
@@ -801,6 +806,34 @@ export class BotWorker {
         void this.pollPendingRollover().catch(() => undefined);
       });
     }
+  }
+
+  /**
+   * The CURRENT Durable harness (QA Round 5 P0): resolved at call
+   * time from the lazy getter when the facet supplied one, so a
+   * cold-start worker created before `SessionHarness` was
+   * contributed starts working the moment it appears.
+   */
+  private resolveHarness(): Harness | undefined {
+    return typeof this.harnessOption === "function"
+      ? this.harnessOption()
+      : this.harnessOption;
+  }
+
+  /**
+   * Start the pending-steward poll timer (QA Round 5 P1 #2:
+   * idempotent; called by the facet only once live). Unref'd: never
+   * keeps the process alive; lease claiming dedupes across workers.
+   */
+  startPendingPoll(intervalMs: number = DEFAULT_PENDING_POLL_MS): void {
+    if (this.pendingPollTimer !== null) return;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError(`Invalid pending poll interval: ${intervalMs}`);
+    }
+    this.pendingPollTimer = setInterval(() => {
+      void this.pollPendingRollover().catch(() => undefined);
+    }, intervalMs);
+    this.pendingPollTimer.unref?.();
   }
 
   /** Stop the pending-steward poll timer (tests / facet teardown). */
@@ -1261,6 +1294,9 @@ export class BotWorker {
         this.lastPollError = null;
         return false;
       }
+      // QA Round 5 P0: harness not contributed yet (cold start) —
+      // return cleanly; the harness-arrival routine polls again.
+      if (!this.resolveHarness()) return false;
       try {
         const chordContext = this.ambientChordContext();
         const conversation = await this.primaryConversation(chordContext);
@@ -1478,6 +1514,11 @@ export class BotWorker {
   ): Promise<BotSessionRecord | null> {
     this.lastDecision = decision;
     if (decision.action === "none") return null;
+    // QA Round 5 P0: without a Durable harness yet (cold start), do
+    // not claim anything — the operation stays pending for the poll
+    // that runs once `SessionHarness` arrives. Bookkeeping-only
+    // resumes (`executed`) need no harness and proceed.
+    if (this.operationState?.executed !== true && !this.resolveHarness()) return null;
     const action = decision.action;
     let state = this.operationState?.action === action ? this.operationState : null;
     const claimInput = {
@@ -1615,7 +1656,9 @@ export class BotWorker {
     }, renewEveryMs);
     (timer as { unref?: () => void }).unref?.();
     try {
-      return await this.harness.waitForTask(taskId, context);
+      const harness = this.resolveHarness();
+      if (!harness) throw new Error(`Durable harness unavailable for bot session: ${this.sessionId}`);
+      return await harness.waitForTask(taskId, context);
     } finally {
       clearInterval(timer);
     }
@@ -1732,7 +1775,7 @@ export class BotWorker {
     if (this.primaryConversationIdOption !== undefined) return this.primaryConversationIdOption;
     if (this.primaryConversationIdCache !== undefined) return this.primaryConversationIdCache;
     try {
-      const root = await this.harness.root?.(context);
+      const root = await this.resolveHarness()?.root?.(context);
       if (root) {
         this.primaryConversationIdCache = root.id;
         this.conversations.set(root.id, root);
@@ -1755,13 +1798,13 @@ export class BotWorker {
     if (id !== undefined) {
       const cached = this.conversations.get(id);
       if (cached) return cached;
-      const conversation = await this.harness.conversation(id, context);
+      const conversation = await this.resolveHarness()?.conversation(id, context);
       if (conversation) {
         this.conversations.set(id, conversation);
         return conversation;
       }
     }
-    const root = await this.harness.root?.(context).catch(() => undefined);
+    const root = await this.resolveHarness()?.root?.(context).catch(() => undefined);
     if (root) {
       this.primaryConversationIdCache = root.id;
       this.conversations.set(root.id, root);
@@ -1818,33 +1861,39 @@ export interface WorkerFacetDeps {
    * `BACKGROUND_CONTEXT` is used (never a bare `{}` with the real peer).
    */
   context?: () => Context;
+  /** Pending-poll interval the facet starts once live (default 2000ms; 0 disables). */
+  pendingPollMs?: number | undefined;
 }
 
 /**
  * Synchronous facet wiring, exactly as real Pi Roam 1.11.0 / chord
  * exposes it: `setup` serves the host-lifetime local object via
- * `host.serve(...)`; the host runs its factory with a `PartSelf`
- * (once the object is live — registries parked until usable), and the
- * factory reads `SessionHarness` + `WorkerRuntime` via
- * `self.registry(token).value`, gets the server bridge through
- * `self.get(WorkbenchBridgeContract, { session })`, and synchronously
- * `self.contribute(HarnessPlugins, [extension])`. No async work and no
- * dynamic import precede the contribution, so `setup` never returns
- * before the extension is installed. Registry/contract tokens are
- * shared by name+version, so the local structural tokens ARE the real
- * registries to a chord host (every plugin bundles its own copy).
- * Missing harness/session contributes nothing (the object stays idle
- * and is retried on its next attempt).
+ * `host.serve(...)`; the host runs its factory with a `PartSelf`.
+ *
+ * QA Round 5 lifecycle (cold start + staging):
+ * - The factory keeps REACTIVE registry handles and reads `.value`
+ *   lazily — on cold start `SessionHarness` may not be contributed
+ *   yet, and the old one-shot read + `return {}` was terminal
+ *   (Chord never retries a successfully-initialized object, so no
+ *   worker ever existed). The worker is created and its extension
+ *   contributed synchronously as soon as the session id is known,
+ *   with a LAZY harness getter (`harnessReg.value?.durable`).
+ * - Timers NEVER start in the constructor/factory: Chord's staging
+ *   pass (`recordFactory`) would leak them holding INERT proxies.
+ *   Polling starts only inside `self.onLive`, stops on ctx abort,
+ *   and `self.on(harnessReg, …)` re-polls the moment `durable`
+ *   arrives (only while live).
+ * - Hosts without routines (legacy fakes): the factory itself is
+ *   the live moment, so polling starts there as before.
+ * Registry/contract tokens are shared by name+version, so the
+ * local structural tokens ARE the real registries to a chord host.
  */
 export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): void {
   host.serve(BotSessionObject, (_params: unknown, self: PartSelf) => {
-    const open = deps.harness ? { durable: deps.harness } : self.registry<OpenHarness>(SessionHarness).value;
-    const runtime = self.registry<{ readonly session?: string }>(WorkerRuntime).value;
-    const sessionId = deps.sessionId ?? runtime?.session;
-    if (!open?.durable || !sessionId) return {};
-    // Bridge remote calls forward the active hook/tool context when it is
-    // a valid chord context, else the explicit supplier's, else the
-    // peer's BACKGROUND_CONTEXT — real chord rejects a plain `{}`.
+    const harnessReg = deps.harness ? undefined : self.registry<OpenHarness>(SessionHarness);
+    const runtimeReg = deps.sessionId
+      ? undefined
+      : self.registry<{ readonly session?: string }>(WorkerRuntime);
     const bridgeContextHolder: { current: unknown } = { current: undefined };
     // One resolver for bridge RPCs AND Durable calls made outside
     // hooks (QA Round 2): live hook context when there is one, else
@@ -1856,22 +1905,78 @@ export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): v
           ? bridgeContextHolder.current
           : deps.context?.(),
       );
-    const bridge =
-      deps.bridge ??
-      createWorkbenchBridgeClient(
-        self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
-        chordContext,
-      );
-    const worker = new BotWorker({
-      sessionId,
-      bridge,
-      bridgeContextHolder,
-      contextSupplier: chordContext,
-      pollOnStart: true,
-      harness: open.durable,
-      ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
-    });
-    self.contribute(HarnessPlugins, [worker.extension()]);
+    const hasHarness = (): boolean => deps.harness !== undefined || harnessReg?.value?.durable !== undefined;
+    const pollIntervalMs = deps.pendingPollMs ?? DEFAULT_PENDING_POLL_MS;
+    let worker: BotWorker | undefined;
+    let live = false;
+    const activate = (created: BotWorker): void => {
+      created.startPendingPoll(pollIntervalMs);
+      if (hasHarness()) {
+        void created.pollPendingRollover().catch(() => undefined);
+      }
+    };
+    const ensureWorker = (): BotWorker | undefined => {
+      if (worker) return worker;
+      const sessionId = deps.sessionId ?? runtimeReg?.value?.session;
+      if (!sessionId) return undefined;
+      const bridge =
+        deps.bridge ??
+        createWorkbenchBridgeClient(
+          self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
+          chordContext,
+        );
+      worker = new BotWorker({
+        sessionId,
+        bridge,
+        bridgeContextHolder,
+        contextSupplier: chordContext,
+        // Timers are started only once live (see onLive below); the
+        // constructor itself must stay timer-free for staging.
+        pendingPollMs: 0,
+        harness: () => deps.harness ?? harnessReg?.value?.durable,
+        ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
+      });
+      self.contribute(HarnessPlugins, [worker.extension()]);
+      if (live) activate(worker);
+      return worker;
+    };
+    // Harness arrival: poll the moment `durable` exists (only while live).
+    if (typeof self.on === "function" && harnessReg !== undefined) {
+      const harnessHandle: unknown = harnessReg;
+      self.on(harnessHandle, async () => {
+        if (!live) return;
+        const created = ensureWorker();
+        if (created) void created.pollPendingRollover().catch(() => undefined);
+      });
+    }
+    if (typeof self.on === "function" && runtimeReg !== undefined) {
+      const runtimeHandle: unknown = runtimeReg;
+      self.on(runtimeHandle, async () => {
+        ensureWorker();
+      });
+    }
+    if (typeof self.onLive === "function") {
+      self.onLive(async (ctx) => {
+        live = true;
+        const created = ensureWorker();
+        if (created) activate(created);
+        const signal = ctx.abortSignal;
+        if (signal) {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        live = false;
+        created?.stopPendingPoll();
+      });
+    }
+    const createdAtFactory = ensureWorker();
+    if (createdAtFactory && typeof self.onLive !== "function") {
+      // Legacy/fake hosts without routines: the factory run is live.
+      live = true;
+      activate(createdAtFactory);
+    }
     return {};
   });
 }

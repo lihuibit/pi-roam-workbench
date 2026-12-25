@@ -53,6 +53,24 @@ export interface PartSelf {
   registry<T>(token: unknown): { readonly value: T | undefined };
   get(type: unknown, params: unknown): ContractReference;
   contribute(token: unknown, value: unknown): void;
+  /**
+   * Declare a routine over a native watchable (a registry handle):
+   * `fn` gets the current value first, then one call per change.
+   * Routines start only once the owner is live (never during
+   * Chord's staging pass). Optional: absent on legacy/fake hosts.
+   */
+  on?(
+    source: unknown,
+    fn: (call: { readonly value: unknown }, ctx: Context) => void | Promise<void>,
+  ): void;
+  /**
+   * Declare a routine called once the owner is live; returning ends
+   * it, and the owner's end aborts its ctx (`ctx.abortSignal`).
+   * Optional: absent on legacy/fake hosts.
+   */
+  onLive?(
+    fn: (ctx: { readonly abortSignal?: AbortSignal | undefined }) => void | Promise<void>,
+  ): void;
 }
 
 /** A facet: the setup Pi Roam runs once per host (server per Pi, worker per session, web per tab). */

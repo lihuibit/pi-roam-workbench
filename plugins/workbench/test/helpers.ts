@@ -331,14 +331,100 @@ type ContractImplementation = Record<string, (args: any, context: any) => Promis
  * contributions. It also satisfies the facet-setup `FacetSelf`
  * (contribute-only) structurally.
  */
+interface FakeRegistryHandle {
+  readonly value: unknown;
+  readonly listeners: Set<(call: { readonly value: unknown }, ctx: object) => void | Promise<void>>;
+}
+
 export class FakeFacetSelf implements PartSelf {
   readonly contributions: Array<{ registry: unknown; value: unknown }> = [];
   /** Contract implementations by contract name (the cross-process boundary in tests). */
   readonly contractImplementations = new Map<string, ContractImplementation>();
   private readonly values = new Map<unknown, unknown>();
+  private readonly handles = new Map<unknown, FakeRegistryHandle>();
+  private readonly liveHandlers: Array<
+    (ctx: { readonly abortSignal?: AbortSignal | undefined }) => void | Promise<void>
+  > = [];
+  private liveController: AbortController | undefined;
+  private liveStarted = false;
 
   registry<T>(token: unknown): { value: T | undefined } {
-    return { value: this.values.get(token) as T | undefined };
+    let handle = this.handles.get(token);
+    if (!handle) {
+      const self = this;
+      handle = {
+        listeners: new Set(),
+        get value(): unknown {
+          return self.values.get(token);
+        },
+      };
+      this.handles.set(token, handle);
+    }
+    return handle as { value: T | undefined };
+  }
+
+  /** Set a registry value and notify `on(...)` listeners (once live). */
+  setRegistryValue(token: unknown, value: unknown): void {
+    this.values.set(token, value);
+    this.notify(token);
+  }
+
+  private notify(token: unknown): void {
+    if (!this.liveStarted) return;
+    const handle = this.handles.get(token);
+    if (!handle) return;
+    for (const listener of handle.listeners) {
+      void Promise.resolve(listener({ value: handle.value }, {})).catch(() => undefined);
+    }
+  }
+
+  /** Routine over a registry handle (QA Round 5): fires at goLive with the current value, then per change while live. */
+  on(
+    source: unknown,
+    fn: (call: { readonly value: unknown }, ctx: object) => void | Promise<void>,
+  ): void {
+    for (const handle of this.handles.values()) {
+      if ((handle as unknown) === source) {
+        handle.listeners.add(fn);
+        if (this.liveStarted) {
+          void Promise.resolve(fn({ value: handle.value }, {})).catch(() => undefined);
+        }
+        return;
+      }
+    }
+    throw new Error("FakeFacetSelf.on: source is not a registry handle from this self");
+  }
+
+  onLive(
+    fn: (ctx: { readonly abortSignal?: AbortSignal | undefined }) => void | Promise<void>,
+  ): void {
+    this.liveHandlers.push(fn);
+    if (this.liveStarted && this.liveController) {
+      void Promise.resolve(fn({ abortSignal: this.liveController.signal })).catch(() => undefined);
+    }
+  }
+
+  /** Test driver: mark live — fire pending `on` initials, then `onLive` handlers. */
+  goLive(): void {
+    if (this.liveStarted) return;
+    this.liveStarted = true;
+    this.liveController = new AbortController();
+    for (const handle of this.handles.values()) {
+      for (const listener of handle.listeners) {
+        void Promise.resolve(listener({ value: handle.value }, {})).catch(() => undefined);
+      }
+    }
+    const ctx = { abortSignal: this.liveController.signal };
+    for (const handler of this.liveHandlers) {
+      void Promise.resolve(handler(ctx)).catch(() => undefined);
+    }
+  }
+
+  /** Test driver: abort the live ctx (owner end). */
+  abortLive(): void {
+    this.liveStarted = false;
+    this.liveController?.abort();
+    this.liveController = undefined;
   }
 
   get(type: unknown): ContractReference {
@@ -357,6 +443,7 @@ export class FakeFacetSelf implements PartSelf {
   contribute(registry: unknown, value: unknown): void {
     this.contributions.push({ registry, value });
     this.values.set(registry, value);
+    this.notify(registry);
   }
 }
 

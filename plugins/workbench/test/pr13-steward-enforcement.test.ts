@@ -4,13 +4,15 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { estimateTokens } from "../../../packages/memory-core/src/index.ts";
 import { rolloverNoticeText } from "../app-ui.ts";
-import type { HookApi, Message, RunEndApi } from "../host.ts";
+import { HarnessPlugins, SessionHarness, type HookApi, type Message, type RunEndApi } from "../host.ts";
 import { isChordContext, piRoamPeer, resolveBridgeContext } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { botHeaderModel } from "../ui.ts";
-import { BotWorker, estimateContextTokens, requestContinuesToolLoop } from "../worker.ts";
+import { BotSessionObject, BotWorker, estimateContextTokens, requestContinuesToolLoop, setupWorkerFacet } from "../worker.ts";
 import {
   FakeConversation,
+  FakeFacetHost,
+  FakeFacetSelf,
   FakeHarness,
   createTempWorkbench,
   extensionTool,
@@ -1014,6 +1016,80 @@ describe("QA Round 3: startup poll + held wake + sweep lease reset + localized r
       assert.equal(header.lastRolloverReason, "manual", "header carries the structured code");
       assert.equal(botHeaderModel(header, "zh").lastRolloverLabel, "手动换段");
       assert.equal(botHeaderModel(header, "en").lastRolloverLabel, "Manual rollover");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("QA Round 5: cold-start harness race + staging timer lifecycle", () => {
+  it("factory with NO SessionHarness yet still contributes; harness arrival (live) polls and completes the rollover", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      tmp.server.requestBotRollover("planner", "manual");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const fakeHarness = new FakeHarness(conversation);
+      const host = new FakeFacetHost();
+      setupWorkerFacet(host, { bridge: tmp.server, sessionId, pendingPollMs: 0 });
+      const self = new FakeFacetSelf();
+      const factory = host.factoryFor(BotSessionObject) as (params: unknown, self: unknown) => unknown;
+      factory({}, self);
+      assert.ok(
+        self.contributions.some((entry) => entry.registry === HarnessPlugins),
+        "extension contributed synchronously despite missing harness (no terminal return {})",
+      );
+      self.goLive();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(conversation.resetCalls.length, 0, "no harness yet: poll returns cleanly, op untouched");
+      assert.ok((await tmp.server.botSession(sessionId)).pending_rollover != null);
+
+      self.setRegistryValue(SessionHarness, { durable: fakeHarness });
+      const deadline = Date.now() + 4000;
+      let part = 1;
+      while (Date.now() < deadline) {
+        part = (await tmp.server.botSession(sessionId)).part;
+        if (part === 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(part, 2, "harness arrival triggered poll -> rollover completed");
+      assert.equal(conversation.resetCalls.length, 1);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("staging (factory only) starts ZERO timers/polls; onLive starts polling; abort stops it cleanly", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      let botSessionCalls = 0;
+      const countingBridge = Object.create(tmp.server) as typeof tmp.server;
+      const originalBotSession = tmp.server.botSession.bind(tmp.server);
+      countingBridge.botSession = async (id: string) => {
+        botSessionCalls += 1;
+        return originalBotSession(id);
+      };
+      const host = new FakeFacetHost();
+      setupWorkerFacet(host, { bridge: countingBridge, sessionId, pendingPollMs: 20 });
+      const self = new FakeFacetSelf();
+      const factory = host.factoryFor(BotSessionObject) as (params: unknown, self: unknown) => unknown;
+      factory({}, self);
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      assert.equal(botSessionCalls, 0, "staging pass: zero polls, zero timers");
+
+      self.goLive();
+      const deadline = Date.now() + 4000;
+      while (botSessionCalls === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(botSessionCalls > 0, "onLive started polling");
+
+      self.abortLive();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const settledCount = botSessionCalls;
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      assert.equal(botSessionCalls, settledCount, "abort stopped the poll timer (no leak)");
     } finally {
       tmp.cleanup();
     }
