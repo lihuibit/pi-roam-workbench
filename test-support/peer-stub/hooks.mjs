@@ -20,6 +20,9 @@ const PEER_SPECIFIERS = new Set([
   "@earendil-works/pi-roam/v1/web",
   "@earendil-works/pi-roam/v1/web/coding",
   "@earendil-works/pi-roam/v1/web/transcript",
+  "@earendil-works/pi-roam/v1/web/terminals",
+  "@earendil-works/pi-roam/v1/web/files",
+  "@earendil-works/pi-roam/v1/web/sessions",
   "react",
 ]);
 

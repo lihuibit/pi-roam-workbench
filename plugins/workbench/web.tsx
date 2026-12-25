@@ -21,15 +21,18 @@
 // as well as in a real page.
 
 import { defineFacet } from "./host.ts";
-import { registerWorkbenchWeb } from "./ui.ts";
+import { registerWorkbenchApp, registerWorkbenchWeb } from "./ui.ts";
 import {
   buildSidePartEntry,
   CodingRailSectionsToken,
+  registerAppView,
   registerComposerPart,
   SessionPartsToken,
   TranslationsToken,
+  WorkbenchAppId,
   WorkbenchMemorySideToken,
   WorkbenchSideIcon,
+  workbenchWebIcon,
   registerPageHold,
   registerWebCommand,
   webMessageTitle,
@@ -39,11 +42,13 @@ import {
   BotComposerBadgeWrapper,
   BotSessionHeaderWrapper,
   BotSideCommandsWrapper,
+  WorkbenchAppWrapper,
   WorkbenchCommandHoldWrapper,
   WorkbenchRailSectionWrapper,
 } from "./web-wrappers.ts";
 
 export {
+  WorkbenchAppWrapper,
   BotComposerBadgeWrapper,
   BotSessionHeaderWrapper,
   BotSideCommandsWrapper,
@@ -74,5 +79,15 @@ export default defineFacet((_host, self) => {
     sideIcon: WorkbenchSideIcon,
     composerBadgeComponent: BotComposerBadgeWrapper,
     composerPartFn: registerComposerPart,
+  });
+  // Standalone Workbench app (`lihui.workbench.app`): a Home-screen
+  // card beside Coding through the official `appView` API. The
+  // additive Coding App integration above stays untouched.
+  registerWorkbenchApp(self, {
+    appViewFn: registerAppView,
+    appId: WorkbenchAppId,
+    titleFor: webMessageTitle,
+    icon: workbenchWebIcon("SmartToyIcon"),
+    component: WorkbenchAppWrapper,
   });
 });
