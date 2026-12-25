@@ -18,7 +18,9 @@
 import type {
   BotHeaderView,
   CognitionPanelView,
+  ConventionLayer,
   CreateWorkspaceBotInput,
+  LayeredConventionsView,
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
@@ -42,6 +44,8 @@ export interface CreateWorkspaceBotFormValues {
   readonly workspaceDir: string;
   readonly botId: string;
   readonly botName: string;
+  /** Optional new Bot profile (who it is / what it is responsible for); empty/absent means no profile. */
+  readonly botProfile?: string | undefined;
   /** Optional Bot main model; empty means the session defaults. */
   readonly model: string;
 }
@@ -60,7 +64,7 @@ export interface CreateWorkspaceBotFormState {
 /** A fresh, empty creation form (no field touched). */
 export function initialCreateWorkspaceBotFormState(): CreateWorkspaceBotFormState {
   return {
-    values: { workspaceId: "", workspaceName: "", workspaceDir: "", botId: "", botName: "", model: "" },
+    values: { workspaceId: "", workspaceName: "", workspaceDir: "", botId: "", botName: "", botProfile: "", model: "" },
     workspaceIdTouched: false,
     botIdTouched: false,
   };
@@ -147,6 +151,7 @@ export function createWorkspaceBotInputFromValues(values: CreateWorkspaceBotForm
       botId: values.botId.trim(),
       name: values.botName.trim() || values.botId.trim(),
       workspaceId,
+      ...(values.botProfile && values.botProfile.trim().length > 0 ? { role: values.botProfile.trim() } : {}),
       ...(model.length > 0 ? { mainModel: model } : {}),
     },
   };
@@ -164,6 +169,14 @@ export interface UiEnv {
   onConventionsDraft?: ((botId: string, content: string) => void) | undefined;
   /** Conventions editor save: persist the user's verbatim text through the UI bridge. */
   onSaveConventions?: ((botId: string, content: string) => void | Promise<void>) | undefined;
+  /** Layered conventions editor: selected layer changed (global/workspace/bot). */
+  onConventionLayer?: ((botId: string, layer: ConventionLayer) => void) | undefined;
+  /** Layered conventions editor save: persist one layer's verbatim text through the UI bridge. */
+  onSaveLayerConventions?: ((botId: string, layer: ConventionLayer, content: string) => void | Promise<void>) | undefined;
+  /** Profile editor draft edited: name and/or profile (controlled inputs). */
+  onBotProfileDraft?: ((botId: string, patch: { name?: string; profile?: string }) => void) | undefined;
+  /** Profile editor save: persist this Bot's name/profile only (never conventions). */
+  onSaveBotProfile?: ((botId: string, input: { name?: string; profile?: string }) => void | Promise<void>) | undefined;
   /** A history version was picked for diffing in the cognition panel. */
   onSelectHistory?: ((botId: string, historyName: string) => void) | undefined;
   /** One-click cognition rollback to a history version. */
@@ -490,6 +503,22 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
     field(m.workspaceId, "data-create-workspace-id", "workspaceId", m.workspaceId),
     field(m.botName, "data-create-bot-name", "botName", m.botName),
     field(m.botId, "data-create-bot-id", "botId", m.botId),
+    h(
+      "label",
+      { style: fieldStyle, "data-create-field": "botProfile" },
+      m.botProfile,
+      h("textarea", {
+        style: { ...inputStyle, minHeight: 56, resize: "vertical" as const },
+        "data-create-bot-profile": "",
+        name: "botProfile",
+        rows: 3,
+        placeholder: m.botProfileHint,
+        value: values.botProfile ?? "",
+        onChange: (event: { target?: { value?: unknown } } | undefined) =>
+          env.onCreateWorkspaceBotField?.("botProfile", fieldEventValue(event)),
+      }),
+      h("span", { style: { fontSize: 11, opacity: 0.75 } }, m.botProfileHint),
+    ),
     field(m.botModel, "data-create-model", "model", m.botModel),
     h(
       "div",
@@ -820,6 +849,18 @@ export interface ConventionsPanelProps {
   readonly botId: string;
   readonly content: string;
   readonly draft?: string | undefined;
+  /** All three convention layers when loaded; enables the layer selector (legacy single-layer mode otherwise). */
+  readonly layered?: LayeredConventionsView | undefined;
+  /** Selected convention layer (default "bot"); ignored without `layered`. */
+  readonly layer?: ConventionLayer | undefined;
+  /** Saved Bot name; providing it enables the profile editor block. */
+  readonly botName?: string | undefined;
+  /** Saved Bot profile text (registry role); pairs with `botName`. */
+  readonly profile?: string | undefined;
+  /** Profile draft name (controlled input); falls back to `botName`. */
+  readonly draftName?: string | undefined;
+  /** Profile draft text (controlled textarea); falls back to `profile`. */
+  readonly draftProfile?: string | undefined;
   /** Whether the editor body is shown under the toggle header (default: shown). */
   readonly expanded?: boolean | undefined;
   /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
@@ -827,16 +868,22 @@ export interface ConventionsPanelProps {
 }
 
 /**
- * Conventions panel: the user's verbatim `conventions.md` in an
- * editor, saveable only through the UI bridge (`onSaveConventions`
- * is wired by the host wrapper to `saveConventions`). There is no
- * model-side path to this component's save. The header row toggles
- * the body collapsed/expanded (`onToggleConventionsPanel`).
+ * Conventions panel: the user's verbatim conventions in an editor,
+ * saveable only through the UI bridge (`onSaveLayerConventions` for
+ * the selected layer when layered data is supplied, else the legacy
+ * `onSaveConventions`). There is no model-side path to this save.
+ * Above the layers, when `botName` is supplied, sits the Bot's own
+ * profile editor (name/profile only — saving it can never touch
+ * conventions). The header row toggles the body collapsed/expanded
+ * (`onToggleConventionsPanel`).
  */
 export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unknown {
   const { h } = env;
   const m = messages[workbenchUiLocale(env, props.locale)];
-  const value = props.draft ?? props.content;
+  const layered = props.layered;
+  const layer: ConventionLayer = props.layer ?? "bot";
+  const savedContent = layered !== undefined ? layered[layer] : props.content;
+  const value = props.draft ?? savedContent;
   const expanded = props.expanded ?? true;
   const toggle = h(
     "button",
@@ -852,23 +899,89 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
   if (!expanded) {
     return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, toggle);
   }
-  return h(
-    "section",
-    { "data-conventions-panel": props.botId, style: panelStyle },
-    toggle,
+  const editorStyle = {
+    width: "100%",
+    boxSizing: "border-box" as const,
+    minHeight: 80,
+    padding: "6px 8px",
+    borderRadius: 6,
+    border: "1px solid rgba(127,127,127,0.45)",
+    background: "transparent",
+    color: "inherit",
+    fontSize: 13,
+  };
+  const parts: unknown[] = [toggle];
+  if (props.botName !== undefined) {
+    const nameValue = props.draftName ?? props.botName;
+    const profileValue = props.draftProfile ?? props.profile ?? "";
+    parts.push(
+      h(
+        "label",
+        { style: { ...fieldStyle, marginTop: 6 }, "data-profile-name-field": "" },
+        m.botProfile,
+        h("input", {
+          style: inputStyle,
+          "data-profile-name": "",
+          value: nameValue,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onBotProfileDraft?.(props.botId, {
+              name: typeof event?.target?.value === "string" ? event.target.value : "",
+            }),
+        }),
+      ),
+      h("textarea", {
+        "data-profile-editor": "",
+        style: { ...editorStyle, minHeight: 56, resize: "vertical" as const, marginTop: 6 },
+        rows: 3,
+        placeholder: m.botProfileHint,
+        value: profileValue,
+        onChange: (event: { target?: { value?: unknown } } | undefined) =>
+          env.onBotProfileDraft?.(props.botId, {
+            profile: typeof event?.target?.value === "string" ? event.target.value : "",
+          }),
+      }),
+      h(
+        "button",
+        {
+          type: "button",
+          style: { ...primaryButtonStyle, marginTop: 6 },
+          "data-profile-save": "",
+          onClick: () =>
+            void env.onSaveBotProfile?.(props.botId, { name: nameValue, profile: profileValue }),
+        },
+        m.saveProfile,
+      ),
+    );
+  }
+  if (layered !== undefined) {
+    const layerButton = (key: ConventionLayer, label: string): unknown =>
+      h(
+        "button",
+        {
+          type: "button",
+          "data-conv-layer-panel": key,
+          style:
+            layer === key
+              ? { ...primaryButtonStyle, padding: "3px 10px", marginRight: 4 }
+              : { ...secondaryButtonStyle, padding: "3px 10px", marginRight: 4 },
+          onClick: () => env.onConventionLayer?.(props.botId, key),
+        },
+        label,
+      );
+    parts.push(
+      h(
+        "div",
+        { style: { marginTop: 10, marginBottom: 6 }, "data-conv-layers-panel": "" },
+        layerButton("global", m.convLayerGlobal),
+        layerButton("workspace", m.convLayerWorkspace),
+        layerButton("bot", m.convLayerBot),
+      ),
+    );
+  }
+  parts.push(
     h("textarea", {
       "data-conventions-editor": "",
-      style: {
-        width: "100%",
-        boxSizing: "border-box",
-        minHeight: 80,
-        padding: "6px 8px",
-        borderRadius: 6,
-        border: "1px solid rgba(127,127,127,0.45)",
-        background: "transparent",
-        color: "inherit",
-        fontSize: 13,
-      },
+      style: editorStyle,
       value,
       onChange: (event: { target?: { value?: unknown } } | undefined) =>
         env.onConventionsDraft?.(props.botId, typeof event?.target?.value === "string" ? event.target.value : ""),
@@ -879,11 +992,18 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
         type: "button",
         style: { ...primaryButtonStyle, marginTop: 6 },
         "data-conventions-save": "",
-        onClick: () => void env.onSaveConventions?.(props.botId, value),
+        onClick: () => {
+          if (layered !== undefined && env.onSaveLayerConventions !== undefined) {
+            void env.onSaveLayerConventions(props.botId, layer, value);
+          } else {
+            void env.onSaveConventions?.(props.botId, value);
+          }
+        },
       },
       m.save,
     ),
   );
+  return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, ...parts);
 }
 
 /** The cognition panel's props: the panel data, and the history version picked for diffing. */

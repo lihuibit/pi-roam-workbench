@@ -573,10 +573,10 @@ describe("PR #9b: side panel, SessionCommands rollover and composer badge render
           assert.equal(args["sessionId"], "sess-1");
           return HEADER;
         },
-        readConventions: async (args) => {
-          calls.push({ method: "readConventions", args });
-          return { botId: "planner", content: "- rule" };
-        },
+        readLayeredConventions: async (args) => {
+          calls.push({ method: "readLayeredConventions", args });
+          return { botId: "planner", workspaceId: "ws-a", global: "", workspace: "", bot: "- rule" };
+          },
         cognitionPanel: async (args) => {
           calls.push({ method: "cognitionPanel", args });
           return { botId: "planner", current: "# v1", history: [], pendingChecks: [] };

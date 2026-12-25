@@ -734,10 +734,10 @@ describe("PR #10 WorkbenchAppWrapper: unbound Bot click ensures its session", ()
         calls.push({ method: "ensureBotSession", args });
         return SNAPSHOT.workspaces[0]!.bots[0];
       },
-      readConventions: async (args) => {
-        calls.push({ method: "readConventions", args });
-        return { botId: "pm", content: "" };
-      },
+      readLayeredConventions: async (args) => {
+        calls.push({ method: "readLayeredConventions", args });
+        return { botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "" };
+        },
       cognitionPanel: async (args) => {
         calls.push({ method: "cognitionPanel", args });
         return { botId: "pm", current: "", history: [], pendingChecks: [] };
@@ -848,7 +848,7 @@ describe("PR #10 QA: top-bar 中 / EN live locale switcher", () => {
       const hooks = new FakeHooks();
       const plain: Plain = {
         workbenchSnapshot: async () => SNAPSHOT,
-        readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+        readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "- be kind" }),
         cognitionPanel: async () => COGNITION,
         botHeader: async () => HEADER,
       };
@@ -890,7 +890,7 @@ describe("PR #10 QA: top-bar 中 / EN live locale switcher", () => {
       const hooks = new FakeHooks();
       const plain: Plain = {
         workbenchSnapshot: async () => SNAPSHOT,
-        readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+        readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "- be kind" }),
         cognitionPanel: async () => COGNITION,
         botHeader: async () => HEADER,
       };
@@ -940,17 +940,23 @@ describe("PR #10 QA: conventionsDraft preserved across background refresh; reset
         calls.push({ method: "workbenchSnapshot", args });
         return twoBots;
       },
-      readConventions: async (args) => {
-        calls.push({ method: "readConventions", args });
+      readLayeredConventions: async (args) => {
+        calls.push({ method: "readLayeredConventions", args });
         const botId = String(args["botId"]);
-        return { botId, content: savedContent.get(botId) ?? "" };
+        return {
+          botId,
+          workspaceId: "ws-a",
+          global: "",
+          workspace: "",
+          bot: savedContent.get(botId) ?? "",
+        };
       },
       cognitionPanel: async () => COGNITION,
       botHeader: async () => HEADER,
-      saveConventions: async (args) => {
-        calls.push({ method: "saveConventions", args });
-        savedContent.set(String(args["botId"]), String(args["content"]));
-        return { botId: args["botId"], content: args["content"], eventId: 7 };
+      saveLayerConventions: async (args) => {
+        calls.push({ method: "saveLayerConventions", args });
+        if (args["layer"] === "bot") savedContent.set(String(args["botId"]), String(args["content"]));
+        return { botId: args["botId"], workspaceId: "ws-a", layer: args["layer"], content: args["content"], eventId: 7 };
       },
     };
     const deps = fakeDeps(hooks, plain, { locale: "en", useRegistry: () => [] });
@@ -1020,10 +1026,10 @@ describe("PR #10 QA: conventionsDraft preserved across background refresh; reset
     await settle();
     tree = render();
     assert.equal(editorValue(tree), "- qa rule v2", "post-save external change visible (draft cleared)");
-    const saveCalls = calls.filter((call) => call.method === "saveConventions");
+    const saveCalls = calls.filter((call) => call.method === "saveLayerConventions");
     assert.deepEqual(
       saveCalls.map((call) => call.args),
-      [{ botId: "qa", content: "- qa edit" }],
+      [{ botId: "qa", layer: "bot", content: "- qa edit" }],
     );
   });
 });
@@ -1038,7 +1044,7 @@ describe("PR #10 QA: conventionsDraft preserved across background refresh; reset
 describe("PR #10 QA R2: WorkbenchStandaloneContext suppresses duplicated Coding panels", () => {
   const r2plain = (): Plain => ({
     botHeader: async () => HEADER,
-    readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+    readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "- be kind" }),
     cognitionPanel: async () => COGNITION,
     workbenchSnapshot: async () => SNAPSHOT,
   });
@@ -1143,7 +1149,7 @@ describe("PR #10 QA R2: created-session toast copy never duplicates 会话/Sessi
         createdAt: 1_700_000_100_000,
         handedOffToBotId: null,
       }),
-      readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+      readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "- be kind" }),
       cognitionPanel: async () => COGNITION,
       botHeader: async () => HEADER,
     };
@@ -1318,10 +1324,10 @@ describe("PR #10 QA R3 (items 1+2): archive confirmation/navigation and workspac
         calls.push({ method: "workbenchSnapshot", args });
         return snapshot();
       },
-      readConventions: async (args) => {
-        calls.push({ method: "readConventions", args });
-        return { botId: String(args["botId"] ?? "pm"), content: "- rule" };
-      },
+      readLayeredConventions: async (args) => {
+        calls.push({ method: "readLayeredConventions", args });
+        return { botId: String(args["botId"] ?? "pm"), workspaceId: "ws-a", global: "", workspace: "", bot: "- rule" };
+        },
       cognitionPanel: async () => COGNITION,
       botHeader: async () => HEADER,
       archiveWorkspaceAgentSession: async (args) => {
@@ -1526,7 +1532,7 @@ describe("PR #10: WorkbenchAppWrapper renders in real React 19 + jsdom (peer ins
       const act = React.act;
       const plain: Plain = {
         workbenchSnapshot: async () => SNAPSHOT,
-        readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+        readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "- be kind" }),
         cognitionPanel: async () => COGNITION,
         botHeader: async () => HEADER,
       };
@@ -1571,4 +1577,91 @@ describe("PR #10: WorkbenchAppWrapper renders in real React 19 + jsdom (peer ins
       }
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// PR #11: profile editor + three-layer conventions in the Memory tab
+// ---------------------------------------------------------------------------
+
+describe("PR #11: standalone app profile + layered conventions editor", () => {
+  const layered = {
+    botId: "pm",
+    workspaceId: "ws-a",
+    global: "- 全局约定 G\n",
+    workspace: "- 工作区约定 W\n",
+    bot: "- 本 Bot 约定 B\n",
+  };
+
+  it("renders profile editor and layer selector; layer click + save route the selected layer", () => {
+    const layerClicks: string[] = [];
+    const saves: Array<{ botId: string; content: string }> = [];
+    const profileSaves: Array<{ botId: string; input: { name?: string; profile?: string } }> = [];
+    const env = baseEnv({
+      onConventionLayer: (layer) => layerClicks.push(layer),
+      onSaveConventions: (botId, content) => saves.push({ botId, content }),
+      onSaveBotProfile: (botId, input) => profileSaves.push({ botId, input }),
+    });
+    const tree = WorkbenchApp(
+      baseProps({
+        inspTab: "memory",
+        memTab: "conv",
+        layered,
+        conventionLayer: "workspace",
+        conventionsDraft: "- 工作区约定 W edit\n",
+      }),
+      env,
+    );
+    // Profile editor seeded from the Bot record (name PM, role steward).
+    const nameInput = findByData(tree, "data-profile-name");
+    assert.ok(nameInput, "profile name input rendered");
+    assert.equal(nameInput.props["value"], "PM");
+    const profileEditor = findByData(tree, "data-profile-editor");
+    assert.ok(profileEditor, "profile textarea rendered");
+    assert.equal(profileEditor.props["value"], "steward");
+    // Layer selector: three layers, workspace selected, workspace file path shown.
+    for (const layer of ["global", "workspace", "bot"]) {
+      assert.ok(findByData(tree, "data-conv-layer", layer), `${layer} pill rendered`);
+    }
+    assert.match(textOf(tree), /workspaces\/ws-a\/conventions\.md/);
+    const editor = findByData(tree, "data-conventions-editor");
+    assert.equal(editor?.props["value"], "- 工作区约定 W edit\n", "editor shows the selected layer's draft");
+    click(findByData(tree, "data-conv-layer", "global"));
+    assert.deepEqual(layerClicks, ["global"]);
+    click(findByData(tree, "data-act-save-conventions"));
+    assert.deepEqual(saves, [{ botId: "pm", content: "- 工作区约定 W edit\n" }]);
+    // Profile save is disabled until a draft differs; with a draft it sends name+profile only.
+    const profileSave = findByData(tree, "data-act-save-profile");
+    assert.ok(profileSave, "save-profile button rendered");
+    assert.equal(profileSave.props["disabled"], true, "profile save disabled while clean");
+    const dirty = WorkbenchApp(
+      baseProps({
+        inspTab: "memory",
+        memTab: "conv",
+        layered,
+        profileDraft: "新的简介",
+      }),
+      env,
+    );
+    click(findByData(dirty, "data-act-save-profile"));
+    assert.deepEqual(profileSaves, [{ botId: "pm", input: { name: "PM", profile: "新的简介" } }]);
+  });
+
+  it("new-Bot modal carries a profile field bound to modalValues.botProfile", () => {
+    const fields: Array<[string, string]> = [];
+    const env = baseEnv({
+      onModalField: (field, value) => fields.push([field, value]),
+    });
+    const tree = WorkbenchApp(
+      baseProps({
+        modal: { kind: "newBot", mode: "existing" },
+        modalValues: { ...initialWorkbenchAppModalValues, botName: "Arch", botProfile: "负责派活" },
+      }),
+      env,
+    );
+    const profile = findByData(tree, "data-modal-field", "botProfile");
+    assert.ok(profile, "botProfile modal field rendered");
+    assert.equal(profile.props["value"], "负责派活");
+    (profile.props["onChange"] as (e: unknown) => void)({ target: { value: "改后的简介" } });
+    assert.deepEqual(fields, [["botProfile", "改后的简介"]]);
+  });
 });

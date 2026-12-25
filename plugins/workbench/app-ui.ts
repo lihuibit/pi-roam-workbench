@@ -12,7 +12,9 @@
 import type {
   BotHeaderView,
   CognitionPanelView,
+  ConventionLayer,
   ConventionsView,
+  LayeredConventionsView,
   WorkbenchBotView,
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
@@ -53,6 +55,8 @@ export interface WorkbenchAppModalValues {
   readonly workspaceName: string;
   readonly workspaceDir: string;
   readonly botName: string;
+  /** New Bot's profile (who it is / what it is responsible for); optional. */
+  readonly botProfile: string;
   readonly workspacePick: string;
   readonly sessionTitle: string;
 }
@@ -61,6 +65,7 @@ export const initialWorkbenchAppModalValues: WorkbenchAppModalValues = {
   workspaceName: "",
   workspaceDir: "",
   botName: "",
+  botProfile: "",
   workspacePick: "",
   sessionTitle: "",
 };
@@ -106,6 +111,14 @@ export interface WorkbenchAppEnv {
   onPaletteIndex?: ((index: number) => void) | undefined;
   onSaveConventions?: ((botId: string, content: string) => void) | undefined;
   onConventionsDraft?: ((content: string) => void) | undefined;
+  /** Memory panel: which convention layer the editor shows/saves. */
+  onConventionLayer?: ((layer: ConventionLayer) => void) | undefined;
+  /** Memory panel: profile name draft edited (controlled input state). */
+  onBotNameDraft?: ((value: string) => void) | undefined;
+  /** Memory panel: profile text draft edited (controlled textarea state). */
+  onBotProfileDraft?: ((value: string) => void) | undefined;
+  /** Memory panel: save this Bot's name/profile (never conventions). */
+  onSaveBotProfile?: ((botId: string, input: { name?: string; profile?: string }) => void) | undefined;
   onSelectHistory?: ((name: string) => void) | undefined;
   onRollbackCognition?: ((botId: string, name: string) => void) | undefined;
   onRollover?: ((sessionId: string) => void) | undefined;
@@ -135,6 +148,13 @@ export interface WorkbenchAppProps {
   readonly header: BotHeaderView | null;
   readonly conventions: ConventionsView | null;
   readonly conventionsDraft: string | null;
+  /** All three convention layers when loaded (preferred over `conventions`); null keeps the legacy single-layer editor. */
+  readonly layered?: LayeredConventionsView | null | undefined;
+  /** Selected convention layer in the memory editor (default "bot"). */
+  readonly conventionLayer?: ConventionLayer | undefined;
+  /** Profile editor drafts; null falls back to the Bot record's name/role. */
+  readonly profileNameDraft?: string | null | undefined;
+  readonly profileDraft?: string | null | undefined;
   readonly cognition: CognitionPanelView | null;
   readonly selectedHistoryName: string;
   readonly pendingChecksDone: readonly string[];
@@ -1102,18 +1122,98 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
     ),
   );
   if (props.memTab === "conv") {
-    const content = props.conventions?.content ?? "";
+    const layered = props.layered ?? null;
+    const layer: ConventionLayer = props.conventionLayer ?? "bot";
+    const content = layered !== null ? layered[layer] : (props.conventions?.content ?? "");
     const draft = props.conventionsDraft ?? content;
     const dirty = draft !== content;
+    const filePath =
+      layered === null
+        ? `bots/${botId}/conventions.md`
+        : layer === "global"
+          ? "global/conventions.md"
+          : layer === "workspace"
+            ? `workspaces/${layered.workspaceId}/conventions.md`
+            : `bots/${botId}/conventions.md`;
+    // Profile editor (this Bot's own name/profile — never conventions):
+    // drafts fall back to the registry record until the user types.
+    const savedName = view.bot.name;
+    const savedProfile = view.bot.role;
+    const nameDraft = props.profileNameDraft ?? savedName;
+    const profileDraft = props.profileDraft ?? savedProfile;
+    const profileDirty = nameDraft !== savedName || profileDraft !== savedProfile;
+    const layerPills =
+      layered === null
+        ? null
+        : h(
+            "div",
+            { className: "wb-subpills", "data-conv-layers": "" },
+            (
+              [
+                ["global", m.convLayerGlobal],
+                ["workspace", m.convLayerWorkspace],
+                ["bot", m.convLayerBot],
+              ] as Array<[ConventionLayer, string]>
+            ).map(([key, label]) =>
+              h(
+                "button",
+                {
+                  className: layer === key ? "on" : "",
+                  "data-conv-layer": key,
+                  onClick: () => env.onConventionLayer?.(key),
+                },
+                label,
+              ),
+            ),
+          );
     return h(
       "div",
       null,
       subpills,
       h(
         "div",
+        { className: "wb-field" },
+        h("label", null, m.botProfile),
+        h("input", {
+          "data-profile-name": "",
+          value: nameDraft,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onBotNameDraft?.(fieldValue(event)),
+        }),
+        h("div", { className: "wb-hint" }, m.botProfileHint),
+      ),
+      h("textarea", {
+        className: "wb-md-edit wb-profile-edit",
+        "data-profile-editor": "",
+        spellCheck: false,
+        rows: 3,
+        placeholder: m.botProfileHint,
+        value: profileDraft,
+        onChange: (event: { target?: { value?: unknown } } | undefined) =>
+          env.onBotProfileDraft?.(fieldValue(event)),
+      }),
+      h(
+        "div",
+        { className: "wb-md-foot" },
+        h("span", { className: "wb-sp" }),
+        h(
+          "button",
+          {
+            className: "wb-btn primary sm",
+            "data-act-save-profile": "",
+            disabled: !profileDirty,
+            onClick: () => env.onSaveBotProfile?.(botId, { name: nameDraft, profile: profileDraft }),
+          },
+          wbIcon(env, "CheckIcon", "wb-ic xs"),
+          m.saveProfile,
+        ),
+      ),
+      layerPills,
+      h(
+        "div",
         { className: "wb-file-h" },
         wbIcon(env, "DescriptionIcon", "wb-ic xs"),
-        h("span", { className: "wb-mono" }, `bots/${botId}/conventions.md`),
+        h("span", { className: "wb-mono" }, filePath),
         dirty
           ? h("span", { className: "wb-unsaved" }, `● ${m.unsavedChanges}`)
           : h("span", { className: "wb-saved" }, wbIcon(env, "CheckIcon", "wb-ic xs"), m.savedState),
@@ -1928,6 +2028,23 @@ export function WorkbenchModals(props: WorkbenchAppProps, env: WorkbenchAppEnv):
   }
   if (isBot) {
     body.push(textField(env, m.botName, "botName", values.botName, { placeholder: "Architect" }));
+    body.push(
+      h(
+        "div",
+        { className: "wb-field" },
+        h("label", null, m.botProfile),
+        h("textarea", {
+          className: "wb-md-edit wb-profile-edit",
+          "data-modal-field": "botProfile",
+          rows: 3,
+          placeholder: m.botProfileHint,
+          value: values.botProfile,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onModalField?.("botProfile", fieldValue(event)),
+        }),
+        h("div", { className: "wb-hint" }, m.botProfileHint),
+      ),
+    );
   }
   return modalShell(
     props,

@@ -19,8 +19,11 @@ import {
   WorkbenchUiContract,
   resolveBridgeContext,
   type BotHeaderView,
+  type BotRecord,
   type CognitionPanelView,
+  type ConventionLayer,
   type ConventionsView,
+  type LayeredConventionsView,
   type WorkbenchBotView,
   type WorkbenchSnapshot,
 } from "./contract.ts";
@@ -383,9 +386,13 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
   const plain = plainOf(hold);
   const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
-  const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
+  const [layered, setLayered] = useStateHook<LayeredConventionsView | null>(null);
+  const [botRecord, setBotRecord] = useStateHook<BotRecord | null>(null);
+  const [convLayer, setConvLayer] = useStateHook<ConventionLayer>("bot");
+  const [layerDrafts, setLayerDrafts] = useStateHook<Partial<Record<ConventionLayer, string>>>({});
+  const [profileDrafts, setProfileDrafts] = useStateHook<{ name?: string; profile?: string }>({});
+  const [draftOwnerA] = useStateHook<{ botId: string | null }>({ botId: null });
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
-  const [draft, setDraft] = useStateHook<string | null>(null);
   const [selectedHistory, setSelectedHistory] = useStateHook("");
   const [conventionsOpen, setConventionsOpen] = useStateHook(true);
   const [cognitionOpen, setCognitionOpen] = useStateHook(true);
@@ -402,19 +409,32 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         setError(null);
         const botId = nextHeader?.botId;
         if (botId) {
-          const [nextConventions, nextCognition] = await Promise.all([
-            callUi<ConventionsView>(plain, "readConventions", { botId }),
+          if (draftOwnerA.botId !== botId) {
+            draftOwnerA.botId = botId;
+            setLayerDrafts({});
+            setProfileDrafts({});
+            setConvLayer("bot");
+          }
+          const [nextLayered, nextCognition, nextSnapshot] = await Promise.all([
+            callUi<LayeredConventionsView>(plain, "readLayeredConventions", { botId }),
             callUi<CognitionPanelView>(plain, "cognitionPanel", { botId }),
+            callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {}),
           ]);
           if (!live) return;
-          setConventions(nextConventions);
+          setLayered(nextLayered);
           setCognition(nextCognition);
+          setBotRecord(
+            nextSnapshot.workspaces
+              .flatMap((group) => group.bots)
+              .find((view) => view.bot.botId === botId)?.bot ?? null,
+          );
         }
       } catch (caught) {
         if (!live) return;
         if (isUnknownBotSession(caught)) {
           setHeader(null);
-          setConventions(null);
+          setLayered(null);
+          setBotRecord(null);
           setCognition(null);
         } else {
           setError(errorText(caught));
@@ -460,11 +480,24 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
     h,
     locale,
     onRollover: rollover,
-    onConventionsDraft: (_botId, content) => setDraft(content),
+    onConventionsDraft: (_botId, content) =>
+      setLayerDrafts({ ...layerDrafts, [convLayer]: content }),
     onSaveConventions: (saveBotId, content) =>
       runAction(async () => {
-        await callUi(plain, "saveConventions", { botId: saveBotId, content });
-        setDraft(null);
+        await callUi(plain, "saveLayerConventions", { botId: saveBotId, layer: convLayer, content });
+        setLayerDrafts({ ...layerDrafts, [convLayer]: undefined });
+      }),
+    onConventionLayer: (_botId, layer) => setConvLayer(layer),
+    onSaveLayerConventions: (saveBotId, layer, content) =>
+      runAction(async () => {
+        await callUi(plain, "saveLayerConventions", { botId: saveBotId, layer, content });
+        setLayerDrafts({ ...layerDrafts, [layer]: undefined });
+      }),
+    onBotProfileDraft: (_botId, patch) => setProfileDrafts({ ...profileDrafts, ...patch }),
+    onSaveBotProfile: (saveBotId, input) =>
+      runAction(async () => {
+        await callUi(plain, "updateBotProfile", { botId: saveBotId, name: input.name, profile: input.profile });
+        setProfileDrafts({});
       }),
     onSelectHistory: (_botId, name) => setSelectedHistory(name),
     onRollbackCognition: (rollbackBotId, name) =>
@@ -480,14 +513,24 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   if (header !== null) {
     parts.push(BotSessionHeader({ session: props.session, header }, env));
   }
-  if (conventions) {
+  if (layered) {
     parts.push(
       ConventionsPanel(
         {
-          botId: conventions.botId,
-          content: conventions.content,
+          botId: layered.botId,
+          content: layered.bot,
+          layered,
+          layer: convLayer,
+          ...(layerDrafts[convLayer] === undefined ? {} : { draft: layerDrafts[convLayer] }),
           expanded: conventionsOpen,
-          ...(draft === null ? {} : { draft }),
+          ...(botRecord !== null
+            ? {
+                botName: botRecord.name,
+                profile: botRecord.role,
+                ...(profileDrafts.name === undefined ? {} : { draftName: profileDrafts.name }),
+                ...(profileDrafts.profile === undefined ? {} : { draftProfile: profileDrafts.profile }),
+              }
+            : {}),
         },
         env,
       ),
@@ -534,12 +577,15 @@ export function WorkbenchCommandHoldWrapper(
   const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
   const plain = plainOf(hold);
   const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
-  const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
-  // Controlled conventions editor draft: initialized from the loaded
-  // content below and bound through `onConventionsDraft`. Without it
-  // the panel submits its initial value (regression: Ctrl+K → Edit
-  // conventions silently overwrote the file with 0 bytes).
-  const [conventionsDraft, setConventionsDraft] = useStateHook<string | null>(null);
+  const [layered, setLayered] = useStateHook<LayeredConventionsView | null>(null);
+  const [convLayer, setConvLayer] = useStateHook<ConventionLayer>("bot");
+  // Controlled per-layer conventions drafts (bound through
+  // `onConventionsDraft`; absent draft = the layer's saved text, so
+  // the panel can never submit a silent empty overwrite — regression:
+  // Ctrl+K → Edit conventions silently overwrote the file with 0 bytes).
+  const [layerDrafts, setLayerDrafts] = useStateHook<Partial<Record<ConventionLayer, string>>>({});
+  const [profileDrafts, setProfileDrafts] = useStateHook<{ name?: string; profile?: string }>({});
+  const [draftOwnerB] = useStateHook<{ botId: string | null }>({ botId: null });
   const [panel, setPanel] = useStateHook<"create" | "conventions" | "">("");
   const [createForm, setCreateForm] = useStateHook<CreateWorkspaceBotFormState>(initialCreateWorkspaceBotFormState());
   const [error, setError] = useStateHook<string | null>(null);
@@ -562,17 +608,21 @@ export function WorkbenchCommandHoldWrapper(
       live = false;
     };
   }, [plain, refreshTick]);
-  const firstBotId = snapshot?.workspaces.flatMap((group) => group.bots)[0]?.bot.botId;
+  const firstBotView = snapshot?.workspaces.flatMap((group) => group.bots)[0];
+  const firstBotId = firstBotView?.bot.botId;
   useEffectHook(() => {
     let live = true;
     void (async () => {
       if (plain === null || !firstBotId) return;
+      if (draftOwnerB.botId !== firstBotId) {
+        draftOwnerB.botId = firstBotId;
+        setLayerDrafts({});
+        setProfileDrafts({});
+        setConvLayer("bot");
+      }
       try {
-        const next = await callUi<ConventionsView>(plain, "readConventions", { botId: firstBotId });
-        if (live) {
-          setConventions(next);
-          setConventionsDraft(next.content);
-        }
+        const next = await callUi<LayeredConventionsView>(plain, "readLayeredConventions", { botId: firstBotId });
+        if (live) setLayered(next);
       } catch (caught) {
         if (live) setError(errorText(caught));
       }
@@ -636,19 +686,45 @@ export function WorkbenchCommandHoldWrapper(
   const env: UiEnv = {
     h,
     locale,
-    onConventionsDraft: (_botId, content) => setConventionsDraft(content),
+    onConventionsDraft: (_botId, content) =>
+      setLayerDrafts({ ...layerDrafts, [convLayer]: content }),
     onSaveConventions: (botId, content) =>
-      runAction(() => callUi(plain, "saveConventions", { botId, content: conventionsDraft ?? content })),
+      runAction(async () => {
+        await callUi(plain, "saveLayerConventions", { botId, layer: convLayer, content });
+        setLayerDrafts({ ...layerDrafts, [convLayer]: undefined });
+      }),
+    onConventionLayer: (_botId, layer) => setConvLayer(layer),
+    onSaveLayerConventions: (botId, layer, content) =>
+      runAction(async () => {
+        await callUi(plain, "saveLayerConventions", { botId, layer, content });
+        setLayerDrafts({ ...layerDrafts, [layer]: undefined });
+      }),
+    onBotProfileDraft: (_botId, patch) => setProfileDrafts({ ...profileDrafts, ...patch }),
+    onSaveBotProfile: (botId, input) =>
+      runAction(async () => {
+        await callUi(plain, "updateBotProfile", { botId, name: input.name, profile: input.profile });
+        setProfileDrafts({});
+      }),
   };
-  if (panel === "conventions" && conventions) {
+  if (panel === "conventions" && layered) {
     return h(
       "span",
       { "data-workbench-command-hold": "" },
       ConventionsPanel(
         {
-          botId: conventions.botId,
-          content: conventions.content,
-          ...(conventionsDraft === null ? {} : { draft: conventionsDraft }),
+          botId: layered.botId,
+          content: layered.bot,
+          layered,
+          layer: convLayer,
+          ...(layerDrafts[convLayer] === undefined ? {} : { draft: layerDrafts[convLayer] }),
+          ...(firstBotView !== undefined
+            ? {
+                botName: firstBotView.bot.name,
+                profile: firstBotView.bot.role,
+                ...(profileDrafts.name === undefined ? {} : { draftName: profileDrafts.name }),
+                ...(profileDrafts.profile === undefined ? {} : { draftProfile: profileDrafts.profile }),
+              }
+            : {}),
         },
         env,
       ),
@@ -1036,9 +1112,14 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [theme, setTheme] = useStateHook<"light" | "dark">(detectWorkbenchTheme());
   const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
   const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
-  const [conventionsDraft, setConventionsDraft] = useStateHook<string | null>(null);
-  // Scratch owner of the conventions draft (mutated in the memory effect;
-  // never setState'd, so it never re-renders): the draft is cleared only
+  const [layered, setLayered] = useStateHook<LayeredConventionsView | null>(null);
+  const [conventionLayer, setConventionLayer] = useStateHook<ConventionLayer>("bot");
+  // Per-layer conventions drafts (absent = that layer's saved text).
+  const [layerDrafts, setLayerDrafts] = useStateHook<Partial<Record<ConventionLayer, string>>>({});
+  const [profileNameDraft, setProfileNameDraft] = useStateHook<string | null>(null);
+  const [profileDraft, setProfileDraft] = useStateHook<string | null>(null);
+  // Scratch owner of the conventions drafts (mutated in the memory effect;
+  // never setState'd, so it never re-renders): drafts are cleared only
   // when this owner stops matching the selected Bot.
   const [draftOwner] = useStateHook<{ botId: string | null }>({ botId: null });
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
@@ -1090,29 +1171,34 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const memoryBotId = botView?.bot.botId ?? null;
   const memorySessionId = botView?.bot.sessionId ?? null;
   useEffectHook(() => {
-    // Clear the conventions draft ONLY when the selected Bot changes (or a
-    // save succeeds, in `saveConventions`): a background `refreshTick`
-    // re-runs this effect with the same Bot and must never overwrite text
-    // the user is actively typing.
+    // Clear the conventions/profile drafts ONLY when the selected Bot
+    // changes (or a save succeeds): a background `refreshTick` re-runs
+    // this effect with the same Bot and must never overwrite text the
+    // user is actively typing.
     if (draftOwner.botId !== memoryBotId) {
       draftOwner.botId = memoryBotId;
-      setConventionsDraft(null);
+      setLayerDrafts({});
+      setProfileNameDraft(null);
+      setProfileDraft(null);
+      setConventionLayer("bot");
     }
     let live = true;
     void (async () => {
       if (plain === null || memoryBotId === null) {
         setHeader(null);
         setConventions(null);
+        setLayered(null);
         setCognition(null);
         return;
       }
       try {
-        const [nextConventions, nextCognition] = await Promise.all([
-          callUi<ConventionsView>(plain, "readConventions", { botId: memoryBotId }),
+        const [nextLayered, nextCognition] = await Promise.all([
+          callUi<LayeredConventionsView>(plain, "readLayeredConventions", { botId: memoryBotId }),
           callUi<CognitionPanelView>(plain, "cognitionPanel", { botId: memoryBotId }),
         ]);
         if (!live) return;
-        setConventions(nextConventions);
+        setLayered(nextLayered);
+        setConventions({ botId: nextLayered.botId, content: nextLayered.bot });
         setCognition(nextCognition);
         if (memorySessionId !== null) {
           const nextHeader = await callUi<BotHeaderView>(plain, "botHeader", { sessionId: memorySessionId });
@@ -1236,8 +1322,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         const workspaceId =
           modalValues.workspacePick || snapshot.workspaces[0]?.workspace.workspaceId || "";
         if (workspaceId === "") return;
+        const profile = modalValues.botProfile.trim();
         void runGuarded(async () => {
-          await callUi(plain, "createBot", { input: { bot: { botId, name: botName, workspaceId } } });
+          await callUi(plain, "createBot", {
+            input: { bot: { botId, name: botName, workspaceId, ...(profile.length > 0 ? { role: profile } : {}) } },
+          });
           setNotice(`${m.createdBot} ${botName}`);
           setModal(null);
           setSelection({ kind: "bot", botId });
@@ -1260,9 +1349,13 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         slugifyWorkbenchId(wsName),
         new Set(snapshot.workspaces.map((group) => group.workspace.workspaceId)),
       );
+      const profile = modalValues.botProfile.trim();
       void runGuarded(async () => {
         await callUi(plain, "createBot", {
-          input: { bot: { botId, name: botName, workspaceId }, workspace: { workspaceId, name: wsName, dir } },
+          input: {
+            bot: { botId, name: botName, workspaceId, ...(profile.length > 0 ? { role: profile } : {}) },
+            workspace: { workspaceId, name: wsName, dir },
+          },
         });
         setNotice(`${m.createdBot} ${botName}`);
         setModal(null);
@@ -1294,8 +1387,18 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
 
   const saveConventions = (botId: string, content: string): void => {
     void runGuarded(async () => {
-      await callUi(plain, "saveConventions", { botId, content });
-      setConventionsDraft(null);
+      await callUi(plain, "saveLayerConventions", { botId, layer: conventionLayer, content });
+      setLayerDrafts({ ...layerDrafts, [conventionLayer]: undefined });
+      refresh();
+    });
+  };
+
+  const saveBotProfile = (botId: string, input: { name?: string; profile?: string }): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "updateBotProfile", { botId, name: input.name, profile: input.profile });
+      setProfileNameDraft(null);
+      setProfileDraft(null);
+      setNotice(m.profileUpdated);
       refresh();
     });
   };
@@ -1553,7 +1656,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       inspectorOpen,
       header,
       conventions,
-      conventionsDraft,
+      conventionsDraft: layerDrafts[conventionLayer] ?? null,
+      layered,
+      conventionLayer,
+      profileNameDraft,
+      profileDraft,
       cognition,
       selectedHistoryName,
       pendingChecksDone,
@@ -1629,7 +1736,12 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         setPaletteQuery("");
       },
       onSaveConventions: saveConventions,
-      onConventionsDraft: (content) => setConventionsDraft(content),
+      onConventionsDraft: (content) =>
+        setLayerDrafts({ ...layerDrafts, [conventionLayer]: content }),
+      onConventionLayer: (layer) => setConventionLayer(layer),
+      onBotNameDraft: (value) => setProfileNameDraft(value),
+      onBotProfileDraft: (value) => setProfileDraft(value),
+      onSaveBotProfile: saveBotProfile,
       onSelectHistory: (name) => setSelectedHistoryName(name),
       onRollbackCognition: rollbackCognition,
       onRollover: requestRollover,

@@ -130,10 +130,10 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
           assert.equal(args.sessionId, "sess-1");
           return headerView;
         },
-        readConventions: async (args) => {
-          calls.push({ method: "readConventions", args });
-          return { botId: "planner", content: "- rule" };
-        },
+        readLayeredConventions: async (args) => {
+          calls.push({ method: "readLayeredConventions", args });
+          return { botId: "planner", workspaceId: "ws-a", global: "", workspace: "", bot: "- rule" };
+          },
         cognitionPanel: async (args) => {
           calls.push({ method: "cognitionPanel", args });
           return {
@@ -189,7 +189,7 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
         assert.deepEqual(heldReads[0], []);
         // The effect fetched through the captured held.plain.
         assert.ok(botHeaderCalls >= 1, "effect must fetch botHeader via held.plain");
-        assert.ok(calls.some((call) => call.method === "readConventions"));
+        assert.ok(calls.some((call) => call.method === "readLayeredConventions"));
         assert.ok(calls.some((call) => call.method === "cognitionPanel"));
         const partText = container.querySelector("[data-bot-header-part]")?.textContent ?? "";
         assert.match(partText, /2/);
@@ -732,7 +732,7 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
           createdInput = args["input"];
           return {};
         },
-        readConventions: async (args) => ({ botId: args["botId"], content: "- rule" }),
+        readLayeredConventions: async (args) => ({ botId: args["botId"], workspaceId: "ws-a", global: "", workspace: "", bot: "- rule" }),
       };
       const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
       const deps: WebWrapperDeps = {
@@ -886,10 +886,10 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
             },
           ],
         }),
-        readConventions: async () => ({ botId: "planner", content: "- old rule\n" }),
-        saveConventions: async (args) => {
+        readLayeredConventions: async () => ({ botId: "planner", workspaceId: "ws-a", global: "", workspace: "", bot: "- old rule\n" }),
+        saveLayerConventions: async (args) => {
           saved.push(args);
-          return { botId: "planner", content: args["content"], eventId: 3 };
+          return { botId: "planner", workspaceId: "ws-a", layer: args["layer"], content: args["content"], eventId: 3 };
         },
       };
       const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
