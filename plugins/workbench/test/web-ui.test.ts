@@ -457,6 +457,66 @@ describe("conventions panel (presentational)", () => {
     (save[0]?.props["onClick"] as () => void)();
     assert.deepEqual(saved, [["planner", "- 新约定\n"]]);
   });
+
+  it("PR #11: layered mode shows three layers + profile editor and routes saves by layer", () => {
+    const layerSaves: Array<[string, string, string]> = [];
+    const layerPicks: string[] = [];
+    const profileSaves: Array<[string, { name?: string; profile?: string }]> = [];
+    const layered = {
+      botId: "planner",
+      workspaceId: "ws-a",
+      global: "- 全局 G\n",
+      workspace: "- 工作区 W\n",
+      bot: "- 本 Bot B\n",
+    };
+    const tree = ConventionsPanel(
+      {
+        botId: "planner",
+        content: layered.bot,
+        layered,
+        layer: "workspace",
+        botName: "Planner",
+        profile: "负责派活",
+      },
+      env({
+        onSaveLayerConventions: (botId, layer, content) => void layerSaves.push([botId, layer, content]),
+        onConventionLayer: (botId, layer) => void layerPicks.push(`${botId}:${layer}`),
+        onSaveBotProfile: (botId, input) => void profileSaves.push([botId, input]),
+      }),
+    );
+    const layerButtons = findByProp(tree, "data-conv-layer-panel");
+    assert.deepEqual(
+      layerButtons.map((button) => button.props["data-conv-layer-panel"]),
+      ["global", "workspace", "bot"],
+    );
+    ((layerButtons[0]?.props["onClick"] as () => void) ?? (() => assert.fail("global pill clickable")))();
+    assert.deepEqual(layerPicks, ["planner:global"]);
+    // Editor shows the selected (workspace) layer's saved text.
+    assert.equal(findByProp(tree, "data-conventions-editor")[0]?.props["value"], "- 工作区 W\n");
+    (findByProp(tree, "data-conventions-save")[0]?.props["onClick"] as () => void)();
+    assert.deepEqual(layerSaves, [["planner", "workspace", "- 工作区 W\n"]]);
+    // Profile editor seeded from botName/profile; save sends name+profile only.
+    assert.equal(findByProp(tree, "data-profile-name")[0]?.props["value"], "Planner");
+    assert.equal(findByProp(tree, "data-profile-editor")[0]?.props["value"], "负责派活");
+    (findByProp(tree, "data-profile-save")[0]?.props["onClick"] as () => void)();
+    assert.deepEqual(profileSaves, [["planner", { name: "Planner", profile: "负责派活" }]]);
+  });
+
+  it("PR #11: create form profile maps to the Bot role in the bridge input", () => {
+    const values = {
+      ...initialCreateWorkspaceBotFormState().values,
+      workspaceId: "ws-a",
+      workspaceName: "Alpha",
+      workspaceDir: "/tmp/a",
+      botId: "planner",
+      botName: "Planner",
+      botProfile: "负责拆解与派活",
+    };
+    const input = createWorkspaceBotInputFromValues(values);
+    assert.equal(input.bot.role, "负责拆解与派活");
+    const noProfile = createWorkspaceBotInputFromValues({ ...values, botProfile: "  " });
+    assert.equal(noProfile.bot.role, undefined);
+  });
 });
 
 describe("cognition panel (presentational) and line diff", () => {

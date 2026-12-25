@@ -669,7 +669,7 @@ describe("PR #9: rail wrapper unbound-Bot click initializes + opens (or shows er
 // ---------------------------------------------------------------------------
 
 describe("PR #9: WorkbenchCommandHoldWrapper conventions save submits the edited draft", () => {
-  it("load → edit textarea → Save calls saveConventions with the exact edited text", async () => {
+  it("load → edit textarea → Save calls saveLayerConventions with the exact edited text", async () => {
     const hooks = new FakeHooks();
     const saved: Array<Record<string, unknown>> = [];
     const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
@@ -689,10 +689,16 @@ describe("PR #9: WorkbenchCommandHoldWrapper conventions save submits the edited
     };
     const plain = {
       workbenchSnapshot: async () => snapshot,
-      readConventions: async () => ({ botId: "planner", content: "- old rule\n" }),
-      saveConventions: async (args: Record<string, unknown>) => {
+      readLayeredConventions: async () => ({
+        botId: "planner",
+        workspaceId: "ws-a",
+        global: "",
+        workspace: "",
+        bot: "- old rule\n",
+      }),
+      saveLayerConventions: async (args: Record<string, unknown>) => {
         saved.push(args);
-        return { botId: "planner", content: args["content"], eventId: 1 };
+        return { botId: "planner", workspaceId: "ws-a", layer: args["layer"], content: args["content"], eventId: 1 };
       },
     };
     const deps = wrapperDeps(hooks, plain, {
@@ -729,6 +735,7 @@ describe("PR #9: WorkbenchCommandHoldWrapper conventions save submits the edited
     await flush();
     assert.equal(saved.length, 1);
     assert.equal(saved[0]?.["botId"], "planner");
+    assert.equal(saved[0]?.["layer"], "bot");
     assert.equal(saved[0]?.["content"], "- edited rule\n", "exact edited non-empty text saved, never \"\"");
   });
 });

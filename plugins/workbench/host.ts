@@ -277,6 +277,17 @@ export interface SystemMessage {
   role: "system";
   content: string | TextContent[];
   timestamp: number;
+  /**
+   * Host section/tool patch fields (pi-ai system message spelling):
+   * `sections` maps a section key to its current tagged text (`null`
+   * removes it); `toolsAdded`/`toolsRemoved` are the tool-declaration
+   * patches the host appended in `pi.system` entries. The worker's
+   * `beforeRequest` must preserve these verbatim — they are how the
+   * host delivers section updates and tool (incl. MCP) updates.
+   */
+  sections?: Record<string, string | null> | undefined;
+  toolsAdded?: unknown[] | undefined;
+  toolsRemoved?: unknown[] | undefined;
 }
 
 export interface UserMessage {
@@ -418,6 +429,7 @@ export interface ToolRegistration {
   readonly parameters: {
     readonly type: "object";
     readonly properties?: Readonly<Record<string, unknown>> | undefined;
+    readonly required?: readonly string[] | undefined;
     readonly additionalProperties?: boolean | undefined;
   };
   execute(
@@ -432,11 +444,40 @@ export function defineTool(tool: ToolRegistration): ToolRegistration {
   return tool;
 }
 
+/**
+ * Input to system-prompt section rendering for one request preparation
+ * (pi-durable `PromptInput`, structural subset): `shown` holds the
+ * section texts already in effect after replaying the transcript.
+ */
+export interface PromptInput {
+  readonly conversationId: ConversationId;
+  /** Sections already in effect after replaying the active transcript. */
+  readonly shown: Readonly<Record<string, string>>;
+}
+
+/**
+ * One system prompt section (pi-durable `PromptSection`, structural
+ * subset): rendered in order before each request; the host appends a
+ * patch entry only when the rendered text differs from `shown`, and a
+ * throwing render keeps the shown text. Tagged by default: the text is
+ * wrapped as `<key>\n...\n</key>`, so the key must match
+ * `^[a-z][a-z0-9_-]*$`.
+ */
+export interface PromptSection {
+  readonly key: string;
+  render(
+    input: PromptInput,
+    context: Context,
+  ): string | undefined | Promise<string | undefined>;
+  readonly tag?: boolean | undefined;
+}
+
 /** A durable extension: namespaced tools plus task hook registrations. */
 export interface Extension {
   readonly name: string;
   readonly tools?: readonly ToolRegistration[] | undefined;
   readonly hooks?: readonly HookRegistration[] | undefined;
+  readonly sections?: readonly PromptSection[] | undefined;
 }
 
 /** Identity function that types an extension (pi-durable `defineExtension`). */

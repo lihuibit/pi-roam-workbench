@@ -31,6 +31,7 @@ import { readdirSync, rmdirSync } from "node:fs";
 import {
   MAX_COGNITION_HISTORY,
   openMemory,
+  type BotIdentityInfo,
   type BotSessionRecord,
   type DelegationRecord,
   type DelegationRole,
@@ -51,7 +52,10 @@ import {
   MEMORY_TOOL_NAMES,
   WorkbenchUiContract,
   type BotHeaderView,
+  type BotProfileInput,
+  type BotProfileView,
   type BotRecord,
+  type ConventionLayer,
   type CognitionPanelView,
   type CognitionRollbackResult,
   type ConventionsView,
@@ -61,7 +65,9 @@ import {
   type CreateWorkspaceInput,
   type HandOffAgentSessionInput,
   type HandOffAgentSessionResult,
+  type LayeredConventionsView,
   type SaveConventionsResult,
+  type SaveLayerConventionsResult,
   type WorkbenchBotView,
   type WorkbenchSnapshot,
   type WorkbenchUiMethodName,
@@ -351,6 +357,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   private readonly onBotIdle: WorkbenchServerOptions["onBotIdle"];
   private readonly pendingSessions = new Map<string, Promise<BotRecord>>();
   private readonly memories = new Map<string, Memory>();
+  /** Workspace each cached Memory was opened for; a rebind reopens it (see `memoryFor`). */
+  private readonly memoryWorkspaceIds = new Map<string, string>();
   private readonly stewards = new Map<string, SessionSteward>();
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Last `onBotIdle` notification per pending-operation key (timer dedup). */
@@ -485,6 +493,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       }
     }
     this.memories.clear();
+    this.memoryWorkspaceIds.clear();
     this.stewards.clear();
     this.store.close();
   }
@@ -1123,6 +1132,43 @@ export class WorkbenchServer implements WorkbenchBridge {
     return { botId, content: memory.readConventions(), eventId: event.id };
   }
 
+  /** All three convention layers verbatim, for the user-only editor. */
+  async readLayeredConventions(botId: string): Promise<LayeredConventionsView> {
+    const { bot, memory } = this.memoryFor(botId);
+    const layers = memory.readLayeredConventions();
+    return { botId, workspaceId: bot.workspaceId, ...layers };
+  }
+
+  /**
+   * Save one convention layer verbatim (UI bridge ONLY — like
+   * `saveConventions`, there is deliberately no model-side equivalent).
+   * The next Bot request re-reads the file, so the save applies from
+   * the next request on, including the next step of the same turn.
+   */
+  async saveLayerConventions(
+    botId: string,
+    layer: ConventionLayer,
+    content: string,
+  ): Promise<SaveLayerConventionsResult> {
+    if (typeof content !== "string") throw new TypeError("saveLayerConventions requires string content");
+    if (layer !== "global" && layer !== "workspace" && layer !== "bot") {
+      throw new RangeError(`Unknown conventions layer: ${String(layer)} (expected global, workspace, or bot)`);
+    }
+    const { bot, memory } = this.memoryFor(botId);
+    memory.saveLayerConventions(layer, content);
+    const savedContent = memory.readLayeredConventions()[layer];
+    const event = memory.append({
+      actor: "user",
+      kind: "conventions_saved",
+      content: `Conventions saved by the user (${layer} layer, ${savedContent.length} chars)`,
+      sessionId: bot.sessionId ?? botId,
+      scope: layer === "global" ? "global" : layer === "workspace" ? "workspace" : "bot",
+      workspaceId: layer === "global" ? null : bot.workspaceId,
+      meta: { botId, layer },
+    });
+    return { botId, workspaceId: bot.workspaceId, layer, content: savedContent, eventId: event.id };
+  }
+
   /** The cognition panel: current text, the newest 5 history versions, and pending checks. */
   async cognitionPanel(botId: string): Promise<CognitionPanelView> {
     const { memory } = this.memoryFor(botId);
@@ -1529,6 +1575,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       }
       this.memories.delete(botId);
     }
+    this.memoryWorkspaceIds.delete(botId);
     for (const key of [...this.stewards.keys()]) {
       if (key === botId || key.startsWith(`${botId}\0`)) this.stewards.delete(key);
     }
@@ -2166,12 +2213,94 @@ export class WorkbenchServer implements WorkbenchBridge {
     const bot = this.store.getBot(botId);
     if (!bot) throw new Error(`Unknown bot: ${botId}`);
     let memory = this.memories.get(botId);
+    if (memory && this.memoryWorkspaceIds.get(botId) !== bot.workspaceId) {
+      // Rebound to another workspace: the cached Memory (and its
+      // steward) still points at the old layer/visibility scope.
+      this.evictBotRuntime(botId);
+      memory = undefined;
+    }
     if (!memory) {
-      memory = openMemory({ botId, workspaceId: bot.workspaceId, root: this.store.dataDir });
+      memory = openMemory({
+        botId,
+        workspaceId: bot.workspaceId,
+        root: this.store.dataDir,
+        // Live identity over the registry: name/profile/workspace edits
+        // are re-read on every render, so they apply on the next request.
+        identity: () => this.identityFor(botId),
+      });
       this.memories.set(botId, memory);
+      this.memoryWorkspaceIds.set(botId, bot.workspaceId);
     }
     memory.ensureBotSession({ sessionId: bot.sessionId ?? botId });
     return { bot, memory };
+  }
+
+  /** Fresh identity for rendering, read from the registry on every call. */
+  private identityFor(botId: string): BotIdentityInfo | undefined {
+    const bot = this.store.getBot(botId);
+    if (!bot) return undefined;
+    const workspace = this.store.getWorkspace(bot.workspaceId);
+    return {
+      botId: bot.botId,
+      name: bot.name,
+      profile: bot.role,
+      workspaceId: bot.workspaceId,
+      ...(workspace ? { workspaceName: workspace.name, workspaceDir: workspace.dir } : {}),
+    };
+  }
+
+  /**
+   * Shared name/profile update behind both profile doors (the worker
+   * tool `update_bot_profile` and the UI editor). Touches ONLY the
+   * registry name and `role` (profile) columns — conventions files
+   * are never read or written here. Returns the updated record.
+   */
+  private applyBotProfile(botId: string, input: BotProfileInput): BotRecord {
+    if (!input || typeof input !== "object") throw new TypeError("updateBotProfile requires an input object");
+    const hasName = input.name != null;
+    const hasProfile = input.profile != null;
+    if (!hasName && !hasProfile) {
+      throw new TypeError("updateBotProfile requires a name and/or profile");
+    }
+    if (hasName && typeof input.name !== "string") throw new TypeError("updateBotProfile name must be a string");
+    if (hasProfile && typeof input.profile !== "string") throw new TypeError("updateBotProfile profile must be a string");
+    return this.store.updateBot(botId, {
+      ...(hasName ? { name: input.name as string } : {}),
+      ...(hasProfile ? { role: input.profile as string } : {}),
+    });
+  }
+
+  /** `update_bot_profile` (worker bridge, session-scoped): own name/profile only, never conventions. */
+  async updateBotProfile(sessionId: string, input: BotProfileInput): Promise<BotProfileView> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const updated = this.applyBotProfile(bot.botId, input ?? {});
+    memory.append({
+      actor: "bot",
+      kind: "bot_profile_updated",
+      content: `Bot profile updated (${updated.name})`,
+      sessionId: bot.sessionId ?? sessionId,
+      meta: { botId: bot.botId, name: updated.name },
+    });
+    return {
+      botId: updated.botId,
+      name: updated.name,
+      profile: updated.role,
+      workspaceId: updated.workspaceId,
+    };
+  }
+
+  /** UI profile edit (UI bridge only): name and/or profile for a Bot, by id. */
+  async updateBotProfileForBot(botId: string, input: BotProfileInput): Promise<BotRecord> {
+    const { bot, memory } = this.memoryFor(botId);
+    const updated = this.applyBotProfile(bot.botId, input ?? {});
+    memory.append({
+      actor: "user",
+      kind: "bot_profile_updated",
+      content: `Bot profile updated by the user (${updated.name})`,
+      sessionId: bot.sessionId ?? botId,
+      meta: { botId: bot.botId, name: updated.name },
+    });
+    return updated;
   }
 
   private memoryForSession(sessionId: string): { bot: BotRecord; memory: Memory } {
@@ -2278,6 +2407,8 @@ export function workbenchBridgeImplementation(
       withHost(() => bridge.checkDelegation(args.sessionId, (args.input ?? {}) as CheckDelegationInput)),
     cancelDelegation: async (args) =>
       withHost(() => bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput)),
+    updateBotProfile: async (args) =>
+      withHost(() => bridge.updateBotProfile(args.sessionId, (args.input ?? {}) as BotProfileInput)),
   };
 }
 
@@ -2304,6 +2435,13 @@ export interface WorkbenchUiServer {
   requestBotRolloverForSession(sessionId: string, reason?: string): BotSessionRecord;
   readConventions(botId: string): Promise<ConventionsView>;
   saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
+  readLayeredConventions(botId: string): Promise<LayeredConventionsView>;
+  saveLayerConventions(
+    botId: string,
+    layer: ConventionLayer,
+    content: string,
+  ): Promise<SaveLayerConventionsResult>;
+  updateBotProfileForBot(botId: string, input: BotProfileInput): Promise<BotRecord>;
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
@@ -2357,6 +2495,23 @@ export function workbenchUiImplementation(
       withHost(() => server.handOffAgentSessionToBot(args.input as HandOffAgentSessionInput)),
     cancelDelegation: async (args) =>
       withHost(() => server.cancelDelegationForBot(args.botId as string, args.execId as string)),
+    readLayeredConventions: async (args) =>
+      withHost(() => server.readLayeredConventions(args.botId as string)),
+    saveLayerConventions: async (args) =>
+      withHost(() =>
+        server.saveLayerConventions(
+          args.botId as string,
+          args.layer as ConventionLayer,
+          args.content as string,
+        ),
+      ),
+    updateBotProfile: async (args) =>
+      withHost(() =>
+        server.updateBotProfileForBot(args.botId as string, {
+          ...(typeof args.name === "string" ? { name: args.name } : {}),
+          ...(typeof args.profile === "string" ? { profile: args.profile } : {}),
+        }),
+      ),
   };
 }
 

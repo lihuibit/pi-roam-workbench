@@ -171,6 +171,7 @@ describe("per-Bot serialization and idempotent completion (QA MF4)", () => {
         delegateToAgent: (id, input) => server.delegateToAgent(id, input),
         checkDelegation: (id, input) => server.checkDelegation(id, input),
         cancelDelegation: (id, input) => server.cancelDelegation(id, input),
+        updateBotProfile: (id, input) => server.updateBotProfile(id, input),
       };
       const worker = new BotWorker({
         sessionId,
@@ -300,6 +301,7 @@ describe("per-Bot serialization and idempotent completion (QA MF4)", () => {
         delegateToAgent: (id, input) => server.delegateToAgent(id, input),
         checkDelegation: (id, input) => server.checkDelegation(id, input),
         cancelDelegation: (id, input) => server.cancelDelegation(id, input),
+        updateBotProfile: (id, input) => server.updateBotProfile(id, input),
       };
       const worker1 = new BotWorker({
         sessionId,

@@ -151,6 +151,9 @@
 .wb-app .wb-file-h .wb-unsaved{color:var(--wb-amber)}
 .wb-app .wb-md-edit{width:100%;min-height:330px;resize:vertical;border:1px solid var(--wb-border-strong);border-radius:9px;background:var(--wb-bg);padding:10px 12px;font-family:var(--wb-mono);font-size:11.5px;line-height:1.7;outline:0;color:var(--wb-ink)}
 .wb-app .wb-md-edit:focus{border-color:var(--wb-faint)}
+.wb-app .wb-md-edit.wb-profile-edit{min-height:84px}
+.wb-app .wb-field textarea{width:100%;border:1px solid var(--wb-border-strong);border-radius:8px;background:var(--wb-bg);padding:8px 10px;outline:0;font-size:13px;resize:vertical}
+.wb-app .wb-field textarea:focus{border-color:var(--wb-accent)}
 .wb-app .wb-md-view{width:100%;min-height:120px;border:1px solid var(--wb-border);border-radius:9px;background:var(--wb-code-bg);padding:10px 12px;font-family:var(--wb-mono);font-size:11.5px;line-height:1.7;white-space:pre-wrap;overflow:auto;color:var(--wb-ink2);margin:0}
 .wb-app .wb-md-foot{display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--wb-muted);font-size:11px}
 .wb-app .wb-md-foot .wb-sp,.wb-app .wb-diff-foot .wb-sp{flex:1}

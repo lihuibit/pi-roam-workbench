@@ -19,6 +19,8 @@ import {
   validateAnchors,
   type AnchorValidation,
   type CognitionRewriteResult,
+  type ConventionLayer,
+  type LayeredConventions,
   type PendingCheck,
 } from "./files.ts";
 import {
@@ -29,7 +31,11 @@ import {
   type ReflectionState,
   type RunReflectionOptions,
 } from "./reflect.ts";
-import { ContextRenderer, type RenderedContext } from "./render.ts";
+import {
+  ContextRenderer,
+  type BotIdentityInfo,
+  type RenderedContext,
+} from "./render.ts";
 import {
   advancePart,
   cancelDelegation,
@@ -111,7 +117,18 @@ export {
 } from "./files.ts";
 export type { AnchorValidation, AnchorVisibility, CognitionRewriteResult } from "./files.ts";
 export type { PendingCheck, PendingChecksFile, PendingCheckStatus } from "./files.ts";
-export type { RenderedContext } from "./render.ts";
+export type { ConventionLayer, LayeredConventions } from "./files.ts";
+export type { BotIdentityInfo, RenderedContext } from "./render.ts";
+export {
+  buildCognitionDeltaTail,
+  buildConventionsBlock,
+  buildIdentityBlock,
+  truncateConventionsForRepaste,
+  CONVENTION_REPASTE_CONTEXT_TOKENS,
+  CONVENTION_REPASTE_MAX_TOKENS,
+  CONVENTION_REPASTE_TOOL_STEPS,
+  MEMORY_CAPABILITY_NOTES,
+} from "./render.ts";
 export {
   assertReadOnlySql,
   memoryEpisodes,
@@ -243,6 +260,12 @@ export interface OpenMemoryOptions {
   root?: string;
   dbPath?: string;
   dataDir?: string;
+  /**
+   * Identity rendered on every request (name/profile/workspace). A
+   * supplier is re-read per render, so profile edits apply on the
+   * next request; a static value is replaced via `updateBotIdentity`.
+   */
+  identity?: BotIdentityInfo | (() => BotIdentityInfo | undefined) | undefined;
 }
 
 export class Memory {
@@ -264,6 +287,8 @@ export class Memory {
     this.db = openDatabase(this.dbPath);
     this.files = new MemoryFiles({
       dataDir: this.dataDir,
+      globalDir: join(this.root, "global"),
+      ...(this.workspaceId ? { workspaceDir: join(this.root, "workspaces", this.workspaceId) } : {}),
       anchorValidator: (text) =>
         validateAnchors(this.db, text, {
           botId: this.botId,
@@ -275,6 +300,7 @@ export class Memory {
       db: this.db,
       botId: this.botId,
       ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+      ...(options.identity !== undefined ? { identity: options.identity } : {}),
     });
   }
 
@@ -318,12 +344,42 @@ export class Memory {
     return listEpisodes(this.db, input);
   }
 
+  /** Replace the rendered identity (static-source memories); suppliers stay live without this. */
+  updateBotIdentity(identity: BotIdentityInfo): void {
+    this.renderer.setIdentity(identity);
+  }
+
   readConventions(): string {
     return this.files.readConventions();
   }
 
   saveConventions(content: string): void {
     this.files.saveConventions(content);
+  }
+
+  readLayeredConventions(): LayeredConventions {
+    return this.files.readLayeredConventions();
+  }
+
+  readGlobalConventions(): string {
+    return this.files.readGlobalConventions();
+  }
+
+  saveGlobalConventions(content: string): void {
+    this.files.saveGlobalConventions(content);
+  }
+
+  readWorkspaceConventions(): string {
+    return this.files.readWorkspaceConventions();
+  }
+
+  saveWorkspaceConventions(content: string): void {
+    this.files.saveWorkspaceConventions(content);
+  }
+
+  /** User-only: replace one convention layer (global / workspace / bot) verbatim. */
+  saveLayerConventions(layer: ConventionLayer, content: string): void {
+    this.files.saveLayerConventions(layer, content);
   }
 
   addConvention(text: string, eventId?: number): string {
