@@ -10,9 +10,11 @@ import { registerWorkbenchWeb } from "../ui.ts";
 import {
   CodingRailSectionsToken,
   SessionPartsToken,
+  TranslationsToken,
   registerPageHold,
   registerWebCommand,
   webMessageTitle,
+  workbenchTranslations,
 } from "../web-host.ts";
 import {
   CompactionTask,
@@ -458,6 +460,8 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       // real `command()`/`pageHold()` registrars must pass setUp.
       const webFacet = defineFacet((_host, self) => {
         registerWorkbenchWeb(self, {
+          Translations: TranslationsToken,
+          translations: workbenchTranslations,
           CodingRailSections: CodingRailSectionsToken,
           SessionParts: SessionPartsToken,
           commandFn: registerWebCommand,
@@ -471,6 +475,12 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       const stubHost = { references: () => ({ value: [] }), principalKey: () => "test-principal" };
       const up = setUp("lihui.workbench.web", webFacet as never, stubHost);
       assert.ok(up !== null && typeof up === "object", "web facet setUp accepted the registration");
+      const contributions = (up as { contributions?: Array<{ registry: { name: string }; value: unknown }> }).contributions;
+      if (contributions !== undefined) {
+        const translations = contributions.find((entry) => entry.registry.name === "chord.translations");
+        assert.ok(translations, "Translations contributed under real setUp");
+        assert.equal(translations.value, workbenchTranslations, "the singleton catalog payload");
+      }
     },
   );
 

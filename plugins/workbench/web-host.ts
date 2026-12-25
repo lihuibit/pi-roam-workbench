@@ -23,6 +23,7 @@
 // against the factory, never JSX, so headless tests can assert the
 // exact tree a browser would draw.
 
+import * as v1Module from "@earendil-works/pi-roam/v1";
 import * as codingModule from "@earendil-works/pi-roam/v1/web/coding";
 import * as transcriptModule from "@earendil-works/pi-roam/v1/web/transcript";
 import * as webModule from "@earendil-works/pi-roam/v1/web";
@@ -46,6 +47,7 @@ export const descriptorElementFactory: ElementFactory = (type, props, ...childre
   children,
 });
 
+const v1Peer = realPeerModule(v1Module);
 const codingPeer = realPeerModule(codingModule);
 const transcriptPeer = realPeerModule(transcriptModule);
 const webPeerModule = realPeerModule(webModule);
@@ -69,6 +71,19 @@ export const FallbackSessionParts = createRegistryToken<unknown>("pi.transcript.
 /** Headless fallback for the page's declared-commands registry (`pi.command-declarations`, v1). */
 export const FallbackCommands = createRegistryToken<unknown>("pi.command-declarations", 1);
 
+/**
+ * The real `Translations` registry (`chord.translations`, v1), when the
+ * peer `/v1` module loaded. Verified present in both Pi Roam 1.10.0
+ * (`@earendil-works/p4/v1`, re-exported from chord) and 1.11.0
+ * (`@earendil-works/pi-roam/v1`): plugins contribute their catalogs with
+ * `self.contribute(Translations, catalog.translations)`, so message
+ * titles render in the active language instead of showing raw keys.
+ */
+export const realTranslations: unknown = v1Peer?.["Translations"];
+
+/** Headless fallback for the `Translations` registry — same name+version (`chord.translations`, v1). */
+export const FallbackTranslations = createRegistryToken<unknown>("chord.translations", 1);
+
 /** Headless fallback destination for `pageHold` contributions. */
 export const FallbackPageHold = createRegistryToken<unknown>(workbenchPlugin.id("page-hold"), 1);
 
@@ -80,6 +95,12 @@ export const SessionPartsToken: unknown = realSessionParts ?? FallbackSessionPar
 
 /** The declared-commands registry token (fallback path of `commandFn`). */
 export const CommandsToken: unknown = realCommandsRegistry ?? FallbackCommands;
+
+/** The `Translations` registry token contributions use: real peer when present, fallback otherwise. */
+export const TranslationsToken: unknown = realTranslations ?? FallbackTranslations;
+
+/** Alias of {@link TranslationsToken}: the registry `registerWorkbenchWeb` contributes catalogs to. */
+export const Translations: unknown = TranslationsToken;
 
 /** True when the real peer web modules loaded (contributions use real chord tokens). */
 export const webPeerLoaded: boolean =
@@ -135,18 +156,102 @@ export const reactHooks: {
 };
 
 /**
- * A command/section title for `key`: the real peer's `MessageData`
- * (via the plugin maker's `messages(catalog)`) when the peer is
- * present, else the Chinese string (the UI requirements name the
- * palette entries in Chinese; English ships in the same catalog).
+ * The plugin's message catalog as Pi Roam's maker builds it
+ * (`plugin("lihui.workbench").messages({ en, zh })` — chord
+ * `defineMessages` under namespace `lihui.workbench`): `message(key)`
+ * makes `MessageData` for titles, and `translations` is the catalog
+ * list a facet contributes to the `Translations` registry. The shape
+ * is identical in Pi Roam 1.10.0 and 1.11.0 (both re-export chord's
+ * `defineMessages`/`Translations` from `/v1`); checked structurally
+ * here so a peer without it falls back cleanly.
+ */
+export interface WorkbenchMessageCatalog {
+  /** Build one `MessageData` title from a catalog key. */
+  message: (key: string) => unknown;
+  /** The catalog entries to contribute to `Translations`. */
+  translations: unknown;
+  /** The catalog namespace (`lihui.workbench`), when the maker reports it. */
+  namespace?: string | undefined;
+}
+
+function makeWorkbenchCatalog(): WorkbenchMessageCatalog | null {
+  const maker = piRoamPeer?.plugin("lihui.workbench") as
+    | {
+        messages?: (catalogs: unknown) => {
+          message?: (k: string) => unknown;
+          translations?: unknown;
+          namespace?: unknown;
+        };
+      }
+    | undefined;
+  if (typeof maker?.messages !== "function") return null;
+  try {
+    const catalog = maker.messages(messages);
+    if (typeof catalog?.message !== "function") return null;
+    if (!Array.isArray(catalog.translations) || catalog.translations.length === 0) return null;
+    return {
+      message: catalog.message,
+      translations: catalog.translations,
+      ...(typeof catalog.namespace === "string" ? { namespace: catalog.namespace } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The singleton message catalog, built once at module load (never
+ * rebuilt per lookup — recreating `maker.messages(messages)` on every
+ * title call would re-declare the same catalog). `null` headlessly
+ * (standalone tests resolve the peer to the marked stub), where
+ * {@link workbenchTranslations} falls back to the structural payload.
+ */
+export const workbenchCatalog: WorkbenchMessageCatalog | null = makeWorkbenchCatalog();
+
+/**
+ * Headless stand-in for `catalog.translations`, mirroring chord's
+ * `defineMessages` output shape: one entry per locale under namespace
+ * `lihui.workbench`, the first carrying the declaration (namespace,
+ * per-locale catalog map, and the first catalog) the host index keeps
+ * for `renderMessage`.
+ */
+export const fallbackTranslations: readonly Record<string, unknown>[] = [
+  {
+    namespace: "lihui.workbench",
+    locale: "en",
+    messages: messages.en,
+    declaration: {
+      namespace: "lihui.workbench",
+      own: new Map<string, unknown>([
+        ["en", messages.en],
+        ["zh", messages.zh],
+      ]),
+      first: messages.en,
+    },
+  },
+  { namespace: "lihui.workbench", locale: "zh", messages: messages.zh },
+];
+
+/**
+ * The catalog entries `registerWorkbenchWeb` contributes to the
+ * `Translations` registry: the real maker's `catalog.translations`
+ * when the peer loaded, else the structural fallback payload above.
+ * Contributing this is what makes Pi Roam render the Chinese titles
+ * (e.g. `工作台`, `新建工作区 / 新建 Bot`) instead of raw catalog keys
+ * (`workbenchSection`, `newWorkspaceBot`) in the sidebar and Cmd+K.
+ */
+export const workbenchTranslations: unknown = workbenchCatalog?.translations ?? fallbackTranslations;
+
+/**
+ * A command/section title for `key`: the singleton catalog's
+ * `MessageData` when the peer is present, else the Chinese string
+ * (the UI requirements name the palette entries in Chinese; English
+ * ships in the same catalog).
  */
 export function webMessageTitle(key: MessageKey): unknown {
-  const maker = piRoamPeer?.plugin("lihui.workbench") as
-    | { messages?: (catalogs: unknown) => { message: (k: string) => unknown } }
-    | undefined;
-  if (typeof maker?.messages === "function") {
+  if (workbenchCatalog !== null) {
     try {
-      return maker.messages(messages).message(key);
+      return workbenchCatalog.message(key);
     } catch {
       // fall through to the plain string below
     }
@@ -160,17 +265,42 @@ export interface WebContributeSelf {
 }
 
 /**
+ * Per-self fallback command collections (see `registerWebCommand`).
+ * Keyed weakly so facet setups stay collectable after they run.
+ */
+const fallbackCommandCollections = new WeakMap<object, unknown[]>();
+
+/**
  * Declare one command exactly as the peer's `command()` does.
  * With the peer loaded this is the real registrar (collects into the
- * real `Commands` registry); headlessly it contributes to the
- * fallback token under the same name+version.
+ * real `Commands` registry); headlessly — and on Pi Roam 1.10.0,
+ * whose web API has no `command()` yet — it collects into the
+ * fallback token under the same name+version, replicating chord's
+ * `collect` semantics: one contribution per facet setup whose array
+ * keeps growing, because real chord `setUp` refuses a second
+ * contribution to the same registry from one facet.
  */
 export function registerWebCommand(self: WebContributeSelf, cmd: unknown): void {
   if (realCommandFn) {
     realCommandFn(self, cmd);
     return;
   }
-  self.contribute(CommandsToken, [cmd]);
+  let collected = fallbackCommandCollections.get(self);
+  if (collected === undefined) {
+    collected = [];
+    fallbackCommandCollections.set(self, collected);
+    self.contribute(CommandsToken, collected);
+  }
+  collected.push(cmd);
+}
+
+/**
+ * Contribute this plugin's catalogs to the `Translations` registry
+ * (`chord.translations`, v1) — real peer token when loaded, the marked
+ * same-name+version fallback headlessly.
+ */
+export function registerTranslations(self: WebContributeSelf, payload: unknown = workbenchTranslations): void {
+  self.contribute(TranslationsToken, payload);
 }
 
 /** Mount one page-life component exactly as the peer's `pageHold()` does. */

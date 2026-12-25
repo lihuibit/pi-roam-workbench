@@ -336,6 +336,12 @@ export interface PiRoamPeerModules {
     local(name: string, declaration: Record<string, unknown>): unknown;
     registry(name: string, declaration: Record<string, unknown>): unknown;
     id(short: string): string;
+    /** The plugin's catalog (`Messages`: `message(key)` + `translations`), present in Pi Roam 1.10.0 and 1.11.0. */
+    messages?(catalogs: unknown): {
+      message: (key: string) => unknown;
+      translations: unknown;
+      namespace?: string | undefined;
+    };
   };
   Server(): unknown;
   /** The peer's background chord context; real remote calls reject a plain `{}`. */
