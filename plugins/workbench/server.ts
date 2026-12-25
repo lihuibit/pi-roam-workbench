@@ -140,6 +140,7 @@ import {
   ServerRuntimeToken,
   type PiRoamServerRuntimeValue,
 } from "./piroam-host.ts";
+import { rolloverReasonCode } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import { WorkbenchStore } from "./store.ts";
 
@@ -191,6 +192,11 @@ export function resolveGitHeadBranch(dir: string): string | undefined {
     return undefined;
   }
 }
+
+/** How long a worker wake holds `SessionStart` awaiting rollover completion (QA Round 3). */
+export const DEFAULT_WAKE_TIMEOUT_MS = 12_000;
+/** Completion-poll cadence inside a held wake (QA Round 3). */
+export const DEFAULT_WAKE_POLL_MS = 150;
 
 /** Production idle-sweep cadence (`setInterval` ms) for the steward fallback sweep. */
 export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60_000;
@@ -1103,10 +1109,12 @@ export class WorkbenchServer implements WorkbenchBridge {
         operationId = claim.operation.operation_id;
         pendingRollover = decision.action === "switch" && claim.operation.action === "switch";
         pendingCompaction = decision.action === "compact" && claim.operation.action === "compact";
-        // QA Round 2: wake a dormant worker so its poll can execute
-        // the pending work (idle workers stop after ~5 minutes).
+        // QA Round 2/3: wake a dormant worker (held until the
+        // pending work clears) so its poll can execute it — idle
+        // workers stop after ~5 minutes. Fire-and-forget: the sweep
+        // tick must not block on the held wake.
         if (pendingRollover || pendingCompaction) {
-          await this.wakeBotWorker(bot);
+          void this.wakeBotWorker(bot);
         }
       }
       results.push({
@@ -2106,20 +2114,23 @@ export class WorkbenchServer implements WorkbenchBridge {
       windowTokens,
       compactions: session.compactions,
       pendingCompaction: session.pending_compaction != null,
-      lastRolloverReason: lastClosed?.reason ?? null,
+      // Structured reason CODE (QA Round 3 P2): the UI localizes it
+      // through the catalog; raw decision prose never reaches either locale.
+      lastRolloverReason: rolloverReasonCode(lastClosed?.reason),
     };
   }
 
   /**
    * UI rollover request, scoped by the Bot's session: claims the
    * pending steward operation, then WAKES the session worker
-   * (QA Round 2: Pi Roam stops idle session workers after ~5
+   * (QA Round 2/3: Pi Roam stops idle session workers after ~5
    * minutes, so a worker-internal timer alone can never execute a
-   * rollover on a dormant worker). The wake holds `SessionStart`
-   * until the worker host is up; the worker's own poll/hook paths
-   * then execute at the next genuine turn boundary — never mid-turn.
-   * Wake failures are recorded on `lastWakeError`, never thrown into
-   * the request (the claim is already durably recorded).
+   * rollover on a dormant worker; and the wake must HOLD
+   * `SessionStart` until the rollover completes, or Pi Roam tears
+   * the just-woken worker down mid-work). The wake runs in the
+   * background (`wakeInFlight`) so the request returns promptly;
+   * the UI poll observes completion. Wake failures are recorded on
+   * `lastWakeError`, never thrown into the request.
    */
   async requestBotRolloverForSession(
     sessionId: string,
@@ -2130,31 +2141,51 @@ export class WorkbenchServer implements WorkbenchBridge {
       bot.botId,
       reason && reason.trim().length > 0 ? reason : "manual",
     );
-    await this.wakeBotWorker(bot);
+    void this.wakeBotWorker(bot);
     return record;
   }
 
   /** Last worker-wake failure, for surfacing/diagnosis (QA Round 2). */
   lastWakeError: Error | null = null;
 
+  /** In-flight worker wake (held `SessionStart` until completion/timeout). */
+  wakeInFlight: Promise<void> | null = null;
+
   /**
-   * Start the Bot session's worker host if stopped (QA Round 2),
-   * via the host adapter's `wakeSession` (real Pi Roam:
-   * `root.get(SessionStart, {session})` held until up). No-op when
-   * the host cannot wake or the Bot has no session; failures land
-   * on `lastWakeError` instead of throwing.
+   * Start the Bot session's worker host if stopped and HOLD it
+   * until the pending steward work clears (QA Round 3 P1 #1), via
+   * the host adapter's `wakeSession` (real Pi Roam:
+   * `root.get(SessionStart, {session})` kept inside the root scope
+   * while polling the completion predicate). No-op when the host
+   * cannot wake or the Bot has no session; failures land on
+   * `lastWakeError` instead of throwing.
    */
   async wakeBotWorker(bot: BotRecord): Promise<void> {
     const sessionId = bot.sessionId;
     if (sessionId === null) return;
     const host = this.resolveSessionHost();
     if (!host?.wakeSession) return;
-    try {
-      await host.wakeSession(sessionId);
-      this.lastWakeError = null;
-    } catch (error) {
-      this.lastWakeError = error instanceof Error ? error : new Error(String(error));
-    }
+    const { memory } = this.memoryFor(bot.botId);
+    const isComplete = (): boolean => {
+      const session = memory.getBotSession();
+      return session != null && session.pending_rollover == null && session.pending_compaction == null;
+    };
+    let run!: Promise<void>;
+    run = (async (): Promise<void> => {
+      try {
+        await host.wakeSession!(sessionId, isComplete, {
+          timeoutMs: DEFAULT_WAKE_TIMEOUT_MS,
+          pollMs: DEFAULT_WAKE_POLL_MS,
+        });
+        this.lastWakeError = null;
+      } catch (error) {
+        this.lastWakeError = error instanceof Error ? error : new Error(String(error));
+      } finally {
+        if (this.wakeInFlight === run) this.wakeInFlight = null;
+      }
+    })();
+    this.wakeInFlight = run;
+    await run;
   }
 
   /** The Bot's verbatim conventions text, for the user-only editor. */

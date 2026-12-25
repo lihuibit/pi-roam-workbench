@@ -242,14 +242,19 @@ export interface SessionHost {
    */
   primaryConversationKey?(sessionId: string): ConversationKey | undefined;
   /**
-   * Start the session's worker host if it is stopped (QA Round 2):
-   * the real adapter holds `SessionStart` (`root.get`) until the
-   * worker serves it — the same start pass Pi Roam itself uses — so
-   * a dormant session's worker comes up on demand. Resolves once
-   * the worker host is up (the worker may still need a poll cycle
-   * to act). Optional: absent means the host cannot wake sessions.
+   * Start the session's worker host if it is stopped (QA Round 2/3):
+   * the real adapter holds `SessionStart` (`root.get`) — the same
+   * start pass Pi Roam itself uses — and, when `isComplete` is
+   * given, keeps holding it (polling `isComplete`) until the work
+   * completes or `timeoutMs` elapses, so Pi Roam cannot tear the
+   * just-woken worker down mid-rollover. Optional: absent means
+   * the host cannot wake sessions.
    */
-  wakeSession?(sessionId: string): Promise<void> | void;
+  wakeSession?(
+    sessionId: string,
+    isComplete?: (() => Promise<boolean> | boolean) | undefined,
+    options?: { timeoutMs?: number | undefined; pollMs?: number | undefined } | undefined,
+  ): Promise<void> | void;
   /**
    * Liveness probe for hosts bound to one Served instance's `PartSelf`:
    * `false` once that instance's handles are released (chord marks them

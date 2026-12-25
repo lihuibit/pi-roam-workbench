@@ -804,17 +804,64 @@ function leaseExpired(operation: StewardOperationRecord, now: number): boolean {
   return operation.lease_expires_at == null || operation.lease_expires_at <= now;
 }
 
-/** Take (or renew) the lease on an in-flight operation in an implicit transaction step. */
+/**
+ * Release an EXPIRED lease back to a claimable state (QA Round 3
+ * P1 #2): a dead worker's `claimed` row returns to
+ * `pending / owner NULL / lease NULL` so any live worker can claim
+ * it immediately; an `executed` row keeps its executed marker (the
+ * local reset/compact already happened — never re-execute) but
+ * drops owner+lease so bookkeeping takeover is never deadlocked.
+ */
+function releaseExpiredLease(
+  db: DatabaseSync,
+  operation: StewardOperationRecord,
+  now: number,
+): StewardOperationRecord {
+  if (!leaseExpired(operation, now)) return operation;
+  if (operation.state === "claimed") {
+    db.prepare(
+      `UPDATE steward_operations
+       SET state = 'pending', owner_token = NULL, lease_expires_at = NULL
+       WHERE operation_id = ? AND state = 'claimed'`,
+    ).run(operation.operation_id);
+  } else if (operation.state === "executed") {
+    db.prepare(
+      `UPDATE steward_operations
+       SET owner_token = NULL, lease_expires_at = NULL
+       WHERE operation_id = ? AND state = 'executed'`,
+    ).run(operation.operation_id);
+  } else {
+    return operation;
+  }
+  return requireStewardOperation(db, operation.operation_id);
+}
+
+/**
+ * Take (or renew) the lease on an in-flight operation in an implicit
+ * transaction step. An OWNERLESS touch (sweep/recovery without a
+ * worker token) never renews a lease: on an expired row it releases
+ * the dead lease instead (see `releaseExpiredLease`) — renewing via
+ * `COALESCE(NULL, owner_token)` previously kept a dead worker's
+ * token and pushed expiry +5min forever, deadlocking takeover.
+ * A named owner always replaces `owner_token` and refreshes expiry.
+ */
 function acquireLease(
   db: DatabaseSync,
   operation: StewardOperationRecord,
   ownerToken: string | null,
   leaseExpiresAt: number,
+  now: number,
   nextState?: StewardOperationState,
 ): StewardOperationRecord {
+  if (ownerToken === null) {
+    if ((operation.state === "claimed" || operation.state === "executed") && leaseExpired(operation, now)) {
+      return releaseExpiredLease(db, operation, now);
+    }
+    return operation;
+  }
   db.prepare(
     `UPDATE steward_operations
-     SET owner_token = COALESCE(?, owner_token), lease_expires_at = ?, state = ?
+     SET owner_token = ?, lease_expires_at = ?, state = ?
      WHERE operation_id = ?`,
   ).run(ownerToken, leaseExpiresAt, nextState ?? operation.state, operation.operation_id);
   return requireStewardOperation(db, operation.operation_id);
@@ -873,18 +920,27 @@ export function claimStewardOperation(
       }
       if (existing.state === "completed") return { operation: existing, granted: false };
       if (existing.state === "pending") {
+        // Only a named worker takes ownership; an ownerless touch
+        // (sweep/recovery) leaves the intent pending for a worker.
+        if (ownerToken === null) return { operation: existing, granted: false };
         return {
-          operation: acquireLease(db, existing, ownerToken, expires, "claimed"),
+          operation: acquireLease(db, existing, ownerToken, expires, now, "claimed"),
           granted: true,
         };
       }
-      const ownedByCaller =
-        existing.owner_token === null || ownerToken === null || existing.owner_token === ownerToken;
+      if (ownerToken === null) {
+        // Ownerless touch NEVER renews (QA Round 3 P1 #2): an expired
+        // lease is released cleanly instead of being extended forever
+        // under the dead worker's token.
+        return { operation: releaseExpiredLease(db, existing, now), granted: false };
+      }
+      const ownedByCaller = existing.owner_token === null || existing.owner_token === ownerToken;
       if (!ownedByCaller && !leaseExpired(existing, now)) {
         return { operation: existing, granted: false };
       }
-      // Same-owner resume/renew, or takeover of an expired lease.
-      return { operation: acquireLease(db, existing, ownerToken, expires), granted: true };
+      // Same-owner resume/renew, or takeover of an expired lease
+      // (acquireLease replaces owner_token with the new worker's).
+      return { operation: acquireLease(db, existing, ownerToken, expires, now), granted: true };
     }
     const inFlight = db
       .prepare(
@@ -896,16 +952,23 @@ export function claimStewardOperation(
     if (inFlight) {
       const operation = mapStewardOperation(inFlight);
       if (operation.state === "pending") {
-        const adoptable = operation.action === input.action && input.initialState !== "pending";
+        const adoptable =
+          operation.action === input.action && input.initialState !== "pending" && ownerToken !== null;
         if (!adoptable) return { operation, granted: false };
         return {
-          operation: acquireLease(db, operation, ownerToken, expires, "claimed"),
+          operation: acquireLease(db, operation, ownerToken, expires, now, "claimed"),
           granted: true,
         };
       }
+      // claimed/executed with an expired lease: an ownerless touch
+      // (sweep/recovery) releases the dead lease cleanly instead of
+      // renewing it under the dead token (QA Round 3 P1 #2).
+      if (leaseExpired(operation, now) && ownerToken === null) {
+        return { operation: releaseExpiredLease(db, operation, now), granted: false };
+      }
       // claimed/executed: takeover only after lease expiry, same action.
       if (operation.action === input.action && leaseExpired(operation, now)) {
-        return { operation: acquireLease(db, operation, ownerToken, expires), granted: true };
+        return { operation: acquireLease(db, operation, ownerToken, expires, now), granted: true };
       }
       return { operation, granted: false };
     }

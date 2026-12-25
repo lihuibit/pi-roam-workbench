@@ -881,3 +881,141 @@ describe("QA Round 2 (peer): real Chord Context validation", () => {
     },
   );
 });
+
+describe("QA Round 3: startup poll + held wake + sweep lease reset + localized reasons", () => {
+  it("worker runs an immediate startup poll (pollOnStart) without waiting for the interval", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      tmp.server.requestBotRollover("planner", "manual");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = new BotWorker({
+        sessionId,
+        bridge: tmp.server,
+        harness: new FakeHarness(conversation),
+        pendingPollMs: 0,
+        pollOnStart: true,
+      });
+      await worker.whenIdle();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(conversation.resetCalls.length, 1, "startup poll executed the pending rollover");
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("wakeSession HOLDS SessionStart inside the root scope until completion (or timeout)", async () => {
+    const { createPiRoamSessionHost } = await import("../piroam-host.ts");
+    let held = false;
+    const gets: unknown[] = [];
+    const rootFn = async <T>(fn: (root: unknown) => Promise<T>): Promise<T> => {
+      held = true;
+      try {
+        return await fn({
+          get: async (contract: unknown, params: unknown) => {
+            gets.push([contract, params]);
+            return {};
+          },
+        });
+      } finally {
+        held = false;
+      }
+    };
+    const host = createPiRoamSessionHost({
+      rootFn: rootFn as never,
+      sessionStartContract: { name: "pi.sessions.start" },
+    });
+    assert.ok(host.wakeSession, "adapter exposes wakeSession");
+    let calls = 0;
+    const heldDuring: boolean[] = [];
+    await host.wakeSession(
+      "sess-1",
+      () => {
+        calls += 1;
+        heldDuring.push(held);
+        return calls >= 3;
+      },
+      { timeoutMs: 5000, pollMs: 5 },
+    );
+    assert.equal(gets.length, 1, "SessionStart held exactly once");
+    assert.deepEqual(heldDuring, [true, true, true], "handle stayed held until completion predicate passed");
+    assert.equal(held, false, "released only after completion");
+
+    // Timeout path: never-completing predicate still releases at the deadline.
+    let timeoutCalls = 0;
+    const started = Date.now();
+    await host.wakeSession(
+      "sess-1",
+      () => {
+        timeoutCalls += 1;
+        return false;
+      },
+      { timeoutMs: 40, pollMs: 5 },
+    );
+    assert.ok(Date.now() - started >= 40, "held until the timeout elapsed");
+    assert.ok(timeoutCalls >= 2);
+    assert.equal(held, false);
+  });
+
+  it("sweep releases a dead worker's expired claimed lease to pending/null/null", async () => {
+    const tmp = createTempWorkbench({ idleRolloverThresholdMs: 0 });
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      const dead = seed.claimStewardOperation({
+        action: "switch",
+        reason: "manual",
+        ownerToken: "dead-worker",
+        leaseMs: 1,
+        now: Date.now() - 60_000,
+      });
+      seed.close();
+      assert.equal(dead.operation.state, "claimed");
+
+      await tmp.server.sweepIdleBotSessions({
+        idleBotIds: ["planner"],
+        metrics: { planner: { contextTokens: 10, userRequestedSwitch: true } },
+      });
+      const seed2 = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const op = seed2.getStewardOperation(dead.operation.operation_id);
+        assert.equal(op?.state, "pending", "expired claimed lease reset to pending");
+        assert.equal(op?.owner_token, null);
+        assert.equal(op?.lease_expires_at, null);
+      } finally {
+        seed2.close();
+      }
+      assert.ok(tmp.fakeHost.wakeCalls.includes(sessionId), "sweep woke the worker");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("rollover reasons localize through the catalog (codes, never raw prose)", async () => {
+    const { rolloverReasonCode, rolloverReasonLabel } = await import("../messages.ts");
+    assert.equal(rolloverReasonCode("Pending rollover from a mid-turn manual switch; executing at the turn boundary"), "manual");
+    assert.equal(rolloverReasonCode("idle_boundary: bot session idle past the rollover threshold"), "idle_boundary");
+    assert.equal(rolloverReasonCode("model_switch: bot model changed"), "model_switch");
+    assert.equal(rolloverReasonCode("Context 999 reached the hard ceiling 950"), "overflow");
+    assert.equal(rolloverReasonLabel("manual", "zh"), "手动换段");
+    assert.equal(rolloverReasonLabel("manual", "en"), "Manual rollover");
+    assert.equal(rolloverReasonLabel("idle_boundary", "zh"), "空闲边界");
+    assert.equal(rolloverReasonLabel("idle_boundary", "en"), "Idle boundary");
+
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      tmp.server.requestBotRollover("planner", "manual");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      assert.equal(await worker.pollPendingRollover(), true);
+      const header = await tmp.server.botHeader(sessionId);
+      assert.equal(header.lastRolloverReason, "manual", "header carries the structured code");
+      assert.equal(botHeaderModel(header, "zh").lastRolloverLabel, "手动换段");
+      assert.equal(botHeaderModel(header, "en").lastRolloverLabel, "Manual rollover");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});

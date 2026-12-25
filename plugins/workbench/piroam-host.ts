@@ -179,6 +179,8 @@ export interface PiRoamSessionHostDeps {
   /** Root-scope runner override; defaults to `runtime.host.root(fn, ctx)`. */
   rootFn?: (<T>(fn: (root: any) => Promise<T>) => Promise<T>) | undefined;
   sessionControlContract?: unknown;
+  /** `SessionStart` contract override (tests); defaults to the peer's. */
+  sessionStartContract?: unknown;
   sessionWorkspaceKind?: unknown;
   workspaceContract?: unknown;
   thingsListContract?: unknown;
@@ -226,7 +228,7 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
   };
   const sessionControlContract =
     deps.sessionControlContract ?? piRoamSessionsPeer?.SessionControl;
-  const sessionStartContract = piRoamSessionsPeer?.SessionStart;
+  const sessionStartContract = deps.sessionStartContract ?? piRoamSessionsPeer?.SessionStart;
   const sessionWorkspaceKind =
     deps.sessionWorkspaceKind ?? piRoamSessionsPeer?.SessionWorkspace;
   const sessionKindName =
@@ -585,9 +587,29 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
      * the worker host is up; a no-op when the peer has no
      * `SessionStart` contract.
      */
-    async wakeSession(sessionId: string) {
+    async wakeSession(
+      sessionId: string,
+      isComplete?: (() => Promise<boolean> | boolean) | undefined,
+      options?: { timeoutMs?: number | undefined; pollMs?: number | undefined } | undefined,
+    ) {
       if (sessionStartContract === undefined) return;
-      await rootFn(async (root) => void (await root.get(sessionStartContract, { session: sessionId })));
+      const timeoutMs = options?.timeoutMs ?? 12_000;
+      const pollMs = Math.max(1, options?.pollMs ?? 150);
+      await rootFn(async (root) => {
+        // Held until the worker serves SessionStart (it is up then)…
+        await root.get(sessionStartContract, { session: sessionId });
+        if (!isComplete) return;
+        // …and KEPT held inside this root scope while the woken
+        // worker finishes (QA Round 3 P1 #1): releasing immediately
+        // let Pi Roam tear the just-started worker down before its
+        // first poll ran the rollover.
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          if (await Promise.resolve(isComplete()).catch(() => false)) return;
+          if (Date.now() >= deadline) return;
+          await new Promise((resolve) => setTimeout(resolve, pollMs));
+        }
+      });
     },
 
     /**

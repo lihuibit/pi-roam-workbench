@@ -129,3 +129,86 @@ describe("PR-13 steward rollover triggers", () => {
     }
   });
 });
+
+describe("QA Round 3 P1 #2: expired claimed lease never deadlocks", () => {
+  it("ownerless touch resets an expired claimed row to pending/null/null; a live worker then claims + completes", () => {
+    const tmp = createTempMemory({ workspaceId: "ws-a" });
+    try {
+      const memory = tmp.memory;
+      memory.ensureBotSession({ sessionId: "sess-1" });
+      const t0 = 1_000_000;
+      const dead = memory.claimStewardOperation({
+        action: "switch",
+        reason: "manual",
+        ownerToken: "dead-worker",
+        leaseMs: 1000,
+        now: t0,
+      });
+      assert.equal(dead.operation.state, "claimed");
+      assert.equal(dead.operation.owner_token, "dead-worker");
+      const later = t0 + 10 * 60_000; // lease long expired
+
+      // Ownerless sweep/recovery touch: released cleanly, NOT renewed
+      // under the dead token (the QA deadlock).
+      const swept = memory.claimStewardOperation({ action: "switch", initialState: "pending", now: later });
+      assert.equal(swept.granted, false);
+      const released = memory.getStewardOperation(dead.operation.operation_id);
+      assert.equal(released?.state, "pending");
+      assert.equal(released?.owner_token, null);
+      assert.equal(released?.lease_expires_at, null);
+
+      // A live worker claims immediately and completes the operation.
+      const live = memory.claimStewardOperation({
+        action: "switch",
+        ownerToken: "live-worker",
+        leaseMs: 60_000,
+        now: later + 1,
+      });
+      assert.equal(live.granted, true);
+      assert.equal(live.operation.owner_token, "live-worker");
+      memory.markStewardOperationExecuted(live.operation.operation_id, later + 2);
+      const completed = memory.completeStewardOperation(live.operation.operation_id, later + 3);
+      assert.equal(completed.state, "completed");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("ownerless resume by operationId also releases instead of renewing; executed rows keep their marker", () => {
+    const tmp = createTempMemory({ workspaceId: "ws-a" });
+    try {
+      const memory = tmp.memory;
+      memory.ensureBotSession({ sessionId: "sess-1" });
+      const t0 = 2_000_000;
+      const claimed = memory.claimStewardOperation({
+        action: "switch",
+        ownerToken: "dead-worker",
+        leaseMs: 1000,
+        now: t0,
+      });
+      memory.markStewardOperationExecuted(claimed.operation.operation_id, t0 + 1);
+      const later = t0 + 10 * 60_000;
+      const touched = memory.claimStewardOperation({
+        action: "switch",
+        operationId: claimed.operation.operation_id,
+        now: later,
+      });
+      assert.equal(touched.granted, false, "ownerless resume never owns");
+      assert.equal(touched.operation.state, "executed", "executed marker preserved (no re-execution)");
+      assert.equal(touched.operation.lease_expires_at, null, "dead lease dropped, not renewed");
+
+      const takeover = memory.claimStewardOperation({
+        action: "switch",
+        operationId: claimed.operation.operation_id,
+        ownerToken: "live-worker",
+        leaseMs: 60_000,
+        now: later + 1,
+      });
+      assert.equal(takeover.granted, true);
+      assert.equal(takeover.operation.state, "executed");
+      assert.equal(takeover.operation.owner_token, "live-worker");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});

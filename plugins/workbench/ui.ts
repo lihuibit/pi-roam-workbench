@@ -27,7 +27,7 @@ import type {
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
+import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
 
 export type { MessageLocale } from "./messages.ts";
 export { resolveWorkbenchLocale } from "./messages.ts";
@@ -402,7 +402,10 @@ export interface BotHeaderModel {
   /** Bot sessions are always steward-managed (auto compaction off, PR-13). */
   stewardManaged: boolean;
   pendingCompaction: boolean;
+  /** Structured reason code from the header (QA Round 3 P2), or null. */
   lastRolloverReason: string | null;
+  /** Localized reason label for the current locale ("" when no code). */
+  lastRolloverLabel: string;
 }
 
 /** Reduce a header (or its absence) to what the header item draws. Non-Bot sessions render nothing. */
@@ -420,6 +423,7 @@ export function botHeaderModel(
       stewardManaged: false,
       pendingCompaction: false,
       lastRolloverReason: null,
+      lastRolloverLabel: "",
     };
   }
   const denominator = header.windowTokens ?? header.usableTokens ?? header.contextTokens;
@@ -438,6 +442,7 @@ export function botHeaderModel(
     stewardManaged: true,
     pendingCompaction: header.pendingCompaction ?? false,
     lastRolloverReason: header.lastRolloverReason ?? null,
+    lastRolloverLabel: rolloverReasonLabel(header.lastRolloverReason ?? null, locale),
   };
 }
 
@@ -808,12 +813,12 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
       h("span", { "data-bot-header-pending-compaction": "", style: metaStyle }, m.pendingCompactionNote),
     );
   }
-  if (model.lastRolloverReason) {
+  if (model.lastRolloverLabel) {
     children.push(
       h(
         "span",
         { "data-bot-header-last-rollover": "", style: metaStyle },
-        `${m.lastRollover}: ${model.lastRolloverReason}`,
+        `${m.lastRollover}: ${model.lastRolloverLabel}`,
       ),
     );
   }

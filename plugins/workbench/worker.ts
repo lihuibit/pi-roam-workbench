@@ -413,6 +413,14 @@ export interface BotWorkerOptions {
    * `pollPendingRollover()` directly). The timer is unref'd.
    */
   pendingPollMs?: number | undefined;
+  /**
+   * Run one pending poll immediately at startup (QA Round 3 P1 #1):
+   * a just-woken worker must not wait a full poll interval before
+   * its first check — the server holds `SessionStart` only briefly,
+   * and the interval tick alone races Pi Roam's idle teardown.
+   * The production facet enables this; tests opt in explicitly.
+   */
+  pollOnStart?: boolean | undefined;
 }
 
 /** Default pending-steward poll interval for production workers. */
@@ -785,6 +793,13 @@ export class BotWorker {
         void this.pollPendingRollover().catch(() => undefined);
       }, pollMs);
       this.pendingPollTimer.unref?.();
+    }
+    if (options.pollOnStart === true) {
+      // QA Round 3 P1 #1: check pending work NOW, not at the first
+      // interval tick after startup.
+      queueMicrotask(() => {
+        void this.pollPendingRollover().catch(() => undefined);
+      });
     }
   }
 
@@ -1852,6 +1867,7 @@ export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): v
       bridge,
       bridgeContextHolder,
       contextSupplier: chordContext,
+      pollOnStart: true,
       harness: open.durable,
       ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
     });

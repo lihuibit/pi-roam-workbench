@@ -21,7 +21,7 @@ import type {
   WorkbenchWorkspaceGroup,
   WorkspaceSessionRecord,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
+import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
 import { diffLines, formatTokenCount, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
@@ -1600,12 +1600,16 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         h("span", { className: "wb-k" }, m.stewardManagedLabel),
         h("span", { className: "wb-v" }, m.stewardOn),
       ),
-      header?.lastRolloverReason
+      header?.lastRolloverReason && rolloverReasonLabel(header.lastRolloverReason, props.locale ?? env.locale)
         ? h(
             "div",
             { className: "wb-kv" },
             h("span", { className: "wb-k" }, m.lastRollover),
-            h("span", { className: "wb-v", "data-last-rollover": "" }, header.lastRolloverReason),
+            h(
+              "span",
+              { className: "wb-v", "data-last-rollover": "" },
+              rolloverReasonLabel(header.lastRolloverReason, props.locale ?? env.locale),
+            ),
           )
         : null,
       header?.pendingCompaction
