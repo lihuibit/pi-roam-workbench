@@ -83,7 +83,12 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
           kind: string,
           options: Record<string, unknown>,
           context: unknown,
-        ): Promise<{ kind: string; errors?: string[] }>;
+        ): Promise<{
+          kind: string;
+          errors?: string[];
+          css?: { name?: unknown; text?: unknown } | null;
+          source?: unknown;
+        }>;
         discoverPlugins(
           roots: string[],
           options: { kinds: string[] },
@@ -144,6 +149,22 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
         built.kind,
         "script",
         `web facet must build cleanly (errors: ${(built.errors ?? []).join("; ")})`,
+      );
+      // QA round (PR #10 follow-up): the app stylesheet is a real
+      // statically-imported CSS file bundled by buildFacet as a
+      // same-origin `.css` asset (CSP `style-src 'self'` forbids the
+      // inline `<style>` element it replaced): the build must emit it
+      // with the design tokens, and the built script must not carry an
+      // inline style tag.
+      assert.ok(built.css && typeof built.css.name === "string", "web build emits a css asset");
+      assert.match(String(built.css.name), /\.css$/, "css asset name");
+      const cssText = String(built.css.text ?? "");
+      assert.ok(cssText.includes("--wb-bg:"), "css asset carries the light design tokens");
+      assert.ok(/\[data-theme="?dark"?\]/.test(cssText), "css asset carries the dark theme rules (minified or not)");
+      assert.ok(cssText.includes(".wb-langseg"), "css asset carries the locale segment styles");
+      assert.ok(
+        !String(built.source ?? "").includes("<style"),
+        "built web script contains no inline <style> (CSP-safe)",
       );
 
       // Evaluate with the page host packages this facet actually requires.

@@ -27,6 +27,13 @@ const PEER_SPECIFIERS = new Set([
 ]);
 
 export async function resolve(specifier, context, nextResolve) {
+  // Production web facets import their CSS bundle statically
+  // (`import "./workbench-app.css"`); plain Node has no CSS loader, so
+  // test-time imports of a web facet resolve stylesheets to an empty
+  // module (the real buildFacet/esbuild bundles them for the browser).
+  if (specifier.endsWith(".css")) {
+    return { url: "data:text/javascript,export%20default%20%27%27", shortCircuit: true };
+  }
   if (!PEER_SPECIFIERS.has(specifier)) return nextResolve(specifier, context);
   try {
     return await nextResolve(specifier, context);

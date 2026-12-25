@@ -20,6 +20,7 @@
 // factory, so this file type-checks, loads, and registers headlessly
 // as well as in a real page.
 
+import "./workbench-app.css";
 import { defineFacet } from "./host.ts";
 import { registerWorkbenchApp, registerWorkbenchWeb } from "./ui.ts";
 import {

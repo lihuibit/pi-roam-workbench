@@ -18,7 +18,7 @@
 
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
@@ -34,7 +34,7 @@ import {
 } from "../app-ui.ts";
 import { registerWorkbenchApp, registerWorkbenchWeb } from "../ui.ts";
 import { ComposerPartsToken, SessionPartsToken, buildSidePartEntry, descriptorElementFactory } from "../web-host.ts";
-import { BotComposerBadgeWrapper, WorkbenchAppWrapper, type WebWrapperDeps } from "../web-wrappers.ts";
+import { BotComposerBadgeWrapper, WorkbenchAppWrapper, notifyWorkbenchRefresh, type WebWrapperDeps } from "../web-wrappers.ts";
 
 // ---------------------------------------------------------------------------
 // Descriptor walking
@@ -86,6 +86,16 @@ function findAllByData(node: unknown, attr: string, out: Descriptor[] = []): Des
   if (attr in node.props) out.push(node);
   for (const child of node.children) findAllByData(child, attr, out);
   return out;
+}
+
+function textWithout(node: unknown, skipAttr: string): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map((child) => textWithout(child, skipAttr)).join("");
+  if (isDescriptor(node)) {
+    if (skipAttr in node.props) return "";
+    return node.children.map((child) => textWithout(child, skipAttr)).join("");
+  }
+  return "";
 }
 
 function textOf(node: unknown): string {
@@ -478,9 +488,14 @@ describe("PR #10 WorkbenchApp: decoupled modals and command palette", () => {
 describe("PR #10: strict zh/en purity and forbidden terms", () => {
   it("en render contains zero CJK; zh render contains none of the en phrases", () => {
     const enTree = WorkbenchApp(baseProps({ locale: "en" }), { ...baseEnv(), locale: "en" });
-    assert.ok(!/[\u3400-\u4dbf\u4e00-\u9fff]/.test(textOf(enTree)), "en text has no Chinese characters");
+    // The 中/EN segment labels are language names (bilingual by design,
+    // per the prototype); all other copy must be pure English.
+    assert.ok(
+      !/[\u3400-\u4dbf\u4e00-\u9fff]/.test(textWithout(enTree, "data-lang-seg")),
+      "en text has no Chinese characters outside the language segment",
+    );
     const zhTree = WorkbenchApp(baseProps({ locale: "zh" }), baseEnv());
-    const zhText = textOf(zhTree);
+    const zhText = textWithout(zhTree, "data-lang-seg");
     for (const key of [
       "showBotSessions",
       "newWorkspace",
@@ -505,7 +520,7 @@ describe("PR #10: strict zh/en purity and forbidden terms", () => {
       }),
       baseEnv(),
     );
-    const agentText = textOf(zhAgent);
+    const agentText = textWithout(zhAgent, "data-lang-seg");
     assert.ok(!agentText.includes(messages.en.handOffToBot), "agent panel zh has no en hand-off copy");
     assert.ok(!agentText.includes(messages.en.agentSession), "agent panel zh has no en role copy");
   });
@@ -738,6 +753,275 @@ describe("PR #10 WorkbenchAppWrapper: unbound Bot click ensures its session", ()
     assert.deepEqual(ensured[0]?.args, { botId: "pm" });
   });
 });
+
+
+// ---------------------------------------------------------------------------
+// QA round (PR #10 follow-up): CSP-safe stylesheet, live locale switcher,
+// conventions draft preservation across background refreshes.
+// ---------------------------------------------------------------------------
+
+function collectTypes(node: unknown, out: string[] = []): string[] {
+  if (Array.isArray(node)) {
+    for (const child of node) collectTypes(child, out);
+    return out;
+  }
+  if (!isDescriptor(node)) return out;
+  out.push(typeof node.type === "string" ? node.type : "");
+  for (const child of node.children) collectTypes(child, out);
+  return out;
+}
+
+describe("PR #10 QA: CSP-safe styling (no inline <style>; bundled stylesheet)", () => {
+  it("presentational tree emits zero <style> elements", () => {
+    const tree = WorkbenchApp(baseProps(), baseEnv());
+    assert.ok(!collectTypes(tree).includes("style"), "no inline style element anywhere in the tree");
+    const agentTree = WorkbenchApp(
+      baseProps({
+        selection: { kind: "agent", workspaceId: "ws-a", sessionRecordId: "as-1" },
+        header: null,
+        conventions: null,
+        cognition: null,
+      }),
+      baseEnv(),
+    );
+    assert.ok(!collectTypes(agentTree).includes("style"), "agent panel also style-free");
+  });
+
+  it("workbench-app.css exists with design tokens + dark theme and is statically imported by web.tsx", () => {
+    const pluginDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const cssPath = join(pluginDir, "workbench-app.css");
+    assert.ok(existsSync(cssPath), "plugins/workbench/workbench-app.css exists");
+    const css = readFileSync(cssPath, "utf8");
+    assert.ok(css.includes("--wb-bg:"), "light design tokens present");
+    assert.ok(css.includes('[data-theme="dark"]'), "dark theme rules present");
+    assert.ok(css.includes(".wb-langseg"), "locale segment styles present");
+    assert.ok(css.includes("268px") || css.includes(".wb-layout"), "3-column layout rules present");
+    const web = readFileSync(join(pluginDir, "web.tsx"), "utf8");
+    assert.ok(
+      web.includes('import "./workbench-app.css";'),
+      "web.tsx statically imports the stylesheet so buildFacet bundles it same-origin",
+    );
+    for (const file of ["web.tsx", "web-host.ts", "web-wrappers.ts", "ui.ts", "app-ui.ts"]) {
+      const source = readFileSync(join(pluginDir, file), "utf8");
+      assert.ok(!source.includes("<style"), `${file} has no literal <style> tag`);
+      assert.ok(!/h\(\s*"style"/.test(source), `${file} creates no style element`);
+    }
+  });
+});
+
+describe("PR #10 QA: top-bar 中 / EN live locale switcher", () => {
+  it("presentational: segment present; EN/中 buttons call onSetLocale with the active state marked", () => {
+    const picks: string[] = [];
+    const tree = WorkbenchApp(
+      baseProps({ locale: "zh" }),
+      baseEnv({ onSetLocale: (locale) => picks.push(locale) }),
+    );
+    assert.ok(findByData(tree, "data-lang-seg"), "language segment rendered in the top bar");
+    const zhBtn = findByData(tree, "data-lang", "zh");
+    const enBtn = findByData(tree, "data-lang", "en");
+    assert.ok(zhBtn && enBtn, "both 中 and EN segments rendered");
+    assert.equal(zhBtn.props["className"], "on", "zh segment active in zh locale");
+    assert.equal(zhBtn.props["aria-pressed"], true);
+    assert.equal(enBtn.props["aria-pressed"], false);
+    click(enBtn);
+    click(zhBtn);
+    assert.deepEqual(picks, ["en", "zh"]);
+  });
+
+  it("wrapper: toggling switches ALL copy en↔zh cleanly and persists the choice to localStorage", async () => {
+    const store = new Map<string, string>();
+    const globals = globalThis as Record<string, unknown>;
+    const prevStorage = globals["localStorage"];
+    globals["localStorage"] = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    };
+    try {
+      const hooks = new FakeHooks();
+      const plain: Plain = {
+        workbenchSnapshot: async () => SNAPSHOT,
+        readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+        cognitionPanel: async () => COGNITION,
+        botHeader: async () => HEADER,
+      };
+      const deps = fakeDeps(hooks, plain, { locale: "zh", useRegistry: () => [] });
+      const render = (): unknown => {
+        hooks.beginRender();
+        return WorkbenchAppWrapper({}, deps);
+      };
+      let tree = render();
+      hooks.runEffects();
+      await flush();
+      tree = render();
+      assert.ok(textOf(tree).includes("显示 Bot 会话"), "starts in zh");
+      click(findByData(tree, "data-lang", "en"));
+      tree = render();
+      const enText = textWithout(tree, "data-lang-seg");
+      assert.ok(enText.includes("Show Bot sessions"), "toggled to en everywhere");
+      assert.ok(enText.includes("BOTS · STEWARDS"), "rail header switched");
+      assert.ok(!/[\u3400-\u4dbf\u4e00-\u9fff]/.test(enText), "en copy is pure (no CJK outside the segment)");
+      assert.equal(store.get("lihui.workbench.app-locale"), "en", "choice persisted");
+      click(findByData(tree, "data-lang", "zh"));
+      tree = render();
+      assert.ok(textOf(tree).includes("显示 Bot 会话"), "toggled back to zh");
+      assert.equal(store.get("lihui.workbench.app-locale"), "zh", "choice persisted again");
+    } finally {
+      if (prevStorage === undefined) delete globals["localStorage"];
+      else globals["localStorage"] = prevStorage;
+    }
+  });
+
+  it("wrapper: a stored manual choice wins over host detection when no explicit locale is set", async () => {
+    const globals = globalThis as Record<string, unknown>;
+    const prevStorage = globals["localStorage"];
+    globals["localStorage"] = {
+      getItem: (key: string) => (key === "lihui.workbench.app-locale" ? "zh" : null),
+      setItem: () => undefined,
+    };
+    try {
+      const hooks = new FakeHooks();
+      const plain: Plain = {
+        workbenchSnapshot: async () => SNAPSHOT,
+        readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+        cognitionPanel: async () => COGNITION,
+        botHeader: async () => HEADER,
+      };
+      // No explicit locale and no document in Node: detection alone would
+      // fall back to en; the stored zh choice must win.
+      const deps = fakeDeps(hooks, plain, { useRegistry: () => [] });
+      hooks.beginRender();
+      WorkbenchAppWrapper({}, deps);
+      hooks.runEffects();
+      await flush();
+      hooks.beginRender();
+      const tree = WorkbenchAppWrapper({}, deps);
+      assert.ok(textOf(tree).includes("显示 Bot 会话"), "stored zh choice applied on load");
+    } finally {
+      if (prevStorage === undefined) delete globals["localStorage"];
+      else globals["localStorage"] = prevStorage;
+    }
+  });
+});
+
+describe("PR #10 QA: conventionsDraft preserved across background refresh; reset on bot switch / save", () => {
+  it("typing survives refreshTick, clears on Bot switch, and clears after save", async () => {
+    const hooks = new FakeHooks();
+    const savedContent = new Map<string, string>([
+      ["pm", "- pm rule"],
+      ["qa", "- qa rule"],
+    ]);
+    const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+    const twoBots: WorkbenchSnapshot = {
+      workspaces: [
+        {
+          workspace: SNAPSHOT.workspaces[0]!.workspace,
+          bots: [
+            SNAPSHOT.workspaces[0]!.bots[0]!,
+            {
+              bot: { ...SNAPSHOT.workspaces[0]!.bots[0]!.bot, botId: "qa", name: "QA", sessionId: "sess-qa" },
+              session: null,
+              executions: [],
+            },
+          ],
+          agentSessions: [],
+        },
+      ],
+    };
+    const plain: Plain = {
+      workbenchSnapshot: async (args) => {
+        calls.push({ method: "workbenchSnapshot", args });
+        return twoBots;
+      },
+      readConventions: async (args) => {
+        calls.push({ method: "readConventions", args });
+        const botId = String(args["botId"]);
+        return { botId, content: savedContent.get(botId) ?? "" };
+      },
+      cognitionPanel: async () => COGNITION,
+      botHeader: async () => HEADER,
+      saveConventions: async (args) => {
+        calls.push({ method: "saveConventions", args });
+        savedContent.set(String(args["botId"]), String(args["content"]));
+        return { botId: args["botId"], content: args["content"], eventId: 7 };
+      },
+    };
+    const deps = fakeDeps(hooks, plain, { locale: "en", useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    const settle = async (): Promise<void> => {
+      hooks.runEffects();
+      await flush();
+    };
+    const editorValue = (tree: unknown): unknown => {
+      const editor = findByData(tree, "data-conventions-editor");
+      assert.ok(editor, "conventions editor rendered");
+      return editor.props["value"];
+    };
+    const typeInEditor = (tree: unknown, value: string): void => {
+      const editor = findByData(tree, "data-conventions-editor");
+      assert.ok(editor, "conventions editor rendered for typing");
+      (editor.props["onChange"] as (e: unknown) => void)({ target: { value } });
+    };
+
+    render();
+    await settle();
+    let tree = render();
+    // Open Memory → Conventions sub-tab.
+    click(findByData(tree, "data-insp-tab", "memory"));
+    tree = render();
+    click(findByData(tree, "data-mem-tab", "conv"));
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(editorValue(tree), "- pm rule", "editor starts from loaded conventions");
+    typeInEditor(tree, "- typing in progress");
+    tree = render();
+    assert.equal(editorValue(tree), "- typing in progress", "draft bound while typing");
+
+    // Background refresh (another wrapper saved / steward tick): must NOT
+    // clobber the in-progress draft.
+    notifyWorkbenchRefresh();
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(editorValue(tree), "- typing in progress", "draft preserved across refreshTick");
+
+    // Switching Bots clears the draft (it belonged to PM).
+    click(findByData(tree, "data-bot-row", "qa"));
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(editorValue(tree), "- qa rule", "draft cleared on Bot switch; QA content shown");
+
+    // Typing then saving clears the draft back to the saved content.
+    typeInEditor(tree, "- qa edit");
+    tree = render();
+    assert.equal(editorValue(tree), "- qa edit");
+    click(findByData(tree, "data-act-save-conventions"));
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(editorValue(tree), "- qa edit", "after save the editor shows the saved content (draft cleared)");
+    // Proof the draft was cleared (not merely equal to the saved text):
+    // an external change to the stored conventions becomes visible.
+    savedContent.set("qa", "- qa rule v2");
+    notifyWorkbenchRefresh();
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(editorValue(tree), "- qa rule v2", "post-save external change visible (draft cleared)");
+    const saveCalls = calls.filter((call) => call.method === "saveConventions");
+    assert.deepEqual(
+      saveCalls.map((call) => call.args),
+      [{ botId: "qa", content: "- qa edit" }],
+    );
+  });
+});
+
 
 // ---------------------------------------------------------------------------
 // Real React 19 + jsdom (peer installed): wrapper renders 3-column DOM and

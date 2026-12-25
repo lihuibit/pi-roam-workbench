@@ -904,6 +904,32 @@ export function effectiveWorkbenchSelection(
   return { kind: "none" };
 }
 
+const WORKBENCH_LOCALE_STORAGE_KEY = "lihui.workbench.app-locale";
+
+/** The user's manually chosen app locale from `localStorage`, when available. */
+function storedWorkbenchLocale(): MessageLocale | null {
+  try {
+    const store = (globalThis as { localStorage?: { getItem?: unknown } }).localStorage;
+    if (store === undefined || typeof store.getItem !== "function") return null;
+    const value = (store.getItem as (key: string) => unknown)(WORKBENCH_LOCALE_STORAGE_KEY);
+    return value === "zh" || value === "en" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist a manual locale choice (best-effort; headless/SSR-safe). */
+function persistWorkbenchLocale(locale: MessageLocale): void {
+  try {
+    const store = (globalThis as { localStorage?: { setItem?: unknown } }).localStorage;
+    if (store === undefined || typeof store.setItem !== "function") return;
+    (store.setItem as (key: string, value: string) => void)(WORKBENCH_LOCALE_STORAGE_KEY, locale);
+  } catch {
+    // Storage unavailable (private mode/headless): the choice still
+    // applies for this page life via component state.
+  }
+}
+
 function detectWorkbenchTheme(): "light" | "dark" {
   try {
     const scope = globalThis as {
@@ -951,7 +977,12 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const hooks = resolveWrapperHooks(deps);
   if (hooks === null) return null;
   const { h, useStateHook, useEffectHook } = hooks;
-  const locale = resolveWorkbenchLocale(propsLocaleOf(props) ?? deps.locale);
+  const explicitLocale = propsLocaleOf(props) ?? deps.locale;
+  const [locale, setLocale] = useStateHook<MessageLocale>(
+    explicitLocale !== undefined
+      ? resolveWorkbenchLocale(explicitLocale)
+      : (storedWorkbenchLocale() ?? resolveWorkbenchLocale()),
+  );
   const m = messages[locale];
   const useHeldHook = deps.useHeld ?? realUseHeld;
   const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
@@ -980,6 +1011,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
   const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
   const [conventionsDraft, setConventionsDraft] = useStateHook<string | null>(null);
+  // Scratch owner of the conventions draft (mutated in the memory effect;
+  // never setState'd, so it never re-renders): the draft is cleared only
+  // when this owner stops matching the selected Bot.
+  const [draftOwner] = useStateHook<{ botId: string | null }>({ botId: null });
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
   const [selectedHistoryName, setSelectedHistoryName] = useStateHook("");
   const [pendingChecksDone, setPendingChecksDone] = useStateHook<readonly string[]>([]);
@@ -1028,6 +1063,14 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const memoryBotId = botView?.bot.botId ?? null;
   const memorySessionId = botView?.bot.sessionId ?? null;
   useEffectHook(() => {
+    // Clear the conventions draft ONLY when the selected Bot changes (or a
+    // save succeeds, in `saveConventions`): a background `refreshTick`
+    // re-runs this effect with the same Bot and must never overwrite text
+    // the user is actively typing.
+    if (draftOwner.botId !== memoryBotId) {
+      draftOwner.botId = memoryBotId;
+      setConventionsDraft(null);
+    }
     let live = true;
     void (async () => {
       if (plain === null || memoryBotId === null) {
@@ -1044,7 +1087,6 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         if (!live) return;
         setConventions(nextConventions);
         setCognition(nextCognition);
-        setConventionsDraft(null);
         if (memorySessionId !== null) {
           const nextHeader = await callUi<BotHeaderView>(plain, "botHeader", { sessionId: memorySessionId });
           if (live) setHeader(nextHeader ?? null);
@@ -1215,6 +1257,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     });
   };
 
+  const setLocaleAndPersist = (next: MessageLocale): void => {
+    setLocale(next);
+    persistWorkbenchLocale(next);
+  };
+
   const saveConventions = (botId: string, content: string): void => {
     void runGuarded(async () => {
       await callUi(plain, "saveConventions", { botId, content });
@@ -1293,6 +1340,8 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       });
     } else if (id === "toggle-bot-sessions") {
       setShowBotSessions(!showBotSessions);
+    } else if (id === "toggle-locale") {
+      setLocaleAndPersist(locale === "zh" ? "en" : "zh");
     } else if (id === "toggle-theme") {
       setTheme(theme === "dark" ? "light" : "dark");
     } else if (id === "toggle-inspector") {
@@ -1493,6 +1542,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onMemTab: setMemTab,
       onToggleInspector: () => setInspectorOpen(!inspectorOpen),
       onToggleTheme: () => setTheme(theme === "dark" ? "light" : "dark"),
+      onSetLocale: setLocaleAndPersist,
       onOpenPalette: () => {
         setPaletteOpen(true);
         setPaletteHighlight(0);

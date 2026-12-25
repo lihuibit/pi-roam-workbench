@@ -91,3 +91,8 @@ declare module "react" {
   const React: any;
   export default React;
 }
+
+declare module "*.css" {
+  const content: string;
+  export default content;
+}
