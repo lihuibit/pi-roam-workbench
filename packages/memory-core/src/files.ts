@@ -1,0 +1,219 @@
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { eventExists } from "./events.ts";
+
+export const DEFAULT_COGNITION_TOKEN_BUDGET = 1500;
+export const MAX_COGNITION_HISTORY = 5;
+export const ANCHOR_RE = /\[#e(\d+)\]/g;
+
+export interface MemoryFilesOptions {
+  dataDir: string;
+  anchorValidator?: ((text: string) => AnchorValidation) | undefined;
+}
+
+export interface AnchorValidation {
+  anchors: number[];
+  valid: number[];
+  dangling: number[];
+}
+
+export interface CognitionRewriteResult {
+  content: string;
+  truncated: boolean;
+  historyPath: string | null;
+  /** Anchor check on the written content; null when no validator was provided. */
+  anchorValidation: AnchorValidation | null;
+}
+
+export function defaultWorkbenchRoot(): string {
+  return join(homedir(), ".config", "pi", "workbench");
+}
+
+export function defaultBotDataDir(botId: string, root = defaultWorkbenchRoot()): string {
+  return join(root, "bots", botId);
+}
+
+export function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+function atomicWrite(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpPath, content, "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+function readUtf8(filePath: string): string {
+  if (!existsSync(filePath)) return "";
+  return readFileSync(filePath, "utf8");
+}
+
+export function estimateTokens(text: string): number {
+  let tokens = 0;
+  for (const char of text) {
+    tokens += /\p{Script=Han}/u.test(char) ? 1 : 0.25;
+  }
+  return Math.ceil(tokens);
+}
+
+export function truncateToBudget(
+  text: string,
+  maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
+): { content: string; truncated: boolean } {
+  if (estimateTokens(text) <= maxTokens) {
+    return { content: text, truncated: false };
+  }
+  const lines = text.split("\n");
+  const kept: string[] = [];
+  for (const line of lines) {
+    const next = kept.length === 0 ? line : `${kept.join("\n")}\n${line}`;
+    if (estimateTokens(next) > maxTokens) break;
+    kept.push(line);
+  }
+  let content = kept.join("\n");
+  if (content.length === 0) {
+    let acc = "";
+    for (const char of text) {
+      const next = acc + char;
+      if (estimateTokens(next) > maxTokens) break;
+      acc = next;
+    }
+    content = acc;
+  }
+  if (!content.endsWith("\n") && text.endsWith("\n") && estimateTokens(`${content}\n`) <= maxTokens) {
+    content += "\n";
+  }
+  return { content, truncated: true };
+}
+
+export function extractAnchors(text: string): number[] {
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const match of text.matchAll(ANCHOR_RE)) {
+    const id = Number(match[1]);
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+export function validateAnchors(db: DatabaseSync, text: string): AnchorValidation {
+  const anchors = extractAnchors(text);
+  const valid: number[] = [];
+  const dangling: number[] = [];
+  for (const id of anchors) {
+    if (eventExists(db, id)) valid.push(id);
+    else dangling.push(id);
+  }
+  return { anchors, valid, dangling };
+}
+
+export class MemoryFiles {
+  readonly dataDir: string;
+  readonly conventionsPath: string;
+  readonly cognitionPath: string;
+  readonly historyDir: string;
+  readonly anchorValidator: ((text: string) => AnchorValidation) | undefined;
+
+  constructor(options: MemoryFilesOptions) {
+    this.anchorValidator = options.anchorValidator;
+    this.dataDir = expandHome(options.dataDir);
+    this.conventionsPath = join(this.dataDir, "conventions.md");
+    this.cognitionPath = join(this.dataDir, "cognition.md");
+    this.historyDir = join(this.dataDir, "cognition.history");
+    mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  /** Verbatim conventions text. Safe for model and reflection read paths. */
+  readConventions(): string {
+    return readUtf8(this.conventionsPath);
+  }
+
+  /** User-only: replace conventions.md with the exact provided text. */
+  saveConventions(content: string): void {
+    atomicWrite(this.conventionsPath, content);
+  }
+
+  /** User-only: append one convention line, preserving the user's wording. */
+  addConvention(text: string, eventId?: number): string {
+    const current = this.readConventions();
+    const anchor = eventId != null ? `[#e${eventId}] ` : "";
+    const line = text.startsWith("- ") ? `- ${anchor}${text.slice(2)}` : `- ${anchor}${text}`;
+    const next = current.length === 0 ? `${line}\n` : current.endsWith("\n") ? `${current}${line}\n` : `${current}\n${line}\n`;
+    this.saveConventions(next);
+    return next;
+  }
+
+  /** User-only: remove convention lines that contain the given excerpt. */
+  removeConvention(excerpt: string): string {
+    if (excerpt.trim().length === 0) {
+      throw new Error("Refusing to remove conventions with an empty excerpt");
+    }
+    const current = this.readConventions();
+    const next = current
+      .split("\n")
+      .filter((line) => !line.includes(excerpt))
+      .join("\n");
+    this.saveConventions(next);
+    return next;
+  }
+
+  readCognition(): string {
+    return readUtf8(this.cognitionPath);
+  }
+
+  listCognitionHistory(): string[] {
+    if (!existsSync(this.historyDir)) return [];
+    return readdirSync(this.historyDir)
+      .filter((name) => name.endsWith(".md"))
+      .sort();
+  }
+
+  snapshotCognition(maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET): string {
+    return truncateToBudget(this.readCognition(), maxTokens).content;
+  }
+
+  rewriteCognition(
+    content: string,
+    maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
+  ): CognitionRewriteResult {
+    const budgeted = truncateToBudget(content, maxTokens);
+    const anchorValidation = this.anchorValidator
+      ? this.anchorValidator(budgeted.content)
+      : null;
+    mkdirSync(this.historyDir, { recursive: true });
+    let historyPath: string | null = null;
+    if (existsSync(this.cognitionPath)) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      historyPath = join(this.historyDir, `${stamp}-${process.hrtime.bigint()}.md`);
+      writeFileSync(historyPath, readFileSync(this.cognitionPath));
+      this.pruneHistory();
+    }
+    atomicWrite(this.cognitionPath, budgeted.content);
+    return { content: budgeted.content, truncated: budgeted.truncated, historyPath, anchorValidation };
+  }
+
+  private pruneHistory(): void {
+    const files = this.listCognitionHistory();
+    const extra = files.length - MAX_COGNITION_HISTORY;
+    if (extra <= 0) return;
+    for (const name of files.slice(0, extra)) {
+      unlinkSync(join(this.historyDir, name));
+    }
+  }
+}

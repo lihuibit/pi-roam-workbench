@@ -1,0 +1,13 @@
+{
+  "name": "@pi-roam-workbench/memory-core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Framework-agnostic 3-layer memory engine: conventions, cognition, and an append-only SQLite event log.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}
