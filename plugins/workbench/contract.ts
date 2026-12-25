@@ -26,7 +26,11 @@ import type {
   StewardInput,
   StewardOperationAction,
   StewardOperationState,
+  ProhibitionVerdict,
+  ToolProhibitionInvocation,
 } from "../../packages/memory-core/src/index.ts";
+
+export type { ProhibitionVerdict, ToolProhibitionInvocation };
 
 export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus, EventRecord, PendingCheck, ReflectionStatus };
 
@@ -392,6 +396,12 @@ export interface CheckDelegationResult {
   delegations: DelegationView[];
 }
 
+/** Worker-reported context occupancy (PR-13): Durable-usage-based estimate + model window. */
+export interface ReportContextUsageInput {
+  contextTokens?: number | null | undefined;
+  windowTokens?: number | null | undefined;
+}
+
 /** The typed worker -> server bridge; implemented by `WorkbenchServer`. Every call is scoped by `sessionId`. */
 export interface WorkbenchBridge {
   resolveBot(sessionId: string): Promise<ResolvedBot>;
@@ -416,6 +426,21 @@ export interface WorkbenchBridge {
    * failures must never break a request, so the worker swallows.
    */
   captureEvents(sessionId: string, input: CaptureBotEventsInput): Promise<CaptureBotEventsResult>;
+  /**
+   * PR-13: persist the worker's latest context-occupancy estimate so
+   * the header/UI can show real percent + token usage. Fire-and-forget
+   * from the worker's hooks; failures must never break a request.
+   */
+  reportContextUsage(sessionId: string, input: ReportContextUsageInput): Promise<BotSessionRecord>;
+  /**
+   * PR-13: deterministic tool-layer prohibition check. The server
+   * re-reads the three convention layers from disk on every call and
+   * appends a redacted audit event when a call is blocked.
+   */
+  checkToolProhibition(
+    sessionId: string,
+    input: ToolProhibitionInvocation,
+  ): Promise<ProhibitionVerdict>;
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +576,8 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "cancelDelegation",
   "updateBotProfile",
   "captureEvents",
+  "reportContextUsage",
+  "checkToolProhibition",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -558,11 +585,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 15 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 17 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 15 methods are declared, so
+ * `hostAddress` is a function and all 17 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -573,7 +600,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 15 bridge methods, declared. */
+  /** All 17 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -603,6 +630,8 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       cancelDelegation: piRoamPeer.method(args()),
       updateBotProfile: piRoamPeer.method(args()),
       captureEvents: piRoamPeer.method(args()),
+      reportContextUsage: piRoamPeer.method(args()),
+      checkToolProhibition: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -666,6 +695,10 @@ export function createWorkbenchBridgeClient(
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
     updateBotProfile: (sessionId, input) => call("updateBotProfile", { sessionId, input }),
     captureEvents: (sessionId, input) => call("captureEvents", { sessionId, input }),
+    reportContextUsage: (sessionId, input) =>
+      call("reportContextUsage", { sessionId, input }),
+    checkToolProhibition: (sessionId, input) =>
+      call("checkToolProhibition", { sessionId, input }),
   };
 }
 
@@ -759,6 +792,14 @@ export interface BotHeaderView {
   percent: number | null;
   /** A manual rollover is persisted and waiting for the worker's next boundary. */
   pendingRollover: boolean;
+  /** Model context window the percentage is computed against, when known (PR-13). */
+  windowTokens?: number | null | undefined;
+  /** Compactions in the current part (PR-13 header overview). */
+  compactions?: number | undefined;
+  /** A compaction is persisted and waiting for the worker's next boundary (PR-13). */
+  pendingCompaction?: boolean | undefined;
+  /** Reason recorded on the most recently closed part, when any (PR-13). */
+  lastRolloverReason?: string | null | undefined;
 }
 
 /** The conventions editor's data for one Bot (user-authored verbatim text). */

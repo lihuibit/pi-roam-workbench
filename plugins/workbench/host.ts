@@ -300,7 +300,16 @@ export interface AssistantMessage {
   role: "assistant";
   content: ContentBlock[];
   timestamp: number;
-  usage?: { totalTokens?: number | undefined } | undefined;
+  /** Provider-reported usage (pi-ai shape); `totalTokens` when the host reports it. */
+  usage?:
+    | {
+        totalTokens?: number | undefined;
+        input?: number | undefined;
+        output?: number | undefined;
+        cacheRead?: number | undefined;
+        cacheWrite?: number | undefined;
+      }
+    | undefined;
 }
 
 export interface ToolResultMessage {
@@ -398,11 +407,40 @@ export interface TaskToken {
 
 export const GenerationTask: TaskToken = { name: "pi.generation" };
 export const CompactionTask: TaskToken = { name: "pi.compaction" };
+/** The built-in tool task (`pi.tool` in pi-durable): `beforeTool` gates every tool call. */
+export const ToolTask: TaskToken = { name: "pi.tool" };
 
 /** Built by `hook()`; matches tasks by name. */
 export interface HookRegistration {
   readonly task: string;
   readonly handlers: object;
+}
+
+/**
+ * A tool call as `beforeTool` hooks see it (pi-durable `ToolHookCall`,
+ * structural subset): the called tool's name and its arguments as the
+ * model sent them.
+ */
+export interface ToolHookCall {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly arguments?: Record<string, unknown> | undefined;
+  readonly [field: string]: unknown;
+}
+
+/** What a `beforeTool` hook may return: rewritten arguments, or a `block` reason. */
+export interface BeforeToolResult {
+  readonly arguments?: Record<string, unknown> | undefined;
+  readonly block?: string | undefined;
+}
+
+/** Hooks of the built-in tool task (pi-durable `ToolHooks`, subset). */
+export interface ToolHooks {
+  beforeTool(
+    call: ToolHookCall,
+    api: HookApi,
+    context: Context,
+  ): BeforeToolResult | undefined | Promise<BeforeToolResult | undefined>;
 }
 
 /** Hook handlers for tasks with `task`'s name (pi-durable `define.hook`). */
@@ -542,6 +580,8 @@ export interface RunEndMetrics {
   hasOpenItems?: boolean | undefined;
   completed?: boolean | undefined;
   isStale?: boolean | undefined;
+  /** Structured rollover trigger (PR-13), passed through to the steward. */
+  rolloverTrigger?: "manual" | "idle_boundary" | "stale" | "overflow" | "model_switch" | undefined;
   now?: number | undefined;
 }
 

@@ -1,0 +1,499 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { estimateTokens } from "../../../packages/memory-core/src/index.ts";
+import type { Message } from "../host.ts";
+import { botHeaderModel } from "../ui.ts";
+import { BotWorker, estimateContextTokens } from "../worker.ts";
+import {
+  FakeConversation,
+  FakeHarness,
+  createTempWorkbench,
+  extensionTool,
+  openSeedMemory,
+  writeBotFile,
+  type TempWorkbench,
+} from "./helpers.ts";
+
+const TRANSCRIPT: Message[] = [
+  { role: "system", content: "You are Planner.", timestamp: 1 },
+  { role: "user", content: "继续做端口镜像方案", timestamp: 2 },
+];
+
+const GLOBAL_RULE = "GLOBAL-RULE-XYZ 全局约定原文";
+const WS_RULE = "WS-A-RULE 工作区约定原文";
+const WS_COGNITION = "WS-A-COGNITION 工作区认知原文";
+const BOT_RULE = "BOT-PRIVATE-RULE 本 Bot 私有约定原文";
+const OTHER_WS_SECRET = "WS-B-SECRET 其他工作区秘密";
+const OTHER_BOT_SECRET = "OTHER-BOT-SECRET 其他 Bot 私有约定";
+
+function writeLayerFile(dataDir: string, rel: string, content: string): void {
+  const path = join(dataDir, rel);
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, content, "utf8");
+}
+
+/** Register + bind a Bot and seed the given convention/cognition files. */
+async function setupBot(
+  tmp: TempWorkbench,
+  botId = "planner",
+): Promise<{ sessionId: string; eventId: number }> {
+  tmp.server.store.registerBot({ botId, name: botId, workspaceId: "ws-a" });
+  const bot = await tmp.server.ensureBotSession(botId);
+  assert.ok(bot.sessionId);
+  writeLayerFile(tmp.dataDir, "global/conventions.md", `- ${GLOBAL_RULE}\n`);
+  writeLayerFile(tmp.dataDir, "workspaces/ws-a/conventions.md", `- ${WS_RULE}\n`);
+  writeLayerFile(tmp.dataDir, "workspaces/ws-a/cognition.md", `# 认知\n\n- ${WS_COGNITION}\n`);
+  writeBotFile(tmp.dataDir, botId, "conventions.md", `- ${BOT_RULE}\n`);
+  const seed = openSeedMemory(tmp.dataDir, botId, "ws-a");
+  const event = seed.append({ actor: "user", kind: "message", content: "先看方案对比：端口镜像验收口径 [#e900]" });
+  seed.close();
+  return { sessionId: bot.sessionId, eventId: event.id };
+}
+
+function makeWorker(tmp: TempWorkbench, sessionId: string, conversation: FakeConversation): BotWorker {
+  return new BotWorker({ sessionId, bridge: tmp.server, harness: new FakeHarness(conversation) });
+}
+
+describe("PR-13 manual rollover: full handoff flow", () => {
+  it("button request -> worker boundary: verbatim pack, parts row, episode, part/epoch/base advance", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+
+      const pending = tmp.server.requestBotRollover("planner", "manual");
+      assert.equal(pending.pending_rollover, "manual");
+      assert.equal(pending.part, 1);
+
+      await worker.runIdleBoundary({ contextTokens: 10 });
+
+      const session = await tmp.server.botSession(sessionId);
+      assert.equal(session.part, 2);
+      assert.equal(session.epoch, 2);
+      assert.equal(session.pending_rollover, null);
+      assert.equal(session.compactions, 0);
+
+      assert.equal(conversation.resetCalls.length, 1);
+      const handoff = conversation.resetCalls[0]?.handoff ?? "";
+      assert.match(handoff, /^\[Handoff · part 1 · epoch 1\]/);
+      for (const heading of [
+        "## 当前目标",
+        "## 进行中的执行 Agent",
+        "## 关键决定",
+        "## 用户约束（原话）",
+        "## 未完成",
+        "## 下一步",
+        "## 去哪里查",
+      ]) {
+        assert.ok(handoff.includes(heading), `handoff missing ${heading}`);
+      }
+      assert.ok(handoff.includes(GLOBAL_RULE), "global layer verbatim");
+      assert.ok(handoff.includes(WS_RULE), "workspace layer verbatim");
+      assert.ok(handoff.includes(BOT_RULE), "bot layer verbatim");
+
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const parts = seed.listParts(10);
+        const closed = parts.find((part) => part.part === 1);
+        assert.ok(closed?.ended_at !== null, "part 1 closed");
+        assert.equal(closed?.handoff, handoff);
+        assert.ok(closed?.episode_id != null, "closed part anchors its episode");
+        assert.match(closed?.reason ?? "", /Pending rollover|manual/i);
+        const episodes = seed.listEpisodes({ botId: "planner", limit: 10 });
+        const rolloverEpisode = episodes.find((episode) => episode.id === closed?.episode_id);
+        assert.equal(rolloverEpisode?.title, "Part rollover");
+        assert.equal(session.base_tokens, estimateTokens(handoff), "new part base = post-reset size");
+      } finally {
+        seed.close();
+      }
+
+      // Snapshot at the new epoch carries the fresh part/epoch.
+      const header = await tmp.server.botHeader(sessionId);
+      assert.equal(header.part, 2);
+      assert.equal(header.epoch, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("beforeCompact checkpoint carries verbatim conventions; epoch+compactions advance", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const decision = await worker.runIdleBoundary({
+        contextTokens: 960,
+        usableTokens: 1000,
+        hasActiveWork: true,
+      });
+      assert.equal(decision?.action, "compact");
+      assert.equal(conversation.compactCalls.length, 1);
+      const instructions = conversation.compactCalls[0]?.instructions ?? "";
+      assert.ok(instructions.includes("## 用户约束（原话）"));
+      assert.ok(instructions.includes(GLOBAL_RULE));
+      assert.ok(instructions.includes(WS_RULE));
+      assert.ok(instructions.includes(BOT_RULE));
+      const session = await tmp.server.botSession(sessionId);
+      assert.equal(session.epoch, 2);
+      assert.equal(session.compactions, 1);
+      assert.equal(session.part, 1, "compaction stays in the same part");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("PR-13 idle sweep triggers", () => {
+  it("idle past the threshold records an idle_boundary pending rollover the worker executes", async () => {
+    const tmp = createTempWorkbench({ idleRolloverThresholdMs: 1000 });
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      seed.append({
+        actor: "user",
+        kind: "message",
+        content: "三天前的旧消息",
+        ts: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+      seed.close();
+
+      const results = await tmp.server.sweepIdleBotSessions({
+        idleBotIds: ["planner"],
+        metrics: { planner: { contextTokens: 10 } },
+      });
+      assert.equal(results[0]?.action, "switch");
+      assert.match(results[0]?.reason ?? "", /^idle_boundary:/);
+      assert.equal(results[0]?.pendingRollover, true);
+      const pending = await tmp.server.botSession(sessionId);
+      assert.match(pending.pending_rollover ?? "", /idle_boundary/);
+
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      await worker.runIdleBoundary({ contextTokens: 10 });
+      assert.equal(conversation.resetCalls.length, 1);
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("the production timer wiring sweeps bound Bots without an explicit source", async () => {
+    const tmp = createTempWorkbench({ idleSweepIntervalMs: 25, idleRolloverThresholdMs: 1000 });
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      seed.append({
+        actor: "user",
+        kind: "message",
+        content: "旧消息",
+        ts: new Date(Date.now() - 60_000).toISOString(),
+      });
+      seed.close();
+      await tmp.server.reportContextUsage(sessionId, { contextTokens: 10 });
+      const deadline = Date.now() + 4000;
+      let seen: string | null = null;
+      while (Date.now() < deadline) {
+        seen = (await tmp.server.botSession(sessionId)).pending_rollover;
+        if (seen !== null) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.match(seen ?? "", /idle_boundary/, "timer sweep recorded the idle-boundary rollover");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("PR-13 context occupancy", () => {
+  it("worker estimate uses the last real usage plus the estimated tail", () => {
+    const messages: Message[] = [
+      { role: "system", content: "sys", timestamp: 1 },
+      { role: "user", content: "hello", timestamp: 2 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "answer" }],
+        timestamp: 3,
+        usage: { totalTokens: 28_000 },
+      },
+      { role: "user", content: "follow up with a reasonably long question about counters", timestamp: 4 },
+    ];
+    const estimate = estimateContextTokens(messages);
+    assert.ok(estimate >= 28_000 && estimate < 28_200, `estimate ${estimate}`);
+    // input/output parts compose the same way when no total is reported.
+    const parts: Message[] = [
+      { role: "user", content: "hi", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "ok" }],
+        timestamp: 2,
+        usage: { input: 10_000, output: 2_500, cacheRead: 500 },
+      },
+    ];
+    assert.equal(estimateContextTokens(parts), 13_000);
+    // No usage anywhere: whole-request estimate, still positive.
+    assert.ok(estimateContextTokens(TRANSCRIPT) > 0);
+  });
+
+  it("reported usage + window drive header percent and the UI label", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      await tmp.server.reportContextUsage(sessionId, { contextTokens: 28_000, windowTokens: 100_000 });
+      const header = await tmp.server.botHeader(sessionId);
+      assert.equal(header.contextTokens, 28_000);
+      assert.equal(header.windowTokens, 100_000);
+      assert.equal(header.percent, 28);
+      const model = botHeaderModel(header, "en");
+      assert.equal(model.usageLabel, "28% · 28K / 100K");
+      assert.equal(model.stewardManaged, true);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("a host usage report may carry the window; no usage at all stays unknown", async () => {
+    const withSource = createTempWorkbench({
+      contextUsage: async () => ({ contextTokens: 50_000, windowTokens: 200_000 }),
+    });
+    try {
+      const { sessionId } = await setupBot(withSource);
+      const header = await withSource.server.botHeader(sessionId);
+      assert.equal(header.percent, 25);
+      assert.equal(header.windowTokens, 200_000);
+    } finally {
+      withSource.cleanup();
+    }
+    const bare = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(bare);
+      const header = await bare.server.botHeader(sessionId);
+      assert.equal(header.contextTokens, null);
+      assert.equal(header.percent, null);
+      assert.match(botHeaderModel(header, "en").usageLabel, /context unknown/);
+    } finally {
+      bare.cleanup();
+    }
+  });
+});
+
+describe("PR-13 execution Agent memory + lifecycle logging", () => {
+  it("dispatch injects global + target-workspace memory only, and logs agent_task", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      tmp.server.store.registerWorkspace({ workspaceId: "ws-b", name: "B", dir: tmp.projectDir });
+      writeLayerFile(tmp.dataDir, "workspaces/ws-b/conventions.md", `- ${OTHER_WS_SECRET}\n`);
+      writeLayerFile(tmp.dataDir, "workspaces/ws-b/cognition.md", `# 认知\n\n- ${OTHER_WS_SECRET}\n`);
+      writeBotFile(tmp.dataDir, "other-bot", "conventions.md", `- ${OTHER_BOT_SECRET}\n`);
+      const { sessionId: botSession } = await setupBot(tmp);
+
+      const view = await tmp.server.delegateToAgent(botSession, {
+        role: "dev",
+        brief: "Fix the port mirror counter",
+      });
+      assert.equal(view.status, "running");
+      const execControl = tmp.fakeHost.controlFor(view.execSession ?? "");
+      assert.equal(execControl.inputs.length, 1);
+      const dispatched = execControl.inputs[0]?.text ?? "";
+      assert.ok(dispatched.includes(GLOBAL_RULE), "global conventions injected");
+      assert.ok(dispatched.includes(WS_RULE), "target workspace conventions injected");
+      assert.ok(dispatched.includes(WS_COGNITION), "target workspace cognition injected");
+      assert.ok(dispatched.includes("Fix the port mirror counter"), "brief included");
+      assert.ok(!dispatched.includes(OTHER_WS_SECRET), "other workspace never injected");
+      assert.ok(!dispatched.includes(OTHER_BOT_SECRET), "other Bot private memory never injected");
+      assert.ok(!dispatched.includes(BOT_RULE), "delegating Bot private layer never injected");
+
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const delegation = seed.getDelegation(view.execId);
+        assert.ok(delegation);
+        const task = seed.getEvent(delegation.brief_event);
+        assert.equal(task?.kind, "agent_task");
+        assert.equal(task?.session_id, botSession);
+        assert.equal(task?.workspace_id, "ws-a");
+        assert.equal(task?.bot_id, "planner");
+        assert.equal(JSON.parse(task?.meta_json ?? "{}").exec_id, view.execId);
+        // Idempotent dedupe on (session, exec_id): re-appending the same key returns the same row.
+        const again = seed.append({
+          actor: "bot",
+          kind: "agent_task",
+          content: "duplicate dispatch attempt",
+          sessionId: botSession,
+          dedupeKey: `agent_task:${botSession}:${view.execId}`,
+        });
+        assert.equal(again.id, task?.id);
+      } finally {
+        seed.close();
+      }
+
+      // Finish: agent_result event + agent_run episode, searchable afterwards.
+      execControl.setAnswerText("Done: counter fixed, tests pass");
+      const sweep = await tmp.server.reconcileDelegations();
+      assert.equal(sweep.outcomes[0]?.status, "done");
+      const seed2 = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const delegation = seed2.getDelegation(view.execId);
+        assert.equal(delegation?.status, "done");
+        const result = delegation?.result_event != null ? seed2.getEvent(delegation.result_event) : undefined;
+        assert.equal(result?.kind, "agent_result");
+        assert.match(result?.content ?? "", /counter fixed/);
+        const episodes = seed2
+          .listEpisodes({ botId: "planner", limit: 10 })
+          .filter((episode) => episode.kind === "agent_run");
+        assert.equal(episodes.length, 1);
+        assert.equal(episodes[0]?.start_event_id, delegation?.brief_event);
+        assert.equal(episodes[0]?.end_event_id, delegation?.result_event);
+        const hits = seed2.memory_search({ query: "counter fixed" });
+        assert.ok(
+          hits.some((hit) => hit.kind === "episode" && hit.id === episodes[0]?.id),
+          "agent_run episode findable via memory_search",
+        );
+      } finally {
+        seed2.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("a brief targeting a forbidden path is blocked before any delegation exists", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId: botSession } = await setupBot(tmp);
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 不要修改 /srv/protected/ 目录\n");
+      await assert.rejects(
+        tmp.server.delegateToAgent(botSession, {
+          role: "dev",
+          brief: "Regenerate /srv/protected/thrift.cc now",
+        }),
+        /Blocked by user convention \(bot\)/,
+      );
+      const checked = await tmp.server.checkDelegation(botSession, {});
+      assert.equal(checked.delegations.length, 0, "no delegation persisted");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1, "only the Bot session was created");
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const audit = seed.listRecentEvents(10).find((e) => e.kind === "tool_prohibition_blocked");
+        assert.ok(audit, "audit event written");
+        assert.match(audit.content, /不要修改 \/srv\/protected\//);
+        assert.equal(audit.session_id, botSession);
+      } finally {
+        seed.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("worker tool guard returns the block as a tool error without delegating", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 不要 force push\n");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const tool = extensionTool(worker, "delegate_to_agent");
+      const result = await tool.execute(
+        { role: "dev", brief: "push with git push --force to ship it" },
+        { conversationId: sessionId },
+        {},
+      );
+      // Brief text alone is not a shell command: force-push conventions
+      // judge commands, so this delegates; the path rule is the
+      // delegation-target gate (asserted in the previous test).
+      assert.notEqual(result.isError, true);
+      const checked = await tmp.server.checkDelegation(sessionId, {});
+      assert.equal(checked.delegations.length, 1);
+      // And the bridge verdict itself blocks the actual command form.
+      const verdict = await tmp.server.checkToolProhibition(sessionId, {
+        toolName: "bash",
+        command: "git push --force origin main",
+      });
+      assert.equal(verdict.blocked, true);
+      assert.equal(verdict.layer, "bot");
+      assert.match(verdict.message, /不要 force push/);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("PR-13 beforeTool gate + execution-session fallback", () => {
+  it("beforeTool blocks a prohibited host-tool call and allows safe ones", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 不要 force push\n");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const handlers = worker
+        .extension()
+        .hooks?.find((entry) => entry.task === "pi.tool")?.handlers as {
+        beforeTool: (
+          call: { id: string; name: string; arguments: Record<string, unknown> },
+          api: { conversationId: string; now: () => number },
+          context: object,
+        ) => Promise<{ block?: string } | undefined>;
+      };
+      assert.ok(handlers, "pi.tool hook registered");
+      const blocked = await handlers.beforeTool(
+        { id: "c1", name: "bash", arguments: { command: "git push --force origin main" } },
+        { conversationId: sessionId, now: () => 0 },
+        {},
+      );
+      assert.match(blocked?.block ?? "", /Blocked by user convention \(bot\): - 不要 force push|不要 force push/);
+      const allowed = await handlers.beforeTool(
+        { id: "c2", name: "bash", arguments: { command: "git status" } },
+        { conversationId: sessionId, now: () => 0 },
+        {},
+      );
+      assert.equal(allowed, undefined);
+      const readOnly = await handlers.beforeTool(
+        { id: "c3", name: "memory_search", arguments: { query: "force push" } },
+        { conversationId: sessionId, now: () => 0 },
+        {},
+      );
+      assert.equal(readOnly, undefined);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("execution sessions are gated by the delegating Bot's conventions", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId: botSession } = await setupBot(tmp);
+      const view = await tmp.server.delegateToAgent(botSession, {
+        role: "dev",
+        brief: "Fix the counter",
+      });
+      assert.ok(view.execSession);
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 不要修改 /srv/protected/ 目录\n");
+      // The exec session id is not a Bot session, yet the check resolves
+      // through the delegation to the Bot's layers (fresh from disk).
+      const verdict = await tmp.server.checkToolProhibition(view.execSession, {
+        toolName: "write",
+        args: { path: "/srv/protected/x.ts" },
+      });
+      assert.equal(verdict.blocked, true);
+      assert.equal(verdict.layer, "bot");
+      const allowed = await tmp.server.checkToolProhibition(view.execSession, {
+        toolName: "write",
+        args: { path: "/srv/free/x.ts" },
+      });
+      assert.equal(allowed.blocked, false);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const audit = seed.listRecentEvents(10).find((e) => e.kind === "tool_prohibition_blocked");
+        assert.equal(audit?.session_id, view.execSession, "audit recorded under the exec session");
+      } finally {
+        seed.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});

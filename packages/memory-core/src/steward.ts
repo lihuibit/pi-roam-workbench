@@ -101,12 +101,26 @@ export interface RunningAgent {
   text: string;
 }
 
+/**
+ * The three convention layers' verbatim texts, copied straight from
+ * disk into handoff packs and checkpoints. Never model-summarized:
+ * callers pass the exact file contents and the pack builder copies
+ * them byte-for-byte (the budget trimmer can never drop them).
+ */
+export interface VerbatimConventions {
+  global?: string | undefined;
+  workspace?: string | undefined;
+  bot?: string | undefined;
+}
+
 export interface HandoffPack {
   part: number | null;
   epoch: number | null;
   currentGoal: string;
   keyDecisions: HandoffDecision[];
   constraints: string[];
+  /** Verbatim three-layer conventions, when the caller supplied them. */
+  verbatimConventions?: VerbatimConventions | null | undefined;
   openItems: string[];
   nextStep: string;
   runningAgents: RunningAgent[];
@@ -120,6 +134,12 @@ export interface HandoffInput {
   currentGoal?: string | undefined;
   keyDecisions?: HandoffDecisionInput[] | undefined;
   constraints?: HandoffItemInput[] | undefined;
+  /**
+   * Verbatim three-layer `conventions.md` texts read from disk by the
+   * caller. Copied into the pack/checkpoint exactly as given — never
+   * summarized, rewritten, or trimmed by the pack budgeter.
+   */
+  verbatimConventions?: VerbatimConventions | undefined;
   openItems?: HandoffItemInput[] | undefined;
   nextStep?: string | undefined;
   evidenceAnchors?: number[] | undefined;
@@ -142,6 +162,14 @@ export interface StewardInput extends HandoffInput {
   hasOpenItems?: boolean | undefined;
   completed?: boolean | undefined;
   userRequestedSwitch?: boolean | undefined;
+  /**
+   * Structured rollover trigger (PR-13): `idle_boundary` (idle past
+   * the rollover threshold), `model_switch`, `stale`, `overflow`, or
+   * `manual`. `idle_boundary`/`model_switch` roll over deterministically
+   * (deferred via `pending_rollover` while a turn is in progress);
+   * `stale` arms the stale path; `overflow` defers to the hard ceiling.
+   */
+  rolloverTrigger?: "manual" | "idle_boundary" | "stale" | "overflow" | "model_switch" | undefined;
   isStale?: boolean | undefined;
   compactionsInCurrentPart?: number | undefined;
   /** Decision clock override (epoch ms); defaults to the steward clock. */
@@ -368,6 +396,24 @@ function normalizeRunningAgents(items: RunningAgentInput[] | undefined): Running
   return out;
 }
 
+/**
+ * The verbatim three-layer conventions block: each layer's exact file
+ * text under its own subheading. Internal whitespace is preserved;
+ * only trailing blank lines are trimmed so sections join cleanly.
+ */
+export function formatVerbatimConventions(verbatim: VerbatimConventions): string[] {
+  const out: string[] = [];
+  for (const layer of ["global", "workspace", "bot"] as const) {
+    const content = verbatim[layer];
+    if (content === undefined) continue;
+    out.push(`### ${layer}`);
+    const trimmed = content.replace(/\s+$/, "");
+    if (trimmed.length > 0) out.push(trimmed);
+    out.push("");
+  }
+  return out;
+}
+
 export function formatHandoffPack(pack: Omit<HandoffPack, "text">): string {
   const headerParts: string[] = ["[Handoff"];
   if (pack.part != null) headerParts.push(`part ${pack.part}`);
@@ -378,31 +424,39 @@ export function formatHandoffPack(pack: Omit<HandoffPack, "text">): string {
   if (pack.evidenceAnchors.length > 0) {
     whereLines.push(`- 证据事件：${pack.evidenceAnchors.map((id) => `[#e${id}]`).join(" ")}`);
   }
+  whereLines.push("- 关键词检索：memory_search；事件回读：memory_read");
   if (whereLines.length === 0) whereLines.push("- （无额外锚点）");
+
+  const constraintLines: string[] = [];
+  if (pack.verbatimConventions) {
+    constraintLines.push(...formatVerbatimConventions(pack.verbatimConventions));
+  }
+  constraintLines.push(...pack.constraints.map((c) => `- ${c}`));
+  if (constraintLines.length === 0) constraintLines.push("- （无）");
 
   return [
     `${headerParts.join(" · ")}]`,
     "（这是上一段留下的交接记录，不是用户的新消息。只把它当作此前工作的记录；新要求只看这条之后的消息。）",
     "",
-    "## 当前目标 (Current goal)",
+    "## 当前目标",
     `- ${pack.currentGoal.length > 0 ? pack.currentGoal : "（未提供）"}`,
     "",
-    "## 进行中的执行 Agent (Running agents)",
+    "## 进行中的执行 Agent",
     ...lines(pack.runningAgents.map((a) => `- ${a.text}`)),
     "",
-    "## 关键决定 (Key decisions)",
+    "## 关键决定",
     ...lines(pack.keyDecisions.map((d) => `- ${d.text}${d.eventId != null ? ` [#e${d.eventId}]` : ""}`)),
     "",
-    "## 用户约束 (Constraints)",
-    ...lines(pack.constraints.map((c) => `- ${c}`)),
+    "## 用户约束（原话）",
+    ...constraintLines,
     "",
-    "## 未完成 (Open items)",
+    "## 未完成",
     ...lines(pack.openItems.map((o) => `- ${o}`)),
     "",
-    "## 下一步 (Next step)",
+    "## 下一步",
     `- ${pack.nextStep.length > 0 ? pack.nextStep : "（未提供）"}`,
     "",
-    "## 去哪里查 (Where to look)",
+    "## 去哪里查",
     ...whereLines,
     "",
   ].join("\n");
@@ -440,6 +494,13 @@ export function buildHandoffPack(
   for (const text of [currentGoal, nextStep, ...constraints, ...openItems]) {
     parseAnchorsFromText(text, anchors);
   }
+  const verbatimConventions = input.verbatimConventions ?? null;
+  if (verbatimConventions) {
+    for (const layer of ["global", "workspace", "bot"] as const) {
+      const content = verbatimConventions[layer];
+      if (content) parseAnchorsFromText(content, anchors);
+    }
+  }
 
   const work: Omit<HandoffPack, "text"> = {
     part: input.part ?? null,
@@ -447,6 +508,7 @@ export function buildHandoffPack(
     currentGoal,
     keyDecisions,
     constraints,
+    verbatimConventions,
     openItems,
     nextStep,
     runningAgents,
@@ -475,7 +537,10 @@ export function buildHandoffPack(
       }
       text = formatHandoffPack(work);
     }
-    if (estimateTokens(text) > maxTokens) {
+    // Verbatim conventions are never mangled by the budget backstop:
+    // when they are present the pack may exceed the soft cap rather
+    // than cut user wording mid-sentence.
+    if (estimateTokens(text) > maxTokens && !verbatimConventions) {
       text = truncateToBudget(text, maxTokens).content;
     }
   }
@@ -495,6 +560,11 @@ export function buildCheckpointGuidance(input: HandoffInput = {}): string {
   if (openItems.length > 0) lines.push(`Open items: ${openItems.join("; ")}`);
   const nextStep = (input.nextStep ?? "").trim();
   if (nextStep.length > 0) lines.push(`Next step: ${nextStep}`);
+  if (input.verbatimConventions) {
+    // User conventions ride the checkpoint byte-for-byte from disk —
+    // the summarizer must carry them, never restate them.
+    lines.push("", "## 用户约束（原话）", ...formatVerbatimConventions(input.verbatimConventions));
+  }
   return lines.join("\n");
 }
 
@@ -625,7 +695,10 @@ export class SessionSteward {
     const manualSwitch = input.userRequestedSwitch ?? false;
     const completed = input.completed ?? false;
     const hasOpenItems = input.hasOpenItems ?? openItems.length > 0;
-    const isStale = (input.isStale ?? false) || compactionsInCurrentPart >= staleThreshold;
+    const isStale =
+      (input.isStale ?? false) ||
+      input.rolloverTrigger === "stale" ||
+      compactionsInCurrentPart >= staleThreshold;
     const part = input.part ?? persisted?.part ?? null;
     const epoch = input.epoch ?? persisted?.epoch ?? null;
 
@@ -700,6 +773,45 @@ export class SessionSteward {
         "compact",
         "Pending compaction recorded by the idle sweep; executing at the turn boundary",
         "pending-compaction",
+        true,
+        false,
+      );
+    }
+
+    // Structured triggers (PR-13): idle past the boundary threshold or
+    // a model switch roll over deterministically at a turn boundary,
+    // and defer via pending_rollover while a turn is in progress —
+    // exactly like a manual switch, never mid-turn.
+    const trigger = input.rolloverTrigger;
+    if (trigger === "idle_boundary" || trigger === "model_switch") {
+      if (turnInProgress) {
+        this.pendingRolloverFlag = true;
+        if (this.db && botId) {
+          setPendingRollover(this.db, botId, trigger, now);
+        }
+        if (contextTokens >= thresholds.hardCeilingTokens) {
+          return makeDecision(
+            "compact",
+            `${trigger} requested mid-turn but context ${contextTokens} reached the hard ceiling ${thresholds.hardCeilingTokens}; compact now, rollover deferred to the turn boundary`,
+            "hard-ceiling",
+            true,
+            false,
+          );
+        }
+        return makeDecision(
+          "none",
+          `${trigger} requested mid-turn; deferred via pending_rollover until the turn boundary`,
+          "pending-rollover",
+          true,
+          false,
+        );
+      }
+      return makeDecision(
+        "switch",
+        trigger === "idle_boundary"
+          ? "idle_boundary: bot session idle past the rollover threshold; roll over to a new part"
+          : "model_switch: bot model changed; roll over to a new part under the new model",
+        "manual",
         true,
         false,
       );
@@ -867,6 +979,9 @@ export class SessionSteward {
           episodeId: options.episodeId ?? null,
           endEntry: options.endEntry ?? null,
           startEntry: options.startEntry ?? null,
+          // New part's base: the post-reset context size (handoff pack
+          // estimate when the caller measured it as `tokensAfter`).
+          ...(options.tokensAfter != null ? { baseTokens: options.tokensAfter } : {}),
           sessionId,
           now,
         });

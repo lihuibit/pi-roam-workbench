@@ -19,6 +19,7 @@ import {
 import {
   CompactionTask,
   GenerationTask,
+  ToolTask,
   defineFacet,
   HarnessPlugins,
   SessionHarness,
@@ -113,6 +114,8 @@ function stubBridge(): WorkbenchBridge {
     cancelDelegation: reject,
     updateBotProfile: reject,
     captureEvents: reject,
+    reportContextUsage: reject,
+    checkToolProhibition: reject,
   };
 }
 
@@ -126,6 +129,7 @@ describe("pi-durable contract alignment", () => {
   it("task tokens carry the real task names and hook() registers by name", () => {
     assert.equal(GenerationTask.name, "pi.generation");
     assert.equal(CompactionTask.name, "pi.compaction");
+    assert.equal(ToolTask.name, "pi.tool");
     const handlers = { beforeRequest: () => undefined };
     assert.deepEqual(hook(GenerationTask, handlers), { task: "pi.generation", handlers });
   });
@@ -184,6 +188,8 @@ describe("pi-durable contract alignment", () => {
       "cancelDelegation",
       "updateBotProfile",
       "captureEvents",
+      "reportContextUsage",
+      "checkToolProhibition",
     ]);
   });
 
@@ -193,7 +199,7 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(input, { conversation: SESSION, compaction: { enabled: false } });
   });
 
-  it("worker extension registers generation + compaction hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
+  it("worker extension registers generation + compaction + tool hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -203,12 +209,14 @@ describe("pi-durable contract alignment", () => {
     assert.equal(ext.name, "lihui.workbench.bot-session");
     assert.deepEqual(
       ext.hooks?.map((entry) => entry.task),
-      ["pi.generation", "pi.compaction"],
+      ["pi.generation", "pi.compaction", "pi.tool"],
     );
     const generation = ext.hooks?.[0]?.handlers as unknown as Record<string, unknown>;
     assert.deepEqual(Object.keys(generation).sort(), ["beforeRequest", "onRunEnd"]);
     const compaction = ext.hooks?.[1]?.handlers as unknown as Record<string, unknown>;
     assert.deepEqual(Object.keys(compaction), ["beforeCompact"]);
+    const toolHooks = ext.hooks?.[2]?.handlers as unknown as Record<string, unknown>;
+    assert.deepEqual(Object.keys(toolHooks), ["beforeTool"]);
     assert.deepEqual(
       ext.tools?.map((tool) => tool.name),
       [
@@ -310,10 +318,10 @@ describe("pi-durable contract alignment", () => {
 });
 
 describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
-  it("bridge contract declares a function hostAddress and all 15 remote methods", () => {
+  it("bridge contract declares a function hostAddress and all 17 remote methods", () => {
     if (piRoamPeer === null) {
       // Fallback declaration carries the shape locally: function
-      // hostAddress + all 15 methods declared.
+      // hostAddress + all 17 methods declared.
       assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
       assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
       assert.deepEqual(

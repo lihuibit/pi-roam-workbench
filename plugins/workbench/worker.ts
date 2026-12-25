@@ -77,10 +77,13 @@ import {
   HarnessPlugins,
   markDeclaredContract,
   SessionHarness,
+  ToolTask,
   WorkerRuntime,
   hook,
   type BeforeCompactRequest,
   type BeforeCompactResult,
+  type BeforeToolResult,
+  type ToolHookCall,
   type ContentBlock,
   type Context,
   type DurableConversation,
@@ -119,6 +122,28 @@ const DELEGATION_TOOL_DESCRIPTIONS: Record<DelegationToolName, string> = {
 const PROFILE_TOOL_DESCRIPTIONS: Record<BotProfileToolName, string> = {
   update_bot_profile: messages.en.updateBotProfile,
 };
+
+/**
+ * Tool names the `beforeTool` gate never judges (PR-13): read-only by
+ * construction, so enforcement could only ever allow them — skipping
+ * the bridge round-trip per call keeps the gate cheap. Mirrors the
+ * read-only set in memory-core's enforcement module.
+ */
+const READ_ONLY_TOOL_SKIP: ReadonlySet<string> = new Set([
+  "read",
+  "read_file",
+  "cat",
+  "ls",
+  "glob",
+  "find",
+  "rg",
+  "grep",
+  "memory_search",
+  "memory_read",
+  "memory_episodes",
+  "memory_query",
+  "check_delegation",
+]);
 
 /** Section key carrying identity + conventions in the system prompt (tagged: `<workbench-identity>…`). */
 export const BOT_IDENTITY_SECTION_KEY = "workbench-identity";
@@ -512,6 +537,52 @@ export function estimateRequestTokens(messages: readonly Message[]): number {
 }
 
 /**
+ * Real provider usage tokens of one assistant message, when the host
+ * reported them (`totalTokens`, else input+output+cache parts).
+ */
+export function assistantUsageTokens(message: Message): number | null {
+  if (message.role !== "assistant") return null;
+  const usage = (message as { usage?: unknown }).usage;
+  if (usage === null || typeof usage !== "object") return null;
+  const fields = usage as Record<string, unknown>;
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const total = num(fields.totalTokens) ?? num(fields.total_tokens);
+  if (total !== undefined) return total;
+  const parts = [num(fields.input), num(fields.output), num(fields.cacheRead), num(fields.cacheWrite)].filter(
+    (value): value is number => value !== undefined,
+  );
+  return parts.length > 0 ? parts.reduce((sum, value) => sum + value, 0) : null;
+}
+
+/**
+ * Current context size per Pi Roam Durable semantics (PR-13): the
+ * latest assistant response's REAL usage tokens plus estimated tokens
+ * for every message after it. With no reported usage anywhere, falls
+ * back to estimating the whole visible request.
+ */
+export function estimateContextTokens(messages: readonly Message[]): number {
+  let usageIndex = -1;
+  let usageTokens = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message === undefined) continue;
+    const tokens = assistantUsageTokens(message);
+    if (tokens !== null) {
+      usageIndex = i;
+      usageTokens = tokens;
+      break;
+    }
+  }
+  if (usageIndex < 0) return estimateRequestTokens(messages);
+  const rest = messages
+    .slice(usageIndex + 1)
+    .map(requestTextForEstimate)
+    .join("\n");
+  return usageTokens + estimateTokens(rest);
+}
+
+/**
  * Consecutive tool steps in the current turn: assistant tool-call
  * messages after the latest user message (a continuation with no user
  * message counts from the start of the visible tail).
@@ -671,6 +742,13 @@ export class BotWorker {
           beforeCompact: (compaction: BeforeCompactRequest, api: HookApi, context: Context) =>
             this.beforeCompact(compaction, api, context),
         }),
+        // PR-13: deterministic prohibition enforcement gates EVERY
+        // tool call in this session (host coding tools included)
+        // before intent is recorded or anything executes.
+        hook(ToolTask, {
+          beforeTool: (call: ToolHookCall, api: HookApi, context: Context) =>
+            this.beforeTool(call, api, context),
+        }),
       ],
       sections: [this.identitySection()],
       tools: [...this.memoryTools(), ...this.delegationTools(), ...this.profileTools()],
@@ -760,6 +838,17 @@ export class BotWorker {
               isError: true,
               output: [{ type: "text", text: "Delegation tools are available only in the Bot's primary conversation." }],
             };
+          }
+          // PR-13: deterministic prohibition enforcement runs before
+          // the delegation is persisted or dispatched anywhere.
+          if (name === "delegate_to_agent") {
+            const blocked = await this.guardToolCall(name, args);
+            if (blocked !== null) {
+              return {
+                isError: true,
+                output: [{ type: "text", text: blocked }],
+              };
+            }
           }
           const result =
             name === "delegate_to_agent"
@@ -935,7 +1024,86 @@ export class BotWorker {
       const adjusted = tailIndex >= snapshotIndex ? tailIndex + 1 : tailIndex;
       out.splice(adjusted, 0, ...tailMessages);
     }
+    // PR-13: report this request's context occupancy for the header
+    // snapshot, and pick up steward work recorded while idle (a
+    // manual rollover, an idle-sweep decision) so it executes at this
+    // boundary instead of waiting for a run-end that may not come.
+    // Fire-and-forget: never delays or breaks the request itself.
+    this.noteContextAndPending(request.messages);
     return { messages: out };
+  }
+
+  /** Best-effort occupancy report + pending-steward pickup (see `beforeRequest`). */
+  private noteContextAndPending(messages: readonly Message[]): void {
+    const bridge = this.bridge as Partial<WorkbenchBridge>;
+    if (typeof bridge.reportContextUsage === "function") {
+      const tokens = estimateContextTokens(messages);
+      void bridge
+        .reportContextUsage(this.sessionId, { contextTokens: tokens })
+        .catch(() => undefined);
+    }
+    if (typeof bridge.botSession === "function") {
+      void bridge
+        .botSession(this.sessionId)
+        .then((session) => {
+          if (session.pending_rollover != null || session.pending_compaction != null) {
+            void this.runIdleBoundary().catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /**
+   * PR-13 deterministic prohibition guard for this worker's own
+   * mutating tools (delegation). The server re-reads the convention
+   * layers from disk per call and writes the audit event on a block;
+   * `delegateToAgent` re-checks server-side regardless, so a bridge
+   * failure here fails open to that second gate, never silently past
+   * both. Returns the blocking message, or null when allowed.
+   */
+  /**
+   * `beforeTool` gate (PR-13): judge the call against the CURRENT
+   * three-layer conventions via the server and block it with the
+   * matched convention verbatim when a hard prohibition hits.
+   * Well-known read-only tools skip the round-trip (enforcement can
+   * never block them). Non-Bot sessions resolve through the
+   * server's execution-session fallback (the delegating Bot's
+   * conventions) or fail open when no Bot claims the session.
+   */
+  async beforeTool(
+    call: ToolHookCall,
+    api: HookApi,
+    context: Context,
+  ): Promise<BeforeToolResult | undefined> {
+    this.noteBridgeContext(context);
+    const name = typeof call.name === "string" ? call.name : "";
+    if (READ_ONLY_TOOL_SKIP.has(name)) return undefined;
+    if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
+    const args =
+      call.arguments !== null && typeof call.arguments === "object" && !Array.isArray(call.arguments)
+        ? (call.arguments as Record<string, unknown>)
+        : {};
+    const blocked = await this.guardToolCall(name, args);
+    return blocked !== null ? { block: blocked } : undefined;
+  }
+
+  private async guardToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<string | null> {
+    const check = (this.bridge as Partial<WorkbenchBridge>).checkToolProhibition;
+    if (typeof check !== "function") return null;
+    try {
+      const verdict = await check.call(this.bridge, this.sessionId, {
+        toolName,
+        args,
+        ...(typeof args.brief === "string" ? { text: args.brief } : {}),
+      });
+      return verdict.blocked ? verdict.message : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1200,6 +1368,7 @@ export class BotWorker {
       hasOpenItems: metrics.hasOpenItems,
       completed: metrics.completed,
       isStale: metrics.isStale,
+      ...(metrics.rolloverTrigger !== undefined ? { rolloverTrigger: metrics.rolloverTrigger } : {}),
       now: metrics.now ?? this.clock?.(),
     };
     return this.bridge.evaluateSteward(this.sessionId, input);
@@ -1256,7 +1425,8 @@ export class BotWorker {
       const conversation = await this.primaryConversation(context);
       const view = await conversation.context?.(context);
       if (!view) return undefined;
-      return estimateTokens(view.messages.map(messageText).join("\n"));
+      // PR-13: Durable semantics — last real usage + estimated tail.
+      return estimateContextTokens(view.messages);
     } catch {
       return undefined;
     }

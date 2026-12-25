@@ -22,7 +22,7 @@ import type {
   WorkspaceSessionRecord,
 } from "./contract.ts";
 import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
-import { diffLines, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
+import { diffLines, formatTokenCount, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
 
@@ -1523,11 +1523,12 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
   const { h } = env;
   const header = props.header;
   const checks = props.cognition?.pendingChecks ?? [];
+  const usageDenominator = header?.windowTokens ?? header?.usableTokens ?? header?.contextTokens;
   const usageText =
     header === null
       ? m.contextUnknown
-      : header.percent !== null && header.contextTokens !== null
-        ? `${header.contextTokens} / ${header.usableTokens} ${m.tokensUnit} (${header.percent}%)`
+      : header.percent !== null && header.contextTokens !== null && usageDenominator != null
+        ? `${header.percent}% · ${formatTokenCount(header.contextTokens)} / ${formatTokenCount(usageDenominator)}`
         : header.contextTokens !== null
           ? `${header.contextTokens} ${m.tokensUnit}`
           : m.contextUnknown;
@@ -1569,6 +1570,28 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         h("span", { className: "wb-k" }, m.autoCompaction),
         h("span", { className: "wb-v" }, m.autoOff),
       ),
+      h(
+        "div",
+        { className: "wb-kv" },
+        h("span", { className: "wb-k" }, m.stewardManagedLabel),
+        h("span", { className: "wb-v" }, m.stewardOn),
+      ),
+      header?.lastRolloverReason
+        ? h(
+            "div",
+            { className: "wb-kv" },
+            h("span", { className: "wb-k" }, m.lastRollover),
+            h("span", { className: "wb-v", "data-last-rollover": "" }, header.lastRolloverReason),
+          )
+        : null,
+      header?.pendingCompaction
+        ? h(
+            "div",
+            { className: "wb-kv" },
+            h("span", { className: "wb-k" }, m.pendingCompactionLabel),
+            h("span", { className: "wb-v", "data-pending-compaction": "" }, m.pendingCompactionNote),
+          )
+        : null,
       h(
         "div",
         { className: "wb-kv" },

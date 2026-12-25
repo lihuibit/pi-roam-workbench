@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
   base_tokens      INTEGER NOT NULL DEFAULT 0,
   pending_rollover TEXT,
   pending_compaction TEXT,
+  last_context_tokens INTEGER,
+  last_context_window_tokens INTEGER,
   updated_at       INTEGER NOT NULL
 );
 
@@ -186,6 +188,14 @@ function migrateBotSessionsColumns(db: DatabaseSync): void {
   }>;
   if (!columns.some((column) => column.name === "pending_compaction")) {
     db.exec("ALTER TABLE bot_sessions ADD COLUMN pending_compaction TEXT");
+  }
+  // PR-13: worker-reported context occupancy (tokens + model window),
+  // read back by the header snapshot. Additive on legacy databases.
+  if (!columns.some((column) => column.name === "last_context_tokens")) {
+    db.exec("ALTER TABLE bot_sessions ADD COLUMN last_context_tokens INTEGER");
+  }
+  if (!columns.some((column) => column.name === "last_context_window_tokens")) {
+    db.exec("ALTER TABLE bot_sessions ADD COLUMN last_context_window_tokens INTEGER");
   }
 }
 
@@ -306,6 +316,10 @@ export interface BotSessionRecord {
   pending_rollover: string | null;
   /** JSON `{operationId, reason}` for a sweep-recorded compaction awaiting execution, else null. */
   pending_compaction: string | null;
+  /** Latest worker-reported context size in tokens (PR-13 occupancy), else null. */
+  last_context_tokens?: number | null | undefined;
+  /** Latest worker-reported model context window in tokens (PR-13), else null. */
+  last_context_window_tokens?: number | null | undefined;
   updated_at: number;
 }
 
@@ -385,6 +399,8 @@ export interface AdvancePartInput {
   endEntry?: string | null;
   startEntry?: string | null;
   sessionId?: string | null;
+  /** Post-reset context size recorded as the new part's `base_tokens`. */
+  baseTokens?: number | null | undefined;
   now?: number;
 }
 
@@ -443,6 +459,8 @@ function mapBotSession(row: Record<string, unknown>): BotSessionRecord {
     base_tokens: asNumber(row.base_tokens),
     pending_rollover: asStringOrNull(row.pending_rollover),
     pending_compaction: asStringOrNull(row.pending_compaction),
+    last_context_tokens: asNumberOrNull(row.last_context_tokens),
+    last_context_window_tokens: asNumberOrNull(row.last_context_window_tokens),
     updated_at: asNumber(row.updated_at),
   };
 }
@@ -599,6 +617,41 @@ export function updateBotSessionBaseTokens(
   return requireBotSession(db, botId);
 }
 
+/**
+ * Record the latest worker-reported context occupancy (PR-13): the
+ * estimated current context size and, when known, the model window.
+ * Either figure may be left unchanged by passing null/undefined.
+ */
+export function updateBotSessionContextUsage(
+  db: DatabaseSync,
+  botId: string,
+  input: { contextTokens?: number | null | undefined; windowTokens?: number | null | undefined },
+  now?: number,
+): BotSessionRecord {
+  requireBotSession(db, botId);
+  for (const [label, value] of [
+    ["contextTokens", input.contextTokens],
+    ["windowTokens", input.windowTokens],
+  ] as const) {
+    if (value != null && (!Number.isFinite(value) || value < 0)) {
+      throw new RangeError(`Invalid ${label}: ${value}`);
+    }
+  }
+  db.prepare(
+    `UPDATE bot_sessions
+     SET last_context_tokens = COALESCE(?, last_context_tokens),
+         last_context_window_tokens = COALESCE(?, last_context_window_tokens),
+         updated_at = ?
+     WHERE bot_id = ?`,
+  ).run(
+    input.contextTokens == null ? null : Math.floor(input.contextTokens),
+    input.windowTokens == null ? null : Math.floor(input.windowTokens),
+    resolveNow(now),
+    botId,
+  );
+  return requireBotSession(db, botId);
+}
+
 /** epoch + 1. Compaction and rollover both start a new prefix-cache epoch. */
 export function incrementBotSessionEpoch(
   db: DatabaseSync,
@@ -674,13 +727,17 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     if (!closedPart) throw new Error(`Failed to close part ${current.part} for bot: ${botId}`);
 
     const nextPart = current.part + 1;
+    const baseTokens = input.baseTokens ?? 0;
+    if (!Number.isFinite(baseTokens) || baseTokens < 0) {
+      throw new RangeError(`Invalid baseTokens: ${input.baseTokens}`);
+    }
     db.prepare(
       `UPDATE bot_sessions
        SET session_id = ?, part = ?, epoch = epoch + 1, compactions = 0,
-           base_tokens = 0, state = 'normal', pending_rollover = NULL,
+           base_tokens = ?, state = 'normal', pending_rollover = NULL,
            pending_compaction = NULL, updated_at = ?
        WHERE bot_id = ?`,
-    ).run(sessionId, nextPart, now, botId);
+    ).run(sessionId, nextPart, Math.floor(baseTokens), now, botId);
     db.prepare(
       `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
        VALUES (?, ?, ?, ?, ?)`,
