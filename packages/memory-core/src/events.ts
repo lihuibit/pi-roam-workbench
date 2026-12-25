@@ -1,0 +1,245 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export type MemoryScope = "global" | "workspace" | "bot";
+export type EventActor = "user" | "bot" | "agent" | "system";
+export type EpisodeKind = "chat_segment" | "agent_run";
+
+export interface EventRecord {
+  id: number;
+  ts: string;
+  scope: MemoryScope;
+  workspace_id: string | null;
+  bot_id: string | null;
+  session_id: string | null;
+  actor: EventActor;
+  kind: string;
+  content: string;
+  meta_json: string;
+}
+
+export interface EpisodeRecord {
+  id: number;
+  scope: MemoryScope;
+  workspace_id: string | null;
+  bot_id: string | null;
+  session_id: string | null;
+  kind: EpisodeKind;
+  title: string;
+  summary: string;
+  start_event_id: number;
+  end_event_id: number;
+  ts: string;
+}
+
+export interface AppendEventInput {
+  scope?: MemoryScope;
+  workspaceId?: string | null;
+  botId?: string | null;
+  sessionId?: string | null;
+  actor: EventActor;
+  kind: string;
+  content: string;
+  meta?: Record<string, unknown>;
+  ts?: string;
+}
+
+export interface CreateEpisodeInput {
+  scope?: MemoryScope;
+  workspaceId?: string | null;
+  botId?: string | null;
+  sessionId?: string | null;
+  kind: EpisodeKind;
+  title: string;
+  summary: string;
+  startEventId: number;
+  endEventId: number;
+  ts?: string;
+}
+
+export interface ListEpisodesInput {
+  scope?: MemoryScope;
+  workspaceId?: string | null;
+  botId?: string | null;
+  since?: string;
+  limit?: number;
+}
+
+const PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._\-+=\/]+/gi;
+const GITHUB_TOKEN_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
+const OPENAI_TOKEN_RE = /\bsk-(?:proj-|svcacct-|None-)?[A-Za-z0-9_\-]{20,}\b/g;
+const SLACK_TOKEN_RE = /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g;
+const AWS_ACCESS_KEY_RE = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
+const AWS_SECRET_ASSIGN_RE =
+  /\b(?:aws_secret_access_key|aws_session_token)\s*[:=]\s*['"]?[A-Za-z0-9/+=]{16,}['"]?/gi;
+const API_KEY_ASSIGN_RE =
+  /\b(?:api[_-]?key|x-api-key|access[_-]?token|auth[_-]?token)\s*[:=]\s*['"]?[^\s'"]{8,}['"]?/gi;
+const PASSWORD_ASSIGN_RE =
+  /\b(?:password|passwd|pwd|secret|client_secret)\s*[:=]\s*['"]?[^\s'"]{4,}['"]?/gi;
+const LONG_DIGITS_RE = /\b\d{16,}\b/g;
+
+export function redactSecrets(text: string): string {
+  return text
+    .replace(PRIVATE_KEY_RE, "[REDACTED:private_key]")
+    .replace(BEARER_RE, "Bearer [REDACTED]")
+    .replace(GITHUB_TOKEN_RE, "[REDACTED:github_token]")
+    .replace(OPENAI_TOKEN_RE, "[REDACTED:openai_token]")
+    .replace(SLACK_TOKEN_RE, "[REDACTED:slack_token]")
+    .replace(AWS_ACCESS_KEY_RE, "[REDACTED:aws_access_key]")
+    .replace(AWS_SECRET_ASSIGN_RE, (match) => redactAssignment(match))
+    .replace(API_KEY_ASSIGN_RE, (match) => redactAssignment(match))
+    .replace(PASSWORD_ASSIGN_RE, (match) => redactAssignment(match))
+    .replace(LONG_DIGITS_RE, "[REDACTED:digits]");
+}
+
+function redactAssignment(match: string): string {
+  const idx = match.search(/[:=]/);
+  if (idx < 0) return "[REDACTED]";
+  return `${match.slice(0, idx + 1)} [REDACTED]`;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : value == null ? null : String(value);
+}
+
+function asNumber(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  return Number(value);
+}
+
+export function mapEvent(row: Record<string, unknown>): EventRecord {
+  return {
+    id: asNumber(row.id),
+    ts: String(row.ts),
+    scope: row.scope as MemoryScope,
+    workspace_id: asString(row.workspace_id),
+    bot_id: asString(row.bot_id),
+    session_id: asString(row.session_id),
+    actor: row.actor as EventActor,
+    kind: String(row.kind),
+    content: String(row.content),
+    meta_json: String(row.meta_json ?? "{}"),
+  };
+}
+
+export function mapEpisode(row: Record<string, unknown>): EpisodeRecord {
+  return {
+    id: asNumber(row.id),
+    scope: row.scope as MemoryScope,
+    workspace_id: asString(row.workspace_id),
+    bot_id: asString(row.bot_id),
+    session_id: asString(row.session_id),
+    kind: row.kind as EpisodeKind,
+    title: String(row.title),
+    summary: String(row.summary),
+    start_event_id: asNumber(row.start_event_id),
+    end_event_id: asNumber(row.end_event_id),
+    ts: String(row.ts),
+  };
+}
+
+export function appendEvent(db: DatabaseSync, input: AppendEventInput): EventRecord {
+  const scope = input.scope ?? (input.botId ? "bot" : input.workspaceId ? "workspace" : "global");
+  const content = redactSecrets(input.content);
+  const metaJson = JSON.stringify(input.meta ?? {});
+  const ts = input.ts ?? nowIso();
+  const result = db
+    .prepare(
+      `INSERT INTO events (ts, scope, workspace_id, bot_id, session_id, actor, kind, content, meta_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      ts,
+      scope,
+      input.workspaceId ?? null,
+      input.botId ?? null,
+      input.sessionId ?? null,
+      input.actor,
+      input.kind,
+      content,
+      redactSecrets(metaJson),
+    );
+  const id = Number(result.lastInsertRowid);
+  const row = db.prepare("SELECT * FROM events WHERE id = ?").get(id) as Record<string, unknown>;
+  return mapEvent(row);
+}
+
+export function getEvent(db: DatabaseSync, id: number): EventRecord | undefined {
+  const row = db.prepare("SELECT * FROM events WHERE id = ?").get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapEvent(row) : undefined;
+}
+
+export function eventExists(db: DatabaseSync, id: number): boolean {
+  const row = db.prepare("SELECT 1 AS ok FROM events WHERE id = ?").get(id);
+  return row != null;
+}
+
+export function createEpisode(db: DatabaseSync, input: CreateEpisodeInput): EpisodeRecord {
+  const scope = input.scope ?? (input.botId ? "bot" : input.workspaceId ? "workspace" : "global");
+  const ts = input.ts ?? nowIso();
+  const result = db
+    .prepare(
+      `INSERT INTO episodes (
+         scope, workspace_id, bot_id, session_id, kind, title, summary,
+         start_event_id, end_event_id, ts
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      scope,
+      input.workspaceId ?? null,
+      input.botId ?? null,
+      input.sessionId ?? null,
+      input.kind,
+      redactSecrets(input.title),
+      redactSecrets(input.summary),
+      input.startEventId,
+      input.endEventId,
+      ts,
+    );
+  const id = Number(result.lastInsertRowid);
+  const row = db.prepare("SELECT * FROM episodes WHERE id = ?").get(id) as Record<string, unknown>;
+  return mapEpisode(row);
+}
+
+export function listEpisodes(db: DatabaseSync, input: ListEpisodesInput = {}): EpisodeRecord[] {
+  const limit = clampLimit(input.limit, 20, 100);
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (input.scope) {
+    clauses.push("scope = ?");
+    params.push(input.scope);
+  }
+  if (input.workspaceId) {
+    clauses.push("workspace_id = ?");
+    params.push(input.workspaceId);
+  }
+  if (input.botId) {
+    clauses.push("bot_id = ?");
+    params.push(input.botId);
+  }
+  if (input.since) {
+    clauses.push("ts >= ?");
+    params.push(input.since);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db
+    .prepare(`SELECT * FROM episodes ${where} ORDER BY ts DESC, id DESC LIMIT ?`)
+    .all(...params, limit) as Array<Record<string, unknown>>;
+  return rows.map(mapEpisode);
+}
+
+export function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  if (value == null || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.min(max, Math.floor(value)));
+}
