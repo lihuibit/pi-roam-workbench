@@ -93,6 +93,7 @@ import {
 } from "./host.ts";
 import {
   createPiRoamSessionHost,
+  piRoamEnvironmentsPeer,
   piRoamServerPeer,
   piRoamSessionsPeer,
   ServerRuntimeToken,
@@ -1340,9 +1341,10 @@ export class WorkbenchServer implements WorkbenchBridge {
         // of creating a duplicate orphan.
         const execName = `workbench-exec-${current.exec_id}`;
         let execSession: string | undefined;
-        const findByName = this.sessionHost.findSessionByName;
-        if (findByName) {
-          execSession = (await findByName.call(this.sessionHost, execName)) || undefined;
+        if (this.sessionHost.findSessionByName) {
+          // Member call on the session host (`this` = sessionHost):
+          // never detach `findSessionByName` into a bare variable.
+          execSession = (await this.sessionHost.findSessionByName(execName)) || undefined;
         }
         if (execSession === undefined) {
           const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
@@ -1826,26 +1828,54 @@ export function buildProductionWorkbenchServer(
   options: DefaultServerFacetOptions = {},
 ): WorkbenchServer {
   // Real chord: `self.get` is valid ONLY inside the served factory, so
-  // capture the Things reference and the ServerRuntime value NOW (the
-  // factory window) and hand them to the adapter as plain references.
+  // capture the Things reference and the ThisDevice `OneThing`
+  // reference NOW (the factory window) and hand them to the adapter
+  // as plain references. The `ServerRuntime` registry HANDLE is kept
+  // and its `.value` read lazily at call time (via `getServerRuntime`,
+  // matching Pi Roam's own `self.registry(ServerRuntime)` pattern in
+  // its sessions store): the value may be unpopulated during factory
+  // setup and may change on reload, so snapshotting `.value` once
+  // here could pin `undefined` (or a stale runtime) forever.
   let sessionHost: SessionHost | undefined;
   if (self !== undefined && piRoamServerPeer !== null && piRoamSessionsPeer !== null) {
     let things: ReturnType<PartSelf["get"]> | undefined;
-    let runtime: PiRoamServerRuntimeValue | undefined;
     try {
       things = self.get(piRoamServerPeer.Things, {});
     } catch {
       things = undefined;
     }
+    let runtimeHandle: { readonly value: PiRoamServerRuntimeValue | undefined } | undefined;
     try {
-      runtime = self.registry<PiRoamServerRuntimeValue>(ServerRuntimeToken).value;
+      runtimeHandle = self.registry<PiRoamServerRuntimeValue>(ServerRuntimeToken);
     } catch {
-      runtime = undefined;
+      runtimeHandle = undefined;
     }
+    // Factory-window ThisDevice capture: a direct `OneThing` handle
+    // as a fallback for local-machine resolution (the control
+    // contract reads `(await ctx.get(OneThing, { kind: ThisDevice
+    // .name })).thing.value` the same way). Captured alongside
+    // `Things` because `self.get` is factory-only; the adapter still
+    // invokes every method on it as a member call.
+    let thisDeviceOneThing: unknown;
+    const oneThingContract = piRoamServerPeer.OneThing;
+    if (oneThingContract !== undefined) {
+      const thisDeviceName = (piRoamEnvironmentsPeer?.ThisDevice as { name?: unknown } | undefined)?.name;
+      const thisDeviceKindName =
+        typeof thisDeviceName === "string" && thisDeviceName.length > 0
+          ? thisDeviceName
+          : "pi.environments.this-device";
+      try {
+        thisDeviceOneThing = self.get(oneThingContract, { kind: thisDeviceKindName });
+      } catch {
+        thisDeviceOneThing = undefined;
+      }
+    }
+    const handle = runtimeHandle;
     sessionHost = createPiRoamSessionHost({
       self,
       ...(things !== undefined ? { things } : {}),
-      ...(runtime !== undefined ? { runtime } : {}),
+      ...(handle !== undefined ? { getServerRuntime: () => handle.value } : {}),
+      ...(thisDeviceOneThing !== undefined ? { thisDeviceOneThing } : {}),
     });
   }
   return new WorkbenchServer({

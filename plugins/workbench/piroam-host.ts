@@ -114,8 +114,27 @@ export interface PiRoamServerRuntimeValue {
 export interface PiRoamSessionHostDeps {
   /** The served object's self: `registry(ServerRuntime)` + `get(Things)`. */
   self?: PartSelf | undefined;
-  /** Explicit runtime value (tests); otherwise read from `self` at use time. */
+  /**
+   * Lazy `ServerRuntime` supplier, read at call time on every use
+   * (matching Pi Roam's own `self.registry(ServerRuntime)` pattern):
+   * the registry value may be unpopulated during factory setup and
+   * may change on reload, so it is never snapshotted once. Wins over
+   * the direct `runtime`/`serverRuntime` values and over
+   * `self.registry(...)`. A supplier returning `undefined` (not yet
+   * populated) falls through to those sources.
+   */
+  getServerRuntime?: (() => PiRoamServerRuntimeValue | undefined) | undefined;
+  /** Explicit runtime value (tests); otherwise read lazily at use time. */
   runtime?: PiRoamServerRuntimeValue | undefined;
+  /** Direct runtime value alias (tests); lower precedence than `getServerRuntime`. */
+  serverRuntime?: PiRoamServerRuntimeValue | undefined;
+  /**
+   * Factory-window `self.get(OneThing, { kind: ThisDevice })` handle:
+   * a direct fallback for local-machine resolution when the
+   * runtime-root `OneThing` read cannot resolve (same shape as the
+   * control contract's `(await ctx.get(OneThing, …)).thing.value`).
+   */
+  thisDeviceOneThing?: unknown;
   /** The Things reference (or its supplier); otherwise `self.get(Things, {})`. */
   things?: ContractReference | (() => ContractReference) | undefined;
   /** The peer `makeWorkspace` helper; otherwise `things.makeWorkspace(...)`. */
@@ -215,24 +234,51 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
     deps.rootMainConversationKey ??
     (typeof piRoamSessionsPeer?.ROOT_MAIN === "string" ? piRoamSessionsPeer.ROOT_MAIN : undefined);
 
+  // Read the ServerRuntime lazily on every use: the registry value may
+  // not exist yet during factory setup (or may be replaced on reload),
+  // so a one-time snapshot at construction could pin `undefined` (or a
+  // stale runtime) forever. Precedence: the `getServerRuntime` getter
+  // (the server facet's live registry handle), then a direct
+  // `runtime`/`serverRuntime` value (tests), then
+  // `self.registry(ServerRuntimeToken).value` read fresh here.
+  const readRuntime = (): PiRoamServerRuntimeValue | undefined => {
+    if (deps.getServerRuntime) {
+      try {
+        const supplied = deps.getServerRuntime();
+        if (supplied !== undefined) return supplied;
+      } catch {
+        // Fall through to the direct/self sources below.
+      }
+    }
+    if (deps.runtime !== undefined) return deps.runtime;
+    if (deps.serverRuntime !== undefined) return deps.serverRuntime;
+    if (self !== undefined) {
+      try {
+        return self.registry(ServerRuntimeToken).value as PiRoamServerRuntimeValue | undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+
   const rootFn: <T>(fn: (root: any) => Promise<T>) => Promise<T> =
     deps.rootFn ??
     (async <T>(fn: (root: any) => Promise<T>): Promise<T> => {
-      let runtime = deps.runtime;
-      if (runtime === undefined && self !== undefined) {
-        try {
-          runtime = self.registry(ServerRuntimeToken).value as PiRoamServerRuntimeValue | undefined;
-        } catch {
-          runtime = undefined;
-        }
-      }
-      const root = runtime?.host?.root;
-      if (typeof root !== "function") {
+      const runtime = readRuntime();
+      const host = runtime?.host;
+      if (!host || typeof host.root !== "function") {
         throw new Error(
           "Pi Roam server runtime unavailable: no ServerRuntime host.root to reach SessionControl",
         );
       }
-      return (root as (run: (root: any) => Promise<T>, context: unknown) => Promise<T>)(fn, ctx());
+      // Invoke as a member call on the host instance: real Chord
+      // hosts are classes with `#private` fields, so a detached
+      // `const root = host.root; root(...)` throws TypeError.
+      return (host as { root: (run: (root: any) => Promise<T>, context: unknown) => Promise<T> }).root(
+        fn,
+        ctx(),
+      );
     });
 
   const resolveThings = (): ContractReference => {
@@ -249,9 +295,10 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
   const piWorkspace = async (): Promise<string> => {
     if (cachedPiWorkspace !== undefined) return cachedPiWorkspace;
     const things = resolveThings();
-    const piFn = things.pi;
-    if (typeof piFn !== "function") throw new Error("Pi Roam Things reference has no pi() method");
-    const pi: unknown = await piFn({}, ctx());
+    if (typeof things.pi !== "function") throw new Error("Pi Roam Things reference has no pi() method");
+    // Member call on the Things reference (`this` = things): never
+    // detach `things.pi` into a bare variable.
+    const pi: unknown = await things.pi({}, ctx());
     if (typeof pi !== "string" || pi.length === 0) throw new Error("Pi workspace id unavailable from Things.pi");
     cachedPiWorkspace = pi;
     return pi;
@@ -272,35 +319,65 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
     "pi.environments.this-device";
   let cachedMachineId: string | undefined = deps.machineId;
   /**
+   * The last machine-resolution failure, surfaced in the folder-binding
+   * error (never swallowed): a bare `catch {}` here hid real faults
+   * (e.g. a detached `#private` host method) behind an opaque
+   * "no local machine id resolvable" message.
+   */
+  let lastMachineIdError: string | undefined;
+
+  /** Machine id from an `OneThing` reference's thing (`.value`, else a watched `.value`). */
+  const machineIdFromThing = async (thing: any, watchContext: unknown): Promise<string | undefined> => {
+    if (thing === null || thing === undefined) return undefined;
+    if (typeof thing.value === "string") return thing.value.length > 0 ? thing.value : undefined;
+    if (typeof thing.watch === "function") {
+      const watched = await thing.watch(watchContext);
+      try {
+        const value: unknown = watched?.value;
+        return typeof value === "string" && value.length > 0 ? value : undefined;
+      } finally {
+        watched?.stop?.();
+      }
+    }
+    return undefined;
+  };
+
+  /**
    * The local machine id, resolved the canonical server-side way: the
    * one seeded `ThisDevice` thing (`OneThing { kind: ThisDevice.name }`,
    * `""` when absent), reached through the server runtime root. An
-   * explicit `machineId` dep or `resolveMachineIdFn` wins first.
+   * explicit `machineId` dep or `resolveMachineIdFn` wins first; a
+   * factory-window captured `thisDeviceOneThing` handle is the last
+   * fallback. Every attempt's failure is recorded in
+   * `lastMachineIdError` for the binding error message.
    */
   const resolveLocalMachineId = async (): Promise<string | undefined> => {
     if (cachedMachineId !== undefined) return cachedMachineId;
     let resolved: string | undefined;
     if (deps.resolveMachineIdFn) {
-      resolved = await deps.resolveMachineIdFn();
+      try {
+        resolved = await deps.resolveMachineIdFn();
+      } catch (error) {
+        lastMachineIdError = error instanceof Error ? error.message : String(error);
+      }
     }
     if (resolved === undefined && oneThingContract !== undefined) {
       try {
         resolved = await rootFn(async (root) => {
           const ref = await root.get(oneThingContract, { kind: thisDeviceKindName });
-          const thing = ref?.thing;
-          if (typeof thing?.value === "string") return thing.value.length > 0 ? thing.value : undefined;
-          if (typeof thing?.watch === "function") {
-            const watched = await thing.watch(root);
-            try {
-              const value: unknown = watched?.value;
-              return typeof value === "string" && value.length > 0 ? value : undefined;
-            } finally {
-              watched?.stop?.();
-            }
-          }
-          return undefined;
+          return machineIdFromThing(ref?.thing, root);
         });
-      } catch {
+      } catch (error) {
+        lastMachineIdError = error instanceof Error ? error.message : String(error);
+        resolved = undefined;
+      }
+    }
+    if (resolved === undefined && deps.thisDeviceOneThing !== undefined) {
+      try {
+        const captured: any = await deps.thisDeviceOneThing;
+        resolved = await machineIdFromThing(captured?.thing ?? captured, ctx());
+      } catch (error) {
+        lastMachineIdError = error instanceof Error ? error.message : String(error);
         resolved = undefined;
       }
     }
@@ -329,9 +406,11 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
       if (typeof input.location === "string" && input.location.length > 0) {
         const machine = await resolveLocalMachineId();
         if (machine === undefined) {
+          const suffix =
+            lastMachineIdError !== undefined ? ` (last error: ${lastMachineIdError})` : "";
           throw new Error(
             `Cannot bind session "${input.name}" to workspace folder ${input.location}: ` +
-              "no local machine id resolvable (ThisDevice via OneThing) and no machineId configured",
+              `no local machine id resolvable (ThisDevice via OneThing) and no machineId configured${suffix}`,
           );
         }
         let placed = { machine, folder: input.location };
@@ -363,9 +442,11 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
       if (makeWorkspaceFn) {
         made = await makeWorkspaceFn(things, sessionWorkspaceKind, args, ctx());
       } else {
-        const makeFn = things.makeWorkspace;
-        if (typeof makeFn !== "function") throw new Error("Pi Roam Things reference has no makeWorkspace() method");
-        made = await makeFn({ ...args, kind: sessionKindName }, ctx());
+        if (typeof things.makeWorkspace !== "function") {
+          throw new Error("Pi Roam Things reference has no makeWorkspace() method");
+        }
+        // Member call on the Things reference (`this` = things).
+        made = await things.makeWorkspace({ ...args, kind: sessionKindName }, ctx());
       }
       const workspace: unknown = (made as { workspace?: unknown })?.workspace;
       if (typeof workspace !== "string" || workspace.length === 0) {
@@ -382,9 +463,10 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
         const pi = await piWorkspace();
         return await rootFn(async (root) => {
           const ref = await root.get(workspaceContract, { workspace: pi });
-          const watch = ref?.children?.watch;
-          if (typeof watch !== "function") return undefined;
-          const watched = await watch.call(ref.children, root);
+          const children = ref?.children;
+          if (!children || typeof children.watch !== "function") return undefined;
+          // Member call on the children holder (`this` = children).
+          const watched = await children.watch(root);
           try {
             const row = watchRows(watched?.value).find(
               (candidate) =>
