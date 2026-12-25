@@ -151,11 +151,30 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
           calls.push({ method: "rollbackCognition", args });
           return { botId: "planner", name: args.historyName, panel: {} };
         },
-        saveConventions: async (args) => {
-          calls.push({ method: "saveConventions", args });
+        saveLayerConventions: async (args) => {
+          calls.push({ method: "saveLayerConventions", args });
           saveAttempts += 1;
           if (saveAttempts === 1) throw new Error("disk full (test)");
-          return { botId: "planner", content: args.content, eventId: 9 };
+          return { botId: "planner", workspaceId: "ws-a", layer: args.layer, content: args.content, eventId: 9 };
+        },
+        workbenchSnapshot: async () => ({
+          workspaces: [
+            {
+              workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/a", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
+              bots: [
+                {
+                  bot: { botId: "planner", name: "Planner", role: "负责派活", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: "sess-1" },
+                  session: null,
+                  executions: [],
+                },
+              ],
+              agentSessions: [],
+            },
+          ],
+        }),
+        updateBotProfile: async (args) => {
+          calls.push({ method: "updateBotProfile", args });
+          return { botId: "planner", name: args.name, role: args.profile, workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: "sess-1" };
         },
       };
       const heldReads: unknown[] = [];
