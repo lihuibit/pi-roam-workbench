@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { MEMORY_TOOL_NAMES } from "../contract.ts";
+import { MEMORY_TOOL_NAMES, WorkbenchBridgeContract } from "../contract.ts";
 import {
   HarnessPlugins,
   SessionHarness,
@@ -14,10 +14,11 @@ import {
   type RunEndApi,
 } from "../host.ts";
 import { createServerFacet } from "../server.ts";
-import { BotWorker, setupWorkerFacet } from "../worker.ts";
+import { BotWorker, BotSessionObject } from "../worker.ts";
 import workerFacet from "../worker.ts";
 import {
   FakeConversation,
+  FakeFacetHost,
   FakeFacetSelf,
   FakeHarness,
   callTool,
@@ -392,24 +393,46 @@ describe("memory tool registration and scoping", () => {
   });
 });
 
-describe("worker facet wiring", () => {
-  it("contributes the durable extension through real-shaped registry reads and the server facet bridge, end-to-end", async () => {
+describe("worker facet wiring (real chord shape)", () => {
+  it("separate server/worker hosts: sync contribute during setup, bridge only through the contract, end-to-end", async () => {
     const tmp = createTempWorkbench();
     try {
       const { sessionId, conversation, harness } = await setupPlanner(tmp);
-      const self = new FakeFacetSelf();
-      // The harness plugin contributes the open harness; the worker
-      // runtime carries this session's id; the server facet serves the
-      // workbench bridge — all through `self.registry(token).value`.
-      self.contribute(SessionHarness, { durable: harness });
-      self.contribute(WorkerRuntime, { session: sessionId });
-      createServerFacet(() => tmp.server).setup({ serve: () => {} }, self);
 
-      await setupWorkerFacet(self);
+      // SERVER host (separate instance): its facet serves the bridge contract.
+      const serverHost = new FakeFacetHost();
+      createServerFacet(() => tmp.server).setup(serverHost, new FakeFacetSelf());
+      const bridgeFactory = serverHost.factoryFor(WorkbenchBridgeContract);
+      const bridgeImplementation = bridgeFactory(
+        { session: sessionId },
+        undefined,
+        {},
+        undefined,
+      ) as Record<string, (args: any, context: any) => Promise<unknown>>;
 
-      const contribution = self.contributions.find((entry) => entry.registry === HarnessPlugins);
-      assert.ok(contribution, "worker facet must contribute to HarnessPlugins");
-      const extensions = contribution.value as Array<{
+      // WORKER host (separate instance): part self carries this session's
+      // registries and reaches the server ONLY via the contract reference.
+      const partSelf = new FakeFacetSelf();
+      partSelf.contribute(SessionHarness, { durable: harness });
+      partSelf.contribute(WorkerRuntime, { session: sessionId });
+      partSelf.contractImplementations.set("lihui.workbench.bridge", bridgeImplementation);
+      const workerHost = new FakeFacetHost();
+
+      // Strict real FacetSelf: contribute ONLY — no registry() on it.
+      const strictFacetSelf = { contribute: () => {} };
+      assert.equal("registry" in strictFacetSelf, false);
+
+      const beforeCount = partSelf.contributions.filter((c) => c.registry === HarnessPlugins).length;
+      assert.equal(beforeCount, 0);
+      // Synchronous: setup serves the local object; activating it (what the
+      // host does when the object goes live) contributes immediately.
+      workerFacet.setup(workerHost, strictFacetSelf);
+      const objectFactory = workerHost.factoryFor(BotSessionObject);
+      objectFactory({}, partSelf);
+      const contributions = partSelf.contributions.filter((c) => c.registry === HarnessPlugins);
+      assert.equal(contributions.length, 1, "contribution must land synchronously with setup activation");
+
+      const extensions = contributions[0]?.value as Array<{
         name: string;
         hooks?: Array<{ task: string; handlers: GenerationHooks & CompactionHooks }>;
         tools?: Array<{ name: string }>;
@@ -424,19 +447,39 @@ describe("worker facet wiring", () => {
         [...MEMORY_TOOL_NAMES],
       );
 
-      // End-to-end: the contributed extension's beforeRequest resolves Bot
-      // ownership through the server-facet bridge and injects memory.
+      // End-to-end across the contract boundary: beforeRequest injects via
+      // the server implementation, a tool round-trips, and a pending
+      // rollover executes through onRunEnd — all over the contract client.
       const gen = extensions[0]?.hooks?.[0]?.handlers;
       assert.ok(gen);
       const result = await gen.beforeRequest({ messages: conversation.active }, apiFor(sessionId), {});
       assert.ok(result);
       assert.match(joined([...result.messages]), /<memory-snapshot/);
-      void workerFacet;
+
+      const search = extensions[0]?.tools?.find((tool) => tool.name === "memory_search") as
+        | { execute: (args: any, api: any, ctx: any) => Promise<any> }
+        | undefined;
+      assert.ok(search);
+      const toolResult = await search.execute({ query: "端口镜像" }, apiFor(sessionId), {});
+      assert.ok(Array.isArray(toolResult.structuredOutput), "tool must round-trip through the contract");
+
+      tmp.server.requestBotRollover("planner", "manual");
+      gen.onRunEnd({ kind: "answered", taskId: "run-contract-1" }, apiFor(sessionId), {});
+      await waitForCondition(() => conversation.resetCalls.length === 1);
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2, "steward rollover executed across the contract");
     } finally {
       tmp.cleanup();
     }
   });
 });
+
+async function waitForCondition(done: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!done()) {
+    if (Date.now() - started > timeoutMs) assert.fail("waitForCondition timed out");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
 
 describe("conversationId vs sessionId (QA MF2) and beforeCompact scoping (QA MF6)", () => {
   async function setupMixedIds(tmp: TempWorkbench) {
@@ -480,8 +523,9 @@ describe("conversationId vs sessionId (QA MF2) and beforeCompact scoping (QA MF6
       assert.equal(toolResult.isError, undefined);
       assert.ok(Array.isArray(toolResult.structuredOutput));
 
-      const compactResult = await comp.beforeCompact({}, api2, {});
-      assert.equal(compactResult?.kind, "summary");
+      // Not inside a steward compaction: declines (Bot resolution itself is
+      // proven by beforeRequest/tools/onRunEnd in this same test).
+      assert.equal(await comp.beforeCompact({}, api2, {}), undefined);
 
       tmp.server.requestBotRollover("planner", "manual");
       gen.onRunEnd({ kind: "answered", taskId: "run-mixed-1" }, api2, {});
@@ -527,6 +571,9 @@ describe("conversationId vs sessionId (QA MF2) and beforeCompact scoping (QA MF6
       // Manual /compact with caller-supplied custom instructions: not the
       // steward's compaction, so Durable's default summary must win.
       assert.equal(await comp.beforeCompact({ instructions: "请按我的大纲总结" }, api2, {}), undefined);
+      // Manual /compact with NO custom instructions declines too: only a
+      // steward compaction this worker itself is executing gets our summary.
+      assert.equal(await comp.beforeCompact({ instructions: undefined }, api2, {}), undefined);
 
       // A session that is not a registered Bot at all.
       const stranger = new BotWorker({

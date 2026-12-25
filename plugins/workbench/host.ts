@@ -8,26 +8,50 @@
 // non-blocking observer over `RunEnd`, and `conversation.compact(...)`
 // returns a `TaskId` settled via `harness.waitForTask(...)`. The small
 // registry tokens at the bottom stand in for the chord `Registry`
-// constants Pi Roam provides (`SessionHarness`, `HarnessPlugins`) so
+// constants Pi Roam provides (`SessionHarness`, `HarnessPlugins`,
+// `WorkerRuntime`) — shared by name+version, as in real chord — so
 // headless tests drive the exact contract real wiring uses.
 
-import type { WorkbenchBridge } from "./contract.ts";
-
-/** What a facet's setup may serve on its host (Pi Roam `FacetHost`, structural subset). */
+/**
+ * What a facet's setup may serve on its host (Pi Roam `FacetHost` /
+ * chord `FacetHost`, structural subset): `serve(contract, factory)`
+ * serves a type (its factory gets the params — and, for remote types,
+ * the principal/admitted value — plus the object's `PartSelf`), and
+ * `serve(registry, provider)` serves a registry's composition.
+ */
 export interface FacetHost {
-  serve(type: unknown, factory: (...args: never[]) => unknown): void;
+  serve(type: unknown, factory: (...args: any[]) => unknown, options?: unknown): void;
 }
 
 /**
- * What a facet's setup may do with registries (Pi Roam `FacetSelf`,
- * structural subset): `registry(token)` reads the token's current
- * composed value (`{ value }`, still `undefined` until contributed),
- * `contribute(token, value)` publishes this facet's value under it.
- * Real registry tokens are the host's own objects; the `unknown` token
- * parameter accepts them (and the local structural tokens below) alike.
+ * What a facet's setup declares with besides the host (chord
+ * `FacetSelf`, verbatim): ONLY `contribute`. There is deliberately no
+ * `registry()` here — reading registries happens on a part/object's
+ * own self (`PartSelf`) inside a served factory.
  */
 export interface FacetSelf {
+  contribute(token: unknown, value: unknown): void;
+}
+
+/**
+ * A reference to a contract object (chord `Reference`, structural
+ * subset): each method is called as `method(args, context)` and
+ * resolves with the implementation's result, across processes when
+ * the contract is remote.
+ */
+export type ContractReference = Record<string, (args: any, context: Context) => Promise<any>>;
+
+/**
+ * What a served object's factory declares with (chord `Self` /
+ * `StoreSelf`, structural subset): `registry(token)` reads the
+ * token's composed value as `{ value }` (read `.value` at use time),
+ * `get(contract, params)` references another object (local or
+ * remote, cross-process), `contribute(token, value)` publishes while
+ * the object is live.
+ */
+export interface PartSelf {
   registry<T>(token: unknown): { readonly value: T | undefined };
+  get(type: unknown, params: unknown): ContractReference;
   contribute(token: unknown, value: unknown): void;
 }
 
@@ -362,15 +386,22 @@ export interface RunEndMetrics {
 // through a fake `FacetSelf` keyed by token identity.
 // ---------------------------------------------------------------------------
 
-/** A chord registry token (structural subset): identity is the object itself. */
+/**
+ * A chord registry token (structural subset): kind + name + version,
+ * SHARED across processes by name+version — every contributor and
+ * reader bundles its own copy, so a locally created token with the
+ * real name/version is the same registry to a real chord host.
+ */
 export interface RegistryToken<T> {
+  readonly kind: "registry";
   readonly name: string;
-  /** Phantom carrier so `RegistryToken<OpenHarness>` reads as such against `FacetSelf.registry`. */
+  readonly version: number;
+  /** Phantom carrier for the contribution type. */
   readonly phantom?: T | undefined;
 }
 
-export function createRegistryToken<T>(name: string): RegistryToken<T> {
-  return Object.freeze({ name });
+export function createRegistryToken<T>(name: string, version = 1): RegistryToken<T> {
+  return Object.freeze({ kind: "registry", name, version });
 }
 
 /** The open harness registry (real: pi-roam harness contract's `SessionHarness`). */
@@ -380,7 +411,4 @@ export const SessionHarness = createRegistryToken<OpenHarness>("pi.harness.sessi
 export const HarnessPlugins = createRegistryToken<readonly Extension[]>("pi.harness.plugins");
 
 /** The worker's process values registry (real: pi-roam `WorkerRuntime`, whose `value.session` is the session id). */
-export const WorkerRuntime = createRegistryToken<{ readonly session: string }>("pi.worker.runtime");
-
-/** This plugin's worker↔server bridge registry, contributed by the server facet (`WorkbenchBridge`). */
-export const WorkbenchBridgeRegistry = createRegistryToken<WorkbenchBridge>("lihui.workbench.bridge");
+export const WorkerRuntime = createRegistryToken<{ readonly session: string }>("pi.worker-runtime");

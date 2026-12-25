@@ -133,6 +133,17 @@ describe("steward compact flow (boundary -> beforeCompact -> conversation.compac
       assert.equal(none?.action, "none");
       assert.equal(conversation.compactCalls.length, 0);
 
+      // Capture beforeCompact mid-flight: it fires while the worker's own
+      // steward compact() is running, and must return the checkpoint summary.
+      let compactDecision: { kind: string; summary?: string } | undefined;
+      conversation.compactHook = async (instructions) => {
+        compactDecision = await compactionHook(worker).beforeCompact(
+          { instructions },
+          apiFor(sessionId),
+          {},
+        );
+      };
+
       const decision = await worker.runIdleBoundary({
         contextTokens: 960,
         usableTokens: 1000,
@@ -165,12 +176,14 @@ describe("steward compact flow (boundary -> beforeCompact -> conversation.compac
       assert.notEqual(snapshotAfter, snapshotBefore, "next beforeRequest must refresh epochSnapshot");
       assert.match(snapshotAfter, /Compaction checkpoint/);
 
-      // beforeCompact supplies the checkpoint for *steward* compactions:
-      // the instructions the worker itself passed to conversation.compact.
-      assert.deepEqual(await compactionHook(worker).beforeCompact({ instructions }, apiFor(sessionId), {}), {
-        kind: "summary",
-        summary: instructions,
-      });
+      // beforeCompact supplied the checkpoint mid-flight for this steward
+      // compaction, with the worker's own instructions as the summary.
+      assert.deepEqual(compactDecision, { kind: "summary", summary: instructions });
+      // Once the steward compaction is done, beforeCompact declines again.
+      assert.equal(
+        await compactionHook(worker).beforeCompact({ instructions }, apiFor(sessionId), {}),
+        undefined,
+      );
     } finally {
       tmp.cleanup();
     }

@@ -31,6 +31,7 @@ import {
   buildCheckpointGuidance,
   buildHandoffPack,
   estimateTokens,
+  STEWARD_OPERATION_LEASE_MS,
   type BotSessionRecord,
   type HandoffInput,
   type StewardDecision,
@@ -39,10 +40,13 @@ import {
 import { randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
+  createWorkbenchBridgeClient,
   MEMORY_TOOL_NAMES,
+  WorkbenchBridgeContract,
   type MemoryToolInput,
   type MemoryToolName,
   type WorkbenchBridge,
+  type WorkbenchBridgeReference,
 } from "./contract.ts";
 import {
   CompactionTask,
@@ -53,18 +57,18 @@ import {
   HarnessPlugins,
   SessionHarness,
   WorkerRuntime,
-  WorkbenchBridgeRegistry,
   hook,
   type BeforeCompactRequest,
   type BeforeCompactResult,
   type Context,
   type DurableConversation,
   type Extension,
-  type FacetSelf,
+  type FacetHost,
   type Harness,
   type HookApi,
   type Message,
   type OpenHarness,
+  type PartSelf,
   type RunEnd,
   type RunEndApi,
   type RunEndMetrics,
@@ -175,6 +179,8 @@ export class BotWorker {
   private lastDecision: StewardDecision | null = null;
   /** Instructions of the steward-initiated compaction in flight, if any (MF6 scoping). */
   private stewardCompactionInstructions: string | null = null;
+  /** True only while this worker executes its own steward `conversation.compact(...)`. */
+  private stewardCompactionInFlight = false;
 
   constructor(options: BotWorkerOptions) {
     if (!options.bridge) throw new TypeError("bridge is required");
@@ -330,7 +336,7 @@ export class BotWorker {
    * whose summary must not be overwritten).
    */
   async beforeCompact(
-    compaction: BeforeCompactRequest,
+    _compaction: BeforeCompactRequest,
     api: HookApi,
     context: Context,
   ): Promise<BeforeCompactResult | undefined> {
@@ -340,10 +346,11 @@ export class BotWorker {
     } catch {
       return undefined;
     }
-    const instructions = compaction.instructions?.trim() ? compaction.instructions : undefined;
-    if (instructions !== undefined && instructions !== this.stewardCompactionInstructions) {
-      return undefined;
-    }
+    // Only a steward compaction this worker itself initiated (flag set
+    // while its `conversation.compact(...)` runs) gets our checkpoint.
+    // A manual /compact — with or without caller instructions — falls
+    // through to Durable's default compaction.
+    if (!this.stewardCompactionInFlight) return undefined;
     return { kind: "summary", summary: this.checkpointText(this.stewardCompactionInstructions ?? undefined) };
   }
 
@@ -462,11 +469,19 @@ export class BotWorker {
         const instructions = this.checkpointText(
           decision.compaction?.instructions ?? decision.checkpointGuidance ?? undefined,
         );
-        // Remember the steward's instructions: `beforeCompact` recognizes
-        // a steward compaction by this exact text (the last one issued).
+        // Mark the steward compaction in flight: `beforeCompact` supplies
+        // our checkpoint only while this flag is set (never for a manual
+        // /compact, with or without custom instructions).
         this.stewardCompactionInstructions = instructions;
-        const taskId = await conversation.compact(instructions, context);
-        const settled = await this.harness.waitForTask(taskId, context);
+        this.stewardCompactionInFlight = true;
+        let settled: SettledTask;
+        let taskId: string;
+        try {
+          taskId = await conversation.compact(instructions, context);
+          settled = await this.awaitCompactionTask(taskId, state, action, context);
+        } finally {
+          this.stewardCompactionInFlight = false;
+        }
         if (!compactionSettledCompleted(settled)) {
           // No compaction landed: release the claim, never complete
           // (epoch must not advance, no checkpoint episode written).
@@ -509,6 +524,38 @@ export class BotWorker {
           });
     this.operationState = null;
     return session;
+  }
+
+  /**
+   * Settle a compaction task while renewing the operation lease, so a
+   * long-running compaction (well past the claim lease) is never stolen
+   * by another worker: resume-claiming our own operation periodically
+   * extends `lease_expires_at` under the same owner token.
+   */
+  private async awaitCompactionTask(
+    taskId: string,
+    state: OperationState,
+    action: "compact" | "switch",
+    context: Context,
+  ): Promise<SettledTask> {
+    const leaseMs = this.operationLeaseMs ?? STEWARD_OPERATION_LEASE_MS;
+    const renewEveryMs = Math.max(10, Math.floor(leaseMs / 3));
+    const timer = setInterval(() => {
+      void this.bridge
+        .claimStewardOperation(this.sessionId, {
+          action,
+          operationId: state.operationId,
+          ownerToken: this.ownerToken,
+          leaseMs,
+        })
+        .catch(() => {});
+    }, renewEveryMs);
+    (timer as { unref?: () => void }).unref?.();
+    try {
+      return await this.harness.waitForTask(taskId, context);
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   private async evaluate(metrics: RunEndMetrics): Promise<StewardDecision> {
@@ -656,83 +703,70 @@ export class BotWorker {
   }
 }
 
-/** Registry tokens the production facet resolves (real Pi Roam tokens, or injected test tokens). */
-export interface WorkerFacetTokens {
-  sessionHarness: unknown;
-  harnessPlugins: unknown;
-  workerRuntime: unknown;
-  bridgeRegistry: unknown;
-}
-
-const FALLBACK_TOKENS: WorkerFacetTokens = {
-  sessionHarness: SessionHarness,
-  harnessPlugins: HarnessPlugins,
-  workerRuntime: WorkerRuntime,
-  bridgeRegistry: WorkbenchBridgeRegistry,
-};
-
 /**
- * Load the real registry tokens from the optional
- * `@earendil-works/pi-roam` peer (`/v1/worker/harness` + `/v1/worker`).
- * Returns `null` when the peer is not installed (headless Node tests);
- * the caller falls back to the local structural tokens. The peer is
- * never a runtime dependency: resolution is a dynamic import of a
- * variable specifier, so bundlers/type-checkers need no installed peer.
+ * The host-lifetime local object this facet serves (real chord:
+ * `contribute(host, name, register)` serves a `local(name, { version: 1,
+ * params: {}, members: {} })` whose factory is the registration).
+ * Its factory receives a `PartSelf` — the self that has `registry()`,
+ * `get()` and `contribute()` — NOT the facet setup's `FacetSelf`,
+ * which can only `contribute`.
  */
-async function loadRealWorkerTokens(): Promise<WorkerFacetTokens | null> {
-  try {
-    const harnessSpec = "@earendil-works/pi-roam/v1/worker/harness";
-    const workerSpec = "@earendil-works/pi-roam/v1/worker";
-    const harnessModule = (await import(/* @vite-ignore */ harnessSpec)) as Record<string, unknown>;
-    const workerModule = (await import(/* @vite-ignore */ workerSpec)) as Record<string, unknown>;
-    if (!harnessModule.SessionHarness || !harnessModule.HarnessPlugins) return null;
-    return {
-      sessionHarness: harnessModule.SessionHarness,
-      harnessPlugins: harnessModule.HarnessPlugins,
-      workerRuntime: (workerModule.WorkerRuntime as unknown) ?? FALLBACK_TOKENS.workerRuntime,
-      bridgeRegistry: FALLBACK_TOKENS.bridgeRegistry,
-    };
-  } catch {
-    return null;
-  }
-}
+export const BotSessionObject = Object.freeze({
+  kind: "local",
+  name: workbenchPlugin.id("bot-session-object"),
+  version: 1,
+});
 
-/** Test/production injection points for `setupWorkerFacet` (all optional). */
+/** Injection points for `setupWorkerFacet` (headless tests bypass the registries/contract). */
 export interface WorkerFacetDeps {
-  tokens?: WorkerFacetTokens;
+  /** An in-process bridge (tests); production builds a contract client instead. */
   bridge?: WorkbenchBridge;
   sessionId?: string;
   harness?: Harness;
   primaryConversationId?: string;
+  /** Chord-context supplier for contract calls; defaults to a fresh token per call. */
+  context?: () => Context;
 }
 
 /**
- * Wire the worker facet against the real Pi Roam registry surface:
- * read the open harness via `self.registry(SessionHarness)`, read this
- * session's id via `self.registry(WorkerRuntime).value.session`, read
- * the server bridge via the `WorkbenchBridgeRegistry` the server facet
- * contributes, then `self.contribute(HarnessPlugins, [extension])`.
- * Missing any piece (harness not open yet, no bridge, unknown session)
- * contributes nothing — the facet simply does not install.
+ * Synchronous facet wiring, exactly as real Pi Roam 1.11.0 / chord
+ * exposes it: `setup` serves the host-lifetime local object via
+ * `host.serve(...)`; the host runs its factory with a `PartSelf`
+ * (once the object is live — registries parked until usable), and the
+ * factory reads `SessionHarness` + `WorkerRuntime` via
+ * `self.registry(token).value`, gets the server bridge through
+ * `self.get(WorkbenchBridgeContract, { session })`, and synchronously
+ * `self.contribute(HarnessPlugins, [extension])`. No async work and no
+ * dynamic import precede the contribution, so `setup` never returns
+ * before the extension is installed. Registry/contract tokens are
+ * shared by name+version, so the local structural tokens ARE the real
+ * registries to a chord host (every plugin bundles its own copy).
+ * Missing harness/session contributes nothing (the object stays idle
+ * and is retried on its next attempt).
  */
-export async function setupWorkerFacet(self: FacetSelf, deps: WorkerFacetDeps = {}): Promise<void> {
-  const tokens = deps.tokens ?? (await loadRealWorkerTokens()) ?? FALLBACK_TOKENS;
-  const read = <T,>(token: unknown): T | undefined =>
-    typeof self.registry === "function" ? self.registry<T>(token).value : undefined;
-  const open = deps.harness ? { durable: deps.harness } : read<OpenHarness>(tokens.sessionHarness);
-  const bridge = deps.bridge ?? read<WorkbenchBridge>(tokens.bridgeRegistry);
-  const runtime = read<{ readonly session?: string }>(tokens.workerRuntime);
-  const sessionId = deps.sessionId ?? runtime?.session;
-  if (!open?.durable || !bridge || !sessionId) return;
-  const worker = new BotWorker({
-    sessionId,
-    bridge,
-    harness: open.durable,
-    ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
+export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): void {
+  host.serve(BotSessionObject, (_params: unknown, self: PartSelf) => {
+    const open = deps.harness ? { durable: deps.harness } : self.registry<OpenHarness>(SessionHarness).value;
+    const runtime = self.registry<{ readonly session?: string }>(WorkerRuntime).value;
+    const sessionId = deps.sessionId ?? runtime?.session;
+    if (!open?.durable || !sessionId) return {};
+    const bridge =
+      deps.bridge ??
+      createWorkbenchBridgeClient(
+        self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
+        () => deps.context?.() ?? {},
+      );
+    const worker = new BotWorker({
+      sessionId,
+      bridge,
+      harness: open.durable,
+      ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
+    });
+    self.contribute(HarnessPlugins, [worker.extension()]);
+    return {};
   });
-  self.contribute(tokens.harnessPlugins, [worker.extension()]);
 }
 
-export default defineFacet((_host, self) => {
-  void setupWorkerFacet(self);
+export default defineFacet((host, _self) => {
+  setupWorkerFacet(host);
 });

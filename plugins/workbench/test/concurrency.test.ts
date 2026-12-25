@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import type { HandoffInput } from "../../../packages/memory-core/src/index.ts";
 import type { WorkbenchBridge } from "../contract.ts";
@@ -383,6 +385,71 @@ describe("per-Bot serialization and idempotent completion (QA MF4)", () => {
       } finally {
         tmp.cleanup();
       }
+    }
+  });
+
+  it("migrates a legacy steward_operations schema (old CHECK, NULL lease) and takes over cleanly", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      tmp.server.store.registerBot({
+        botId: "planner",
+        name: "planner",
+        workspaceId: "ws-a",
+        sessionId: "sess-legacy",
+      });
+      // Craft the pre-lease schema exactly as the earlier commit wrote it:
+      // CHECK without 'executed', no lease/executed columns, and a legacy
+      // 'claimed' row whose lease (added later by ALTER) is NULL.
+      const legacyDb = new DatabaseSync(join(tmp.dataDir, "events.sqlite"));
+      legacyDb.exec(`
+CREATE TABLE bot_sessions (
+  bot_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, part INTEGER NOT NULL,
+  epoch INTEGER NOT NULL, state TEXT NOT NULL, compactions INTEGER NOT NULL DEFAULT 0,
+  base_tokens INTEGER NOT NULL DEFAULT 0, pending_rollover TEXT, updated_at INTEGER NOT NULL
+);
+CREATE TABLE steward_operations (
+  operation_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('compact', 'switch')),
+  state TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'completed')),
+  reason TEXT, expected_epoch INTEGER NOT NULL, expected_part INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, completed_at INTEGER
+);
+INSERT INTO bot_sessions VALUES ('planner', 'sess-legacy', 1, 1, 'normal', 0, 0, 'manual', 1000);
+INSERT INTO steward_operations VALUES ('op-legacy', 'planner', 'switch', 'claimed', 'manual', 1, 1, 1000, NULL);
+`);
+      legacyDb.close();
+
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 方案没经我确认之前，不要派 Agent 去改代码。\n");
+      const conversation = new FakeConversation("sess-legacy", TRANSCRIPT);
+      const worker = new BotWorker({
+        sessionId: "sess-legacy",
+        bridge: tmp.server,
+        harness: new FakeHarness(conversation),
+        handoffInput: handoffFor(1),
+      });
+      const decision = await tmp.server.evaluateSteward("sess-legacy", {
+        contextTokens: 10,
+        usableTokens: 1000,
+        currentGoal: "完成端口镜像方案",
+      });
+      assert.equal(decision.action, "switch");
+
+      // Opening the legacy DB (via the server memory) must rebuild the
+      // table with the widened CHECK; the NULL-lease claimed row is
+      // expired, so the claim takes over instead of deadlocking, and
+      // markStewardOperationExecuted no longer trips the old CHECK.
+      const session = await worker.executeDecision(decision);
+      assert.equal(conversation.resetCalls.length, 1, "legacy claimed row taken over and executed once");
+      assert.equal(session?.part, 2, "rollover completes: part 1 -> 2");
+      assert.equal((await tmp.server.botSession("sess-legacy")).pending_rollover, null);
+
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      const migrated = seed.getStewardOperation("op-legacy");
+      seed.close();
+      assert.equal(migrated?.state, "completed", "legacy row survives the rebuild and completes");
+      assert.ok(migrated?.executed_at != null, "executed marker persisted under the widened CHECK");
+    } finally {
+      tmp.cleanup();
     }
   });
 });

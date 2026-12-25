@@ -37,6 +37,7 @@ import {
   type MemoryBookmarkResult,
   type MemoryToolInput,
   type MemoryToolName,
+  WorkbenchBridgeContract,
   type MarkStewardOperationExecutedInput,
   type MemoryToolResult,
   type ReleaseStewardOperationInput,
@@ -45,12 +46,12 @@ import {
   type StewardOperationClaim,
   type StewardOperationClaimInput,
   type WorkbenchBridge,
+  type WorkbenchBridgeCallArgs,
 } from "./contract.ts";
 import {
   defineFacet,
-  WorkbenchBridgeRegistry,
   type Facet,
-  type FacetSelf,
+  type FacetHost,
   type SessionHost,
 } from "./host.ts";
 import { WorkbenchStore } from "./store.ts";
@@ -694,22 +695,65 @@ export class WorkbenchServer implements WorkbenchBridge {
 }
 
 /**
- * Publish the workbench bridge on the `WorkbenchBridgeRegistry` so the
- * worker facet (same plugin, session worker) can reach the server
- * facet in real Pi Roam. The bridge is a plain value contribution —
- * the server object Pi Roam instantiates per Pi; its constructor runs
- * startup recovery.
+ * The bridge implementation served on the contract: one method per
+ * `WorkbenchBridge` member, dispatching the wire args (`{ sessionId, … }`)
+ * to the server object (the sole writer). The factory runs per addressed
+ * session in real chord; the implementation is the same server either way.
  */
-export function serveWorkbenchBridge(self: FacetSelf, bridge: WorkbenchBridge): void {
-  self.contribute(WorkbenchBridgeRegistry, bridge);
+export function workbenchBridgeImplementation(
+  bridge: WorkbenchBridge,
+): Record<string, (args: WorkbenchBridgeCallArgs, context: object) => Promise<unknown>> {
+  return {
+    resolveBot: async (args) => bridge.resolveBot(args.sessionId),
+    botSession: async (args) => bridge.botSession(args.sessionId),
+    renderContext: async (args) => bridge.renderContext(args.sessionId),
+    memoryTool: async (args) =>
+      bridge.memoryTool(
+        args.sessionId,
+        args.tool as MemoryToolName,
+        args.input as MemoryToolInput,
+      ),
+    evaluateSteward: async (args) =>
+      bridge.evaluateSteward(args.sessionId, args.input as StewardInput),
+    claimStewardOperation: async (args) =>
+      bridge.claimStewardOperation(
+        args.sessionId,
+        args.input as StewardOperationClaimInput,
+      ),
+    markStewardOperationExecuted: async (args) =>
+      bridge.markStewardOperationExecuted(
+        args.sessionId,
+        args.input as MarkStewardOperationExecutedInput,
+      ),
+    releaseStewardOperation: async (args) =>
+      bridge.releaseStewardOperation(
+        args.sessionId,
+        args.input as ReleaseStewardOperationInput,
+      ),
+    completeCompaction: async (args) =>
+      bridge.completeCompaction(args.sessionId, args.input as CompleteCompactionInput),
+    completeRollover: async (args) =>
+      bridge.completeRollover(args.sessionId, args.input as CompleteRolloverInput),
+  };
 }
 
-/** The server facet (one per Pi): builds the server and serves its bridge. */
+/**
+ * Serve the workbench bridge contract on this server host
+ * (`host.serve(WorkbenchBridgeContract, factory)`), so worker facets in
+ * session processes reach it through contract references — the real
+ * cross-process path. The server object is the one Pi Roam instantiates
+ * per Pi; its constructor runs startup recovery.
+ */
+export function serveWorkbenchBridge(host: FacetHost, bridge: WorkbenchBridge): void {
+  host.serve(WorkbenchBridgeContract, () => workbenchBridgeImplementation(bridge));
+}
+
+/** The server facet (one per Pi): builds the server and serves its bridge contract. */
 export function createServerFacet(
   makeServer: () => WorkbenchBridge = () => new WorkbenchServer(),
 ): Facet {
-  return defineFacet((_host, self) => {
-    serveWorkbenchBridge(self, makeServer());
+  return defineFacet((host, _self) => {
+    serveWorkbenchBridge(host, makeServer());
   });
 }
 

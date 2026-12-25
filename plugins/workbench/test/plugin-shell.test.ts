@@ -4,9 +4,10 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { messages } from "../messages.ts";
 import { workbenchPlugin } from "../plugin.ts";
+import { WorkbenchBridgeContract } from "../contract.ts";
 import serverFacet, { createServerFacet } from "../server.ts";
 import workerFacet from "../worker.ts";
-import { FakeFacetSelf } from "./helpers.ts";
+import { FakeFacetHost, FakeFacetSelf } from "./helpers.ts";
 
 const pluginDir = fileURLToPath(new URL("../", import.meta.url));
 
@@ -40,13 +41,14 @@ describe("pi-roam 1.11.0 plugin shell", () => {
   it("server and worker facets are defineFacet setups; web.tsx is a JSX-free skeleton", () => {
     assert.equal(typeof serverFacet.setup, "function");
     assert.equal(typeof workerFacet.setup, "function");
-    // Server facet with an injected bridge factory contributes it on the
-    // bridge registry; the default factory (a real WorkbenchServer) is
-    // not invoked here since it would open the default data directory.
+    // Server facet with an injected bridge serves the bridge CONTRACT via
+    // host.serve (cross-process); the default factory (a real
+    // WorkbenchServer) is not invoked here since it would open the
+    // default data directory.
     const served = createServerFacet(() => ({}) as never);
-    const serverSelf = new FakeFacetSelf();
-    served.setup({ serve: () => {} }, serverSelf);
-    assert.equal(serverSelf.contributions.length, 1);
+    const serverHost = new FakeFacetHost();
+    served.setup(serverHost, new FakeFacetSelf());
+    assert.ok(serverHost.served.has(WorkbenchBridgeContract), "server facet must serve the bridge contract");
     // Worker facet against an empty registry world installs nothing.
     workerFacet.setup({ serve: () => {} }, new FakeFacetSelf());
     const web = readFileSync(`${pluginDir}web.tsx`, "utf8");

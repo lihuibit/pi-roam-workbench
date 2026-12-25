@@ -4,10 +4,12 @@ import { join } from "node:path";
 import { openMemory, type Memory } from "../../../packages/memory-core/src/index.ts";
 import type {
   Context,
+  ContractReference,
   ConversationKey,
   DurableConversation,
-  FacetSelf,
+  FacetHost,
   Harness,
+  PartSelf,
   MakeWorkspaceInput,
   Message,
   SessionAgent,
@@ -125,9 +127,13 @@ export class FakeConversation implements DurableConversation {
     this.active = messages.map((message) => ({ ...message }));
   }
 
+  /** Optional probe run inside `compact()` (e.g. capturing `beforeCompact` mid-flight). */
+  compactHook: ((instructions: string | undefined) => Promise<void>) | undefined;
+
   async compact(instructions: string | undefined, context: Context): Promise<TaskId> {
     this.compactCalls.push({ instructions, context });
     this.taskCounter += 1;
+    await this.compactHook?.(instructions);
     return `task-${this.taskCounter}`;
   }
 
@@ -170,13 +176,51 @@ export class FakeHarness implements Harness {
   }
 }
 
-/** A registry-token world for facet wiring: contributions are readable back via `registry(token).value`. */
-export class FakeFacetSelf implements FacetSelf {
+/** A facet host fake: captures served factories by type token for the test to activate. */
+export class FakeFacetHost implements FacetHost {
+  readonly served = new Map<unknown, (...args: any[]) => unknown>();
+
+  serve(type: unknown, factory: (...args: any[]) => unknown): void {
+    this.served.set(type, factory);
+  }
+
+  factoryFor(type: unknown): (...args: any[]) => unknown {
+    const factory = this.served.get(type);
+    if (!factory) throw new Error("No factory served for the requested type");
+    return factory;
+  }
+}
+
+type ContractImplementation = Record<string, (args: any, context: any) => Promise<unknown>>;
+
+/**
+ * A part/object self fake (real chord `Self`/`StoreSelf` subset):
+ * registry values by token, contract references dispatching to
+ * implementations registered by contract name, and recorded
+ * contributions. It also satisfies the facet-setup `FacetSelf`
+ * (contribute-only) structurally.
+ */
+export class FakeFacetSelf implements PartSelf {
   readonly contributions: Array<{ registry: unknown; value: unknown }> = [];
+  /** Contract implementations by contract name (the cross-process boundary in tests). */
+  readonly contractImplementations = new Map<string, ContractImplementation>();
   private readonly values = new Map<unknown, unknown>();
 
   registry<T>(token: unknown): { value: T | undefined } {
     return { value: this.values.get(token) as T | undefined };
+  }
+
+  get(type: unknown): ContractReference {
+    const name = (type as { name?: unknown })?.name;
+    const implementation = typeof name === "string" ? this.contractImplementations.get(name) : undefined;
+    if (!implementation) throw new Error(`No contract implementation registered for: ${String(name)}`);
+    return new Proxy({} as ContractReference, {
+      get: (_target, property: string | symbol) => {
+        const method = implementation[String(property)];
+        if (!method) throw new Error(`Contract has no method: ${String(property)}`);
+        return (args: unknown, context: unknown) => method(args, context);
+      },
+    });
   }
 
   contribute(registry: unknown, value: unknown): void {

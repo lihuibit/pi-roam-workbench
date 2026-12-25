@@ -206,3 +206,86 @@ export interface WorkbenchBridge {
   completeCompaction(sessionId: string, input: CompleteCompactionInput): Promise<BotSessionRecord>;
   completeRollover(sessionId: string, input: CompleteRolloverInput): Promise<BotSessionRecord>;
 }
+
+// ---------------------------------------------------------------------------
+// The formal cross-process contract (QA round 3). Server and worker run in
+// separate processes in Pi Roam, so the bridge cannot be a shared in-memory
+// value: it is a remote chord contract, served by the server facet
+// (`host.serve`) and called from the worker through a reference
+// (`self.get(contract, { session })`). Like real chord contracts it is
+// identified by kind + name + version (`lihui.workbench.bridge`, v1 — the
+// plugin maker's `remote("bridge", …)` spelling), addressed by its
+// `session` param, and hosted on the server host. Every method takes one
+// args object carrying `sessionId` plus the bridge input, and the chord
+// context as the second argument; results are JSON values.
+// ---------------------------------------------------------------------------
+
+/** The bridge contract's method names, in interface order. */
+export const WORKBENCH_BRIDGE_METHODS = [
+  "resolveBot",
+  "botSession",
+  "renderContext",
+  "memoryTool",
+  "evaluateSteward",
+  "claimStewardOperation",
+  "markStewardOperationExecuted",
+  "releaseStewardOperation",
+  "completeCompaction",
+  "completeRollover",
+] as const;
+
+export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
+
+/** The remote bridge contract token (real chord: `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: Server(), methods… })`). */
+export interface WorkbenchBridgeContractShape {
+  readonly kind: "remote";
+  readonly name: "lihui.workbench.bridge";
+  readonly version: 1;
+  /** The addressed object is keyed by the Bot's Pi Roam session. */
+  readonly params: { readonly session: string };
+  /** The contract lives on the server host (one per Pi). */
+  readonly hostAddress: "server";
+}
+
+export const WorkbenchBridgeContract: WorkbenchBridgeContractShape = Object.freeze({
+  kind: "remote",
+  name: "lihui.workbench.bridge",
+  version: 1,
+  params: { session: "sessionId" },
+  hostAddress: "server",
+});
+
+/** One bridge call's wire args: the scoped `sessionId` plus the method input fields. */
+export type WorkbenchBridgeCallArgs = { sessionId: string; [field: string]: unknown };
+
+/** A contract reference's call shape for the bridge (see `ContractReference` in host.ts). */
+export type WorkbenchBridgeReference = Record<
+  WorkbenchBridgeMethodName,
+  (args: WorkbenchBridgeCallArgs, context: object) => Promise<unknown>
+>;
+
+/**
+ * Build a `WorkbenchBridge` client over a contract reference: each bridge
+ * method becomes one remote call `reference.<method>({ sessionId, …input }, context())`,
+ * across the process boundary in production, in-process in tests.
+ */
+export function createWorkbenchBridgeClient(
+  reference: WorkbenchBridgeReference,
+  context: () => object,
+): WorkbenchBridge {
+  const call = async <T,>(method: WorkbenchBridgeMethodName, args: WorkbenchBridgeCallArgs): Promise<T> =>
+    (await reference[method](args, context())) as T;
+  return {
+    resolveBot: (sessionId) => call("resolveBot", { sessionId }),
+    botSession: (sessionId) => call("botSession", { sessionId }),
+    renderContext: (sessionId) => call("renderContext", { sessionId }),
+    memoryTool: (sessionId, tool, input) => call("memoryTool", { sessionId, tool, input }),
+    evaluateSteward: (sessionId, input) => call("evaluateSteward", { sessionId, input }),
+    claimStewardOperation: (sessionId, input) => call("claimStewardOperation", { sessionId, input }),
+    markStewardOperationExecuted: (sessionId, input) =>
+      call("markStewardOperationExecuted", { sessionId, input }),
+    releaseStewardOperation: (sessionId, input) => call("releaseStewardOperation", { sessionId, input }),
+    completeCompaction: (sessionId, input) => call("completeCompaction", { sessionId, input }),
+    completeRollover: (sessionId, input) => call("completeRollover", { sessionId, input }),
+  };
+}

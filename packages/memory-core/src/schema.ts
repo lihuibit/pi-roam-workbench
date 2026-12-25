@@ -150,7 +150,14 @@ function migrateBotSessionsColumns(db: DatabaseSync): void {
   }
 }
 
-/** PR-4 QA round 2: existing steward_operations gain lease/executed columns via ALTER. */
+/**
+ * PR-4 QA round 2: existing steward_operations gain lease/executed columns
+ * via ALTER. QA round 3: ALTER cannot widen the table-level CHECK written
+ * by earlier schemas (`state IN ('pending','claimed','completed')`), so
+ * when the stored CREATE lacks `'executed'` the table is rebuilt
+ * transactionally (new table with the widened CHECK, rows copied over,
+ * old dropped, index recreated) — preserving every existing row.
+ */
 function migrateStewardOperationColumns(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(steward_operations)").all() as Array<{
     name: string;
@@ -160,6 +167,36 @@ function migrateStewardOperationColumns(db: DatabaseSync): void {
       db.exec(`ALTER TABLE steward_operations ADD COLUMN ${column} ${column === "owner_token" ? "TEXT" : "INTEGER"}`);
     }
   }
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'steward_operations'")
+    .get() as Record<string, unknown> | undefined;
+  const sql = row && typeof row.sql === "string" ? row.sql : "";
+  if (sql.length === 0 || sql.includes("'executed'")) return;
+  inTransaction(db, () => {
+    db.exec(`
+CREATE TABLE steward_operations_new (
+  operation_id    TEXT PRIMARY KEY,
+  bot_id          TEXT NOT NULL,
+  action          TEXT NOT NULL CHECK (action IN ('compact', 'switch')),
+  state           TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'executed', 'completed')),
+  reason          TEXT,
+  expected_epoch  INTEGER NOT NULL,
+  expected_part   INTEGER NOT NULL,
+  owner_token     TEXT,
+  lease_expires_at INTEGER,
+  executed_at     INTEGER,
+  created_at      INTEGER NOT NULL,
+  completed_at    INTEGER
+);
+INSERT INTO steward_operations_new
+  (operation_id, bot_id, action, state, reason, expected_epoch, expected_part, owner_token, lease_expires_at, executed_at, created_at, completed_at)
+SELECT operation_id, bot_id, action, state, reason, expected_epoch, expected_part, owner_token, lease_expires_at, executed_at, created_at, completed_at
+FROM steward_operations;
+DROP TABLE steward_operations;
+ALTER TABLE steward_operations_new RENAME TO steward_operations;
+CREATE INDEX IF NOT EXISTS steward_operations_bot ON steward_operations (bot_id, created_at);
+`);
+  });
 }
 
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -208,8 +245,12 @@ export interface BotSessionRecord {
 export type StewardOperationAction = "compact" | "switch";
 export type StewardOperationState = "pending" | "claimed" | "executed" | "completed";
 
-/** Default steward-operation lease: a restarted worker may take over after this. */
-export const STEWARD_OPERATION_LEASE_MS = 30_000;
+/**
+ * Default steward-operation lease: a restarted worker may take over after
+ * this. Generous (5 min) so a long compaction is never stolen mid-flight;
+ * the worker also renews while awaiting a compaction task.
+ */
+export const STEWARD_OPERATION_LEASE_MS = 300_000;
 
 export interface StewardOperationRecord {
   operation_id: string;
@@ -633,7 +674,10 @@ function leaseExpiry(input: ClaimStewardOperationInput, now: number): number {
 }
 
 function leaseExpired(operation: StewardOperationRecord, now: number): boolean {
-  return operation.lease_expires_at != null && operation.lease_expires_at <= now;
+  // Legacy rows written before leases existed have lease_expires_at NULL:
+  // a claimed/executed row with no lease is always take-overable, never a
+  // permanent deadlock.
+  return operation.lease_expires_at == null || operation.lease_expires_at <= now;
 }
 
 /** Take (or renew) the lease on an in-flight operation in an implicit transaction step. */

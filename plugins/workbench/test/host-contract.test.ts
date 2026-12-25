@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { WorkbenchBridge } from "../contract.ts";
+import {
+  WorkbenchBridgeContract,
+  WORKBENCH_BRIDGE_METHODS,
+  type WorkbenchBridge,
+} from "../contract.ts";
 import {
   CompactionTask,
   GenerationTask,
+  HarnessPlugins,
+  SessionHarness,
+  WorkerRuntime,
   defineExtension,
   defineTool,
   hook,
@@ -78,6 +85,37 @@ describe("pi-durable contract alignment", () => {
     assert.equal(defineExtension(extension), extension);
   });
 
+  it("registry + bridge contract tokens carry the real chord names/versions (shared by name across processes)", () => {
+    assert.deepEqual(
+      { kind: SessionHarness.kind, name: SessionHarness.name, version: SessionHarness.version },
+      { kind: "registry", name: "pi.harness.session", version: 1 },
+    );
+    assert.deepEqual(
+      { kind: HarnessPlugins.kind, name: HarnessPlugins.name, version: HarnessPlugins.version },
+      { kind: "registry", name: "pi.harness.plugins", version: 1 },
+    );
+    assert.deepEqual(
+      { kind: WorkerRuntime.kind, name: WorkerRuntime.name, version: WorkerRuntime.version },
+      { kind: "registry", name: "pi.worker-runtime", version: 1 },
+    );
+    assert.equal(WorkbenchBridgeContract.kind, "remote");
+    assert.equal(WorkbenchBridgeContract.name, "lihui.workbench.bridge");
+    assert.equal(WorkbenchBridgeContract.version, 1);
+    assert.equal(WorkbenchBridgeContract.hostAddress, "server");
+    assert.deepEqual([...WORKBENCH_BRIDGE_METHODS], [
+      "resolveBot",
+      "botSession",
+      "renderContext",
+      "memoryTool",
+      "evaluateSteward",
+      "claimStewardOperation",
+      "markStewardOperationExecuted",
+      "releaseStewardOperation",
+      "completeCompaction",
+      "completeRollover",
+    ]);
+  });
+
   it("setCompaction input is exactly { conversation, compaction }", () => {
     const input: SetCompactionInput = { conversation: SESSION, compaction: { enabled: false } };
     assert.deepEqual(Object.keys(input).sort(), ["compaction", "conversation"]);
@@ -106,7 +144,7 @@ describe("pi-durable contract alignment", () => {
     );
   });
 
-  it("beforeRequest returns { messages } (never a bare array) and beforeCompact returns a summary decision", async () => {
+  it("beforeRequest returns { messages } (never a bare array); beforeCompact declines outside a steward compaction", async () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -134,10 +172,11 @@ describe("pi-durable contract alignment", () => {
         context: object,
       ) => Promise<{ kind: string; summary?: string }>;
     };
-    const compactResult = await comp.beforeCompact({}, API, {});
-    assert.deepEqual(Object.keys(compactResult).sort(), ["kind", "summary"]);
-    assert.equal(compactResult.kind, "summary");
-    assert.match(compactResult.summary ?? "", /Current goal: 目标/);
+    // No steward compaction in flight on this worker: beforeCompact must
+    // decline (undefined) so Durable's default compaction applies. The
+    // summary-decision shape is asserted mid-flight in steward.test.ts.
+    assert.equal(await comp.beforeCompact({}, API, {}), undefined);
+    assert.equal(await comp.beforeCompact({ instructions: "manual大纲" }, API, {}), undefined);
 
     // onRunEnd is a non-blocking observer: returns void synchronously.
     assert.equal(gen.onRunEnd({ kind: "answered", taskId: "t-1" }, API, {}), undefined);
