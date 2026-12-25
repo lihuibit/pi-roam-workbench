@@ -880,6 +880,75 @@ describe("bot-to-agent delegation (PR-5)", () => {
     assert.equal(madeArgs.length, 1, "the unbound make never reached makeWorkspace");
   });
 
+  it("placedLocationFn receives the root Ctx (with .get), never a bare chord Context (PR-6 QA fix)", async () => {
+    // Real `placedLocation` calls `ctx.get(MachineKeeper, {})`: passing a
+    // plain chord Context made it throw on `.get` and silently skip path
+    // normalization (raw folder bound). The adapter must now hand the
+    // helper the runtime root scope's Ctx.
+    const madeArgs: Array<Record<string, unknown>> = [];
+    const things = {
+      pi: async () => "pi-ws",
+      makeWorkspace: async (args: Record<string, unknown>) => {
+        madeArgs.push(args);
+        return { workspace: `made-${madeArgs.length}` };
+      },
+    };
+    const root = {
+      get: async () => {
+        throw new Error("unexpected get");
+      },
+    };
+    const placedCalls: Array<{ parent: string; folder: string; ctx: unknown }> = [];
+    // Mimics the real helper: requires a Ctx with .get, normalizes the folder spelling.
+    const placedLocationFn = async (
+      parent: string,
+      location: { machine: string; folder: string },
+      ctx: unknown,
+    ) => {
+      placedCalls.push({ parent, folder: location.folder, ctx });
+      const get = (ctx as { get?: unknown } | null)?.get;
+      if (typeof get !== "function") throw new TypeError("ctx.get is not a function");
+      return { machine: location.machine, folder: location.folder.replace(/\/+$/, "") + "/" };
+    };
+    const host = createPiRoamSessionHost({
+      things: things as never,
+      runtime: { host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(root) } },
+      sessionControlContract: { name: "pi.sessions.control" },
+      sessionWorkspaceKind: { name: "pi.sessions.session" },
+      workspaceContract: { name: "pi.things.workspace" },
+      context: () => ({}),
+      machineId: "machine-1",
+      placedLocationFn,
+    });
+
+    const made = await host.makeWorkspace({ name: "placed-ok", model: null, location: "/proj", shared: false });
+    assert.equal(made.sessionId, "made-1");
+    assert.equal(placedCalls.length, 1, "placedLocationFn ran (no catch fallback)");
+    assert.equal(placedCalls[0]?.parent, "pi-ws");
+    assert.equal(typeof (placedCalls[0]?.ctx as { get?: unknown })?.get, "function");
+    const location = (madeArgs[0]?.["input"] as { location?: { location?: { folder?: string } } })?.location?.location;
+    assert.equal(location?.folder, "/proj/", "normalized folder spelling applied");
+
+    // A placement refusal still falls back to binding the raw folder.
+    const refusing = createPiRoamSessionHost({
+      things: things as never,
+      runtime: { host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(root) } },
+      sessionControlContract: { name: "pi.sessions.control" },
+      sessionWorkspaceKind: { name: "pi.sessions.session" },
+      workspaceContract: { name: "pi.things.workspace" },
+      context: () => ({}),
+      machineId: "machine-1",
+      placedLocationFn: async () => {
+        throw new Error("folder missing on machine");
+      },
+    });
+    const fallback = await refusing.makeWorkspace({ name: "placed-fallback", model: null, location: "/proj", shared: false });
+    assert.equal(fallback.sessionId, "made-2");
+    const fallbackLocation = (madeArgs[1]?.["input"] as { location?: { location?: { folder?: string } } })?.location
+      ?.location;
+    assert.equal(fallbackLocation?.folder, "/proj", "refused placement binds the raw folder");
+  });
+
   it("MF-B1: idle sweeps inside startup grace stay running; a later answer completes + delivers once", async () => {
     const tmp = createTempWorkbench({ delegationStartupGraceMs: 60_000 });
     try {

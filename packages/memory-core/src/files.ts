@@ -313,6 +313,41 @@ export class MemoryFiles {
     return { content: budgeted.content, truncated: budgeted.truncated, historyPath, anchorValidation };
   }
 
+  /**
+   * One historical cognition version's verbatim content, by the file
+   * name `listCognitionHistory` returned. The name must be a plain
+   * `.md` basename already present in `cognition.history/` — paths,
+   * traversals, and unknown names are refused, so a caller (the
+   * workbench UI bridge) can never read outside the history dir.
+   */
+  readCognitionHistoryEntry(name: string): string {
+    const listed = this.listCognitionHistory();
+    if (
+      typeof name !== "string" ||
+      name.length === 0 ||
+      name !== name.split(/[\\/]/).pop() ||
+      name.includes("..") ||
+      !listed.includes(name)
+    ) {
+      throw new Error(`Unknown cognition history version: ${String(name)}`);
+    }
+    return readFileSync(join(this.historyDir, name), "utf8");
+  }
+
+  /**
+   * One-click rollback to a historical version: the replaced current
+   * `cognition.md` is first snapshotted into `cognition.history/`
+   * (history still capped at the newest 5), then the target version
+   * becomes current — exactly `rewriteCognition` semantics, so no
+   * epoch is bumped here: the running epoch keeps its cached snapshot
+   * and sees the change only as a delta tail, refreshing wholesale at
+   * the next epoch boundary (Memory RFC).
+   */
+  rollbackCognition(name: string): CognitionRewriteResult {
+    const target = this.readCognitionHistoryEntry(name);
+    return this.rewriteCognition(target);
+  }
+
   private pruneHistory(): void {
     const files = this.listCognitionHistory();
     const extra = files.length - MAX_COGNITION_HISTORY;

@@ -348,6 +348,21 @@ export class Memory {
     return this.files.listCognitionHistory();
   }
 
+  /** Verbatim content of one `cognition.history/` version (name from `listCognitionHistory`). */
+  readCognitionHistoryEntry(name: string): string {
+    return this.files.readCognitionHistoryEntry(name);
+  }
+
+  /**
+   * Roll `cognition.md` back to a historical version: the replaced
+   * current file is snapshotted into history first (newest 5 kept).
+   * No epoch bump — the change surfaces as a delta tail this epoch
+   * and as the snapshot from the next epoch on.
+   */
+  rollbackCognition(name: string): CognitionRewriteResult {
+    return this.files.rollbackCognition(name);
+  }
+
   validateCognitionAnchors(text = this.readCognition()): AnchorValidation {
     return validateAnchors(this.db, text, {
       botId: this.botId,

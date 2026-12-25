@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { openMemory, type Memory } from "../../../packages/memory-core/src/index.ts";
 import type {
   Context,
@@ -418,4 +419,58 @@ export function writeBotFile(dataDir: string, botId: string, file: string, conte
  */
 export function openSeedMemory(dataDir: string, botId: string, workspaceId: string): Memory {
   return openMemory({ botId, workspaceId, root: dataDir });
+}
+
+// ---------------------------------------------------------------------------
+// Real-peer locators (peer-only tests): find the installed
+// `@earendil-works/pi-roam` package root and its sibling chord install by
+// walking up from the resolved `/v1` entry, the same way test processes
+// locate the host packages. Returns null when the peer is absent.
+// ---------------------------------------------------------------------------
+
+export interface LocatedPeer {
+  /** The pi-roam package root (its package.json directory, realpath). */
+  piRoot: string;
+  /** The chord package root beside it, when found. */
+  chordRoot: string | null;
+  /** chord `dist/index.js` as a file URL. */
+  chordIndexUrl: string | null;
+  /** chord `dist/node/plugins/index.js` as a file URL. */
+  chordPluginsUrl: string | null;
+}
+
+export function locatePeer(): LocatedPeer | null {
+  try {
+    const specifier = "@earendil-works/pi-roam/v1";
+    const resolved = import.meta.resolve(specifier);
+    const entry = realpathSync(fileURLToPath(resolved));
+    let dir = dirname(entry);
+    let piRoot: string | null = null;
+    for (let depth = 0; depth < 10 && piRoot === null; depth++) {
+      const pkg = join(dir, "package.json");
+      if (existsSync(pkg)) {
+        try {
+          const parsed = JSON.parse(readFileSync(pkg, "utf8")) as { name?: unknown };
+          if (parsed.name === "@earendil-works/pi-roam") piRoot = dir;
+        } catch {
+          // keep walking
+        }
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (piRoot === null) return null;
+    const chordRoot = join(dirname(piRoot), "chord");
+    const chordIndex = join(chordRoot, "dist", "index.js");
+    const chordPlugins = join(chordRoot, "dist", "node", "plugins", "index.js");
+    return {
+      piRoot,
+      chordRoot: existsSync(chordIndex) ? chordRoot : null,
+      chordIndexUrl: existsSync(chordIndex) ? pathToFileURL(chordIndex).href : null,
+      chordPluginsUrl: existsSync(chordPlugins) ? pathToFileURL(chordPlugins).href : null,
+    };
+  } catch {
+    return null;
+  }
 }

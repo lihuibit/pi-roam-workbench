@@ -1,8 +1,10 @@
 // The real Pi Roam 1.11.0 `SessionHost` adapter for the production
 // server facet. Built from the peer's server/sessions modules
-// (`@earendil-works/pi-roam/v1/server` + `/v1/sessions`, loaded by
-// variable-specifier dynamic import — the peer stays OPTIONAL with
-// zero runtime dependencies, exactly like `contract.ts`):
+// (`@earendil-works/pi-roam/v1/server` + `/v1/sessions`, statically
+// imported — the only shape `buildFacet` admits, since a facet
+// declares synchronously with no top-level await; the peer stays
+// OPTIONAL with zero runtime dependencies via the standalone stub
+// marker in `contract.ts`, exactly like `contract.ts` itself):
 //
 // - `makeWorkspace` is the peer's trusted-server helper
 //   `makeWorkspace(things, SessionWorkspace, { workspace, name,
@@ -27,7 +29,11 @@
 // Every peer-shaped piece is injectable via deps, so tests drive the
 // adapter with real-shaped fakes and no chord host of its own.
 
-import { piRoamPeer, resolveBridgeContext } from "./contract.ts";
+import * as piRoamEnvironmentsModule from "@earendil-works/pi-roam/v1/environments";
+import * as piRoamServerModule from "@earendil-works/pi-roam/v1/server";
+import * as piRoamServerEnvironmentsModule from "@earendil-works/pi-roam/v1/server/environments";
+import * as piRoamSessionsModule from "@earendil-works/pi-roam/v1/sessions";
+import { piRoamPeer, realPeerModule, resolveBridgeContext } from "./contract.ts";
 import {
   createRegistryToken,
   type ContractReference,
@@ -58,43 +64,38 @@ export interface PiRoamSessionsPeerModules {
   ROOT_MAIN?: unknown;
 }
 
-async function loadPeerModule(
-  specifier: string,
+function loadPeerModule(
+  namespace: unknown,
   required: string[],
-): Promise<Record<string, unknown> | null> {
-  try {
-    const loaded = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
-    if (required.some((key) => loaded[key] === undefined)) return null;
-    return loaded;
-  } catch {
-    return null;
-  }
+): Record<string, unknown> | null {
+  const loaded = realPeerModule(namespace);
+  if (loaded === null) return null;
+  if (required.some((key) => loaded[key] === undefined)) return null;
+  return loaded;
 }
 
 /** `@earendil-works/pi-roam/v1/server` when installed; `null` headlessly. */
-export const piRoamServerPeer: PiRoamServerPeerModules | null = (await loadPeerModule(
-  "@earendil-works/pi-roam/v1/server",
+export const piRoamServerPeer: PiRoamServerPeerModules | null = loadPeerModule(
+  piRoamServerModule,
   ["ServerRuntime", "Things"],
-)) as PiRoamServerPeerModules | null;
+) as PiRoamServerPeerModules | null;
 
 /** `@earendil-works/pi-roam/v1/sessions` when installed; `null` headlessly. */
-export const piRoamSessionsPeer: PiRoamSessionsPeerModules | null = (await loadPeerModule(
-  "@earendil-works/pi-roam/v1/sessions",
+export const piRoamSessionsPeer: PiRoamSessionsPeerModules | null = loadPeerModule(
+  piRoamSessionsModule,
   ["SessionControl", "SessionWorkspace"],
-)) as PiRoamSessionsPeerModules | null;
+) as PiRoamSessionsPeerModules | null;
 
 /** `@earendil-works/pi-roam/v1/environments` when installed; `null` headlessly. */
-export const piRoamEnvironmentsPeer: PiRoamEnvironmentsPeerModules | null = (await loadPeerModule(
-  "@earendil-works/pi-roam/v1/environments",
+export const piRoamEnvironmentsPeer: PiRoamEnvironmentsPeerModules | null = loadPeerModule(
+  piRoamEnvironmentsModule,
   [],
-)) as PiRoamEnvironmentsPeerModules | null;
+) as PiRoamEnvironmentsPeerModules | null;
 
 /** The peer `placedLocation` helper (`/v1/server/environments`), when present. */
-const piRoamPlacedLocation: unknown = (
-  (await loadPeerModule("@earendil-works/pi-roam/v1/server/environments", ["placedLocation"])) as {
-    placedLocation?: unknown;
-  } | null
-)?.placedLocation;
+const piRoamPlacedLocation: unknown = loadPeerModule(piRoamServerEnvironmentsModule, [
+  "placedLocation",
+])?.placedLocation;
 
 /**
  * The `ServerRuntime` registry token (`pi.server-runtime` v1): the
@@ -336,9 +337,18 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
         let placed = { machine, folder: input.location };
         if (placedLocationFn) {
           try {
-            placed = (await placedLocationFn(pi, placed, ctx())) ?? placed;
+            // Real `placedLocation(workspace, location, ctx)` takes a
+            // chord `Ctx` (it calls `ctx.get(MachineKeeper, {})`), NOT a
+            // bare `Context`: passing `ctx()` here made every real call
+            // throw on `.get` and silently fall back to the raw folder.
+            // Run the placement inside the runtime root scope so the
+            // helper receives that scope's Ctx, exactly as server code
+            // with only a `ctx` does.
+            placed =
+              (await rootFn(async (root) => placedLocationFn(pi, placed, root))) ?? placed;
           } catch {
-            // Unplaced folder: the make commit still binds the raw folder.
+            // No root scope reachable, or placement refused: the make
+            // commit still binds the raw folder on the local machine.
           }
         }
         sessionInput.location = { kind: "folder", location: placed };
