@@ -41,8 +41,10 @@ import { randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
   createWorkbenchBridgeClient,
+  isChordContext,
   MEMORY_TOOL_NAMES,
   piRoamPeer,
+  resolveBridgeContext,
   WorkbenchBridgeContract,
   type MemoryToolInput,
   type MemoryToolName,
@@ -145,6 +147,13 @@ export interface BotWorkerOptions {
   clock?: (() => number) | undefined;
   /** Ambient context token for idle-boundary calls made outside a hook. */
   context?: Context | undefined;
+  /**
+   * Shared holder for the active hook/tool chord context: hooks and tool
+   * executions record their `context` here so bridge remote calls forward
+   * it (falling back to the peer's `BACKGROUND_CONTEXT` — real chord
+   * rejects plain `{}` contexts). Wired by `setupWorkerFacet`.
+   */
+  bridgeContextHolder?: { current: unknown } | undefined;
 }
 
 interface OperationState {
@@ -169,6 +178,7 @@ export class BotWorker {
   private readonly handoffInput: (() => HandoffInput) | undefined;
   private readonly clock: (() => number) | undefined;
   private readonly ambientContext: Context;
+  private readonly bridgeContextHolder: { current: unknown } | undefined;
   private readonly ownerToken: string;
   private readonly operationLeaseMs: number | undefined;
   private readonly primaryConversationIdOption: string | undefined;
@@ -198,6 +208,7 @@ export class BotWorker {
     this.handoffInput = options.handoffInput;
     this.clock = options.clock;
     this.ambientContext = options.context ?? {};
+    this.bridgeContextHolder = options.bridgeContextHolder;
     this.ownerToken = options.ownerToken ?? randomUUID();
     this.operationLeaseMs = options.operationLeaseMs;
     this.primaryConversationIdOption = options.primaryConversationId;
@@ -206,6 +217,11 @@ export class BotWorker {
   /** Resolves when every queued steward operation has settled. */
   whenIdle(): Promise<void> {
     return this.queue;
+  }
+
+  /** Forward this hook/tool call's chord context to the bridge client supplier. */
+  private noteBridgeContext(context: Context): void {
+    if (this.bridgeContextHolder) this.bridgeContextHolder.current = context;
   }
 
   /** The durable extension this worker contributes to `HarnessPlugins`. */
@@ -239,6 +255,7 @@ export class BotWorker {
         description: TOOL_DESCRIPTIONS[name],
         parameters: { type: "object", additionalProperties: true },
         execute: async (args, api, context) => {
+          this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
             return {
               isError: true,
@@ -271,6 +288,7 @@ export class BotWorker {
     api: HookApi,
     context: Context,
   ): Promise<{ messages: Message[] } | undefined> {
+    this.noteBridgeContext(context);
     if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
     let rendered;
     try {
@@ -342,6 +360,7 @@ export class BotWorker {
     api: HookApi,
     context: Context,
   ): Promise<BeforeCompactResult | undefined> {
+    this.noteBridgeContext(context);
     if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
     try {
       await this.bridge.resolveBot(this.sessionId);
@@ -363,6 +382,7 @@ export class BotWorker {
    * `runEndAllowsStewardEvaluation`.
    */
   onRunEnd(end: RunEnd, api: RunEndApi, context: Context): void {
+    this.noteBridgeContext(context);
     void this.enqueue(() => this.handleRunEnd(end, api, context)).catch(() => {});
   }
 
@@ -746,7 +766,11 @@ export interface WorkerFacetDeps {
   sessionId?: string;
   harness?: Harness;
   primaryConversationId?: string;
-  /** Chord-context supplier for contract calls; defaults to a fresh token per call. */
+  /**
+   * Chord-context supplier for contract calls made outside a hook/tool.
+   * Hook/tool contexts are forwarded when valid; otherwise the peer's
+   * `BACKGROUND_CONTEXT` is used (never a bare `{}` with the real peer).
+   */
   context?: () => Context;
 }
 
@@ -772,15 +796,25 @@ export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): v
     const runtime = self.registry<{ readonly session?: string }>(WorkerRuntime).value;
     const sessionId = deps.sessionId ?? runtime?.session;
     if (!open?.durable || !sessionId) return {};
+    // Bridge remote calls forward the active hook/tool context when it is
+    // a valid chord context, else the explicit supplier's, else the
+    // peer's BACKGROUND_CONTEXT — real chord rejects a plain `{}`.
+    const bridgeContextHolder: { current: unknown } = { current: undefined };
     const bridge =
       deps.bridge ??
       createWorkbenchBridgeClient(
         self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
-        () => deps.context?.() ?? {},
+        () =>
+          resolveBridgeContext(
+            isChordContext(bridgeContextHolder.current)
+              ? bridgeContextHolder.current
+              : deps.context?.(),
+          ),
       );
     const worker = new BotWorker({
       sessionId,
       bridge,
+      bridgeContextHolder,
       harness: open.durable,
       ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
     });

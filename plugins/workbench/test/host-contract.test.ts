@@ -24,7 +24,10 @@ import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  backgroundContext,
+  isChordContext,
   piRoamPeer,
+  resolveBridgeContext,
   type WorkbenchBridgeContractShape,
 } from "../contract.ts";
 import { createServerFacet } from "../server.ts";
@@ -33,9 +36,17 @@ import {
   BotWorker,
   compactionSettledCompleted,
   runEndAllowsStewardEvaluation,
+  setupWorkerFacet,
 } from "../worker.ts";
 import workerFacet from "../worker.ts";
-import { FakeConversation, FakeFacetHost, FakeHarness } from "./helpers.ts";
+import {
+  createTempWorkbench,
+  FakeConversation,
+  FakeFacetHost,
+  FakeHarness,
+  openSeedMemory,
+  writeBotFile,
+} from "./helpers.ts";
 
 /**
  * Structural alignment with the real Pi Roam 1.11.0 /
@@ -313,7 +324,7 @@ describe("declared contracts (real chord declaration, fallback when peer absent)
 });
 
 /** Locate real chord's facet/contract modules next to the installed peer, if any. */
-function locateRealChord(): { facetUrl: string; contractUrl: string } | null {
+function locateRealChord(): { facetUrl: string; contractUrl: string; indexUrl: string } | null {
   try {
     // pi-roam's ./v1 export is ESM-only, so resolve via import.meta.resolve
     // (CJS require.resolve fails with ERR_PACKAGE_PATH_NOT_EXPORTED).
@@ -334,8 +345,13 @@ function locateRealChord(): { facetUrl: string; contractUrl: string } | null {
     for (const chordRoot of candidates) {
       const facetPath = join(chordRoot, "dist", "host", "facet.js");
       const contractPath = join(chordRoot, "dist", "contracts", "contract.js");
-      if (existsSync(facetPath) && existsSync(contractPath)) {
-        return { facetUrl: pathToFileURL(facetPath).href, contractUrl: pathToFileURL(contractPath).href };
+      const indexPath = join(chordRoot, "dist", "index.js");
+      if (existsSync(facetPath) && existsSync(contractPath) && existsSync(indexPath)) {
+        return {
+          facetUrl: pathToFileURL(facetPath).href,
+          contractUrl: pathToFileURL(contractPath).href,
+          indexUrl: pathToFileURL(indexPath).href,
+        };
       }
     }
     return null;
@@ -381,6 +397,192 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       assert.equal(workerUp.served.length >= 1, true);
       for (const entry of workerUp.served) {
         if (entry.contract) contractData(entry.contract);
+      }
+    },
+  );
+
+  it(
+    "bridge context resolution uses the peer BACKGROUND_CONTEXT, never bare {}",
+    { skip: realChord === null || piRoamPeer === null },
+    () => {
+    assert.ok(piRoamPeer);
+    const peerBackground = (piRoamPeer as { BACKGROUND_CONTEXT?: unknown }).BACKGROUND_CONTEXT;
+    assert.equal(isChordContext(peerBackground), true);
+    assert.equal(backgroundContext, peerBackground);
+    assert.equal(resolveBridgeContext({}), peerBackground);
+    assert.equal(resolveBridgeContext(peerBackground), peerBackground);
+    assert.equal(isChordContext({}), false);
+    assert.equal(isChordContext(undefined), false);
+  });
+
+  it(
+    "two real chord hosts linked: beforeRequest, memory_search and onRunEnd rollover cross the link",
+    { skip: realChord === null || piRoamPeer === null, timeout: 30_000 },
+    async () => {
+      const chord = (await import(realChord!.indexUrl)) as {
+        createHost(options: Record<string, unknown>): {
+          load(facets: unknown[], context: unknown): Promise<{ failed: Array<{ plugin: string; error?: { message?: string } }> }>;
+          get(type: unknown, params: unknown, context: unknown): Promise<unknown>;
+          registry(token: unknown, context: unknown): Promise<{ value: unknown }>;
+          accept(link: unknown, options: unknown, context: unknown): void;
+          connect(link: unknown, options: unknown, context: unknown): void;
+          close(): Promise<void>;
+        };
+        memoryLinkPair(): [unknown, unknown];
+        defineFacet(setup: (host: { serve(type: unknown, impl: unknown): void }, self: unknown) => void): {
+          setup: (host: never, self: never) => void;
+        };
+      };
+      const peer = piRoamPeer as unknown as {
+        Server(): unknown;
+        BACKGROUND_CONTEXT: object;
+      };
+      const BG = peer.BACKGROUND_CONTEXT;
+      assert.equal(backgroundContext, BG);
+
+      interface CapturedExtension {
+        hooks?: Array<{ task: string; handlers: Record<string, unknown> }>;
+        tools?: Array<{
+          name: string;
+          execute(
+            args: Record<string, unknown>,
+            api: object,
+            context: object,
+          ): Promise<{ isError?: boolean; structuredOutput?: unknown }>;
+        }>;
+      }
+
+      const tmp = createTempWorkbench();
+      const hostErrors: string[] = [];
+      const onError = (error: { error?: { message?: string }; message?: string }): void => {
+        hostErrors.push(error.error?.message ?? error.message ?? "host error");
+      };
+      let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let hostB: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      try {
+        tmp.server.store.registerBot({ botId: "planner", name: "planner", workspaceId: "ws-a" });
+        const bot = await tmp.server.ensureBotSession("planner");
+        assert.ok(bot.sessionId);
+        const sessionId = bot.sessionId;
+        writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 方案没经我确认之前，不要派 Agent 去改代码。\n");
+        const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+        const event = seed.append({ actor: "user", kind: "message", content: "先看方案对比：端口镜像验收口径" });
+        seed.createEpisode({
+          kind: "chat_segment",
+          title: "方案讨论",
+          summary: "比较两种端口镜像方案",
+          startEventId: event.id,
+          endEventId: event.id,
+        });
+        seed.rewriteCognition(`# 认知\n\n- 用户倾向先看方案对比 [#e${event.id}]\n`);
+        seed.close();
+
+        const transcript: Message[] = [
+          { role: "system", content: "You are Planner.", timestamp: 1 },
+          { role: "user", content: "继续做端口镜像方案", timestamp: 2 },
+        ];
+        const conversation = new FakeConversation(sessionId, transcript);
+        const harness = new FakeHarness(conversation);
+
+        // Host A (server): the real server facet serving the bridge contract.
+        hostA = chord.createHost({
+          address: peer.Server(),
+          principal: { kind: "host-a" },
+          onError,
+          readyTimeout: 5000,
+        });
+        const serverLoad = await hostA.load(
+          [{ name: "lihui.workbench.server", facet: createServerFacet(() => tmp.server) }],
+          BG,
+        );
+        assert.deepEqual(serverLoad.failed, []);
+
+        // Host B (worker/session): capture facet (registry providers) + worker facet.
+        let captured: CapturedExtension[] = [];
+        const captureFacet = chord.defineFacet((host) => {
+          host.serve(HarnessPlugins, {
+            compose: (table: Array<{ value: unknown }>) => {
+              captured = table.flatMap((entry) =>
+                Array.isArray(entry.value) ? (entry.value as CapturedExtension[]) : [entry.value as CapturedExtension],
+              );
+              return captured;
+            },
+          });
+          host.serve(WorkerRuntime, { compose: () => ({ session: sessionId }) });
+        });
+        const workerRealFacet = chord.defineFacet((host, _self) => {
+          setupWorkerFacet(host as never, {
+            harness,
+            sessionId,
+            primaryConversationId: sessionId,
+          });
+        });
+        hostB = chord.createHost({ principal: { kind: "host-b" }, onError, readyTimeout: 5000 });
+        const [linkA, linkB] = chord.memoryLinkPair();
+        hostA.accept(linkA, { principal: { kind: "host-b" }, trusted: true }, BG);
+        hostB.connect(linkB, { principal: { kind: "host-a" }, trusted: true }, BG);
+        const workerLoad = await hostB.load(
+          [
+            { name: "lihui.workbench.capture", facet: captureFacet },
+            { name: "lihui.workbench.worker", facet: workerRealFacet },
+          ],
+          BG,
+        );
+        assert.deepEqual(workerLoad.failed, []);
+
+        // Hold the bot-session object live (as a real host does), then read
+        // the composed HarnessPlugins registry value to obtain the extension.
+        await hostB.get(BotSessionObject, {}, BG);
+        const registryValue = await hostB.registry(HarnessPlugins, BG);
+        assert.equal(Array.isArray(registryValue.value), true);
+        assert.equal(captured.length, 1, "worker facet must contribute exactly one extension");
+        const extension = captured[0];
+        assert.ok(extension);
+        const generation = extension.hooks?.find((entry) => entry.task === "pi.generation");
+        assert.ok(generation);
+        const handlers = generation.handlers as {
+          beforeRequest: (
+            request: { messages: readonly Message[] },
+            api: object,
+            context: object,
+          ) => Promise<{ messages: readonly Message[] } | undefined>;
+          onRunEnd: (end: object, api: object, context: object) => void;
+        };
+        const api = { conversationId: sessionId, now: () => 0 };
+
+        // beforeRequest memory injection across the link.
+        const injected = await handlers.beforeRequest({ messages: conversation.active }, api, BG);
+        assert.ok(injected, "beforeRequest must succeed across the link (not fall back to undefined)");
+        const joined = injected.messages
+          .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+          .join("\n");
+        assert.match(joined, /<memory-snapshot/);
+        assert.match(joined, /不要派 Agent/);
+
+        // memory_search across the link.
+        const search = extension.tools?.find((tool) => tool.name === "memory_search");
+        assert.ok(search);
+        const toolResult = await search.execute({ query: "端口镜像" }, api, BG);
+        assert.equal(toolResult.isError, undefined, "memory_search must not throw across the link");
+        assert.ok(Array.isArray(toolResult.structuredOutput), "memory_search must return results across the link");
+        assert.ok((toolResult.structuredOutput as unknown[]).length >= 1);
+
+        // onRunEnd rollover across the link: reset + completeRollover.
+        tmp.server.requestBotRollover("planner", "manual");
+        handlers.onRunEnd({ kind: "answered", taskId: "e2e-run-1" }, api, BG);
+        const deadline = Date.now() + 10_000;
+        while (conversation.resetCalls.length === 0 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(conversation.resetCalls.length, 1, "onRunEnd must trigger conversation.reset across the link");
+        const after = await tmp.server.botSession(sessionId);
+        assert.equal(after.part, 2, "completeRollover must land across the link");
+        assert.equal(after.pending_rollover, null);
+        assert.deepEqual(hostErrors, []);
+      } finally {
+        await hostB?.close().catch(() => undefined);
+        await hostA?.close().catch(() => undefined);
+        tmp.cleanup();
       }
     },
   );

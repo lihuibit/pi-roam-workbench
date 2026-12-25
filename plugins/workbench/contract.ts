@@ -238,6 +238,8 @@ export interface PiRoamPeerModules {
     id(short: string): string;
   };
   Server(): unknown;
+  /** The peer's background chord context; real remote calls reject a plain `{}`. */
+  BACKGROUND_CONTEXT?: unknown;
   method(...args: any[]): unknown;
   obj(properties: Record<string, unknown>): unknown;
   str(): unknown;
@@ -266,6 +268,40 @@ async function loadPiRoamPeer(): Promise<PiRoamPeerModules | null> {
 
 /** The peer modules when `@earendil-works/pi-roam` is installed; `null` headlessly. */
 export const piRoamPeer: PiRoamPeerModules | null = await loadPiRoamPeer();
+
+/**
+ * True for a real chord context: peer contexts (`BaseContext` subclasses,
+ * `CallContext`) expose `value(key)`; a plain `{}` does not, and real
+ * chord remote calls reject it (`this[#parent].value is not a function`)
+ * when deriving the call context.
+ */
+export function isChordContext(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { value?: unknown }).value === "function"
+  );
+}
+
+/**
+ * The peer's `BACKGROUND_CONTEXT`, resolved at module evaluation like the
+ * other peer exports; `undefined` when the peer is absent (standalone).
+ */
+export const backgroundContext: object | undefined =
+  piRoamPeer !== null && isChordContext(piRoamPeer.BACKGROUND_CONTEXT)
+    ? (piRoamPeer.BACKGROUND_CONTEXT as object)
+    : undefined;
+
+/**
+ * The context for a bridge remote call: the candidate (active hook/tool
+ * context, or an explicit supplier value) when it is a valid chord
+ * context, else the peer's `BACKGROUND_CONTEXT` — never a bare `{}` when
+ * the real peer is loaded. `{}` is returned only in standalone fallback.
+ */
+export function resolveBridgeContext(candidate?: unknown): object {
+  if (isChordContext(candidate)) return candidate as object;
+  return backgroundContext ?? {};
+}
 
 /** The bridge contract's method names, in interface order. */
 export const WORKBENCH_BRIDGE_METHODS = [
