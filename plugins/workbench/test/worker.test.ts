@@ -169,6 +169,7 @@ describe("beforeRequest memory injection", () => {
           checkDelegation: () => Promise.reject(new Error("unused")),
           cancelDelegation: () => Promise.reject(new Error("unused")),
           updateBotProfile: () => Promise.reject(new Error("unused")),
+          captureEvents: () => Promise.reject(new Error("unused")),
         },
         harness: new FakeHarness(new FakeConversation(sessionId, [SYSTEM, USER])),
       });

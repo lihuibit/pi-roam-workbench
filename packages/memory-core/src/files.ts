@@ -1,9 +1,12 @@
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +26,12 @@ export interface MemoryFilesOptions {
   globalDir?: string | undefined;
   /** Project layer directory (`<root>/workspaces/<workspaceId>`); undefined when no workspace is bound. */
   workspaceDir?: string | undefined;
+  /**
+   * How long a cognition rewrite waits for the per-directory lock
+   * file before giving up (ms). Defaults to 5s; a lock older than
+   * 30s is treated as crashed and stolen.
+   */
+  cognitionLockTimeoutMs?: number | undefined;
 }
 
 /** The three user-authored convention layers, most general first. */
@@ -51,18 +60,49 @@ export interface CognitionRewriteResult {
 export type PendingCheckStatus = "open" | "confirmed" | "dismissed";
 
 /**
- * One suspected-stale convention flagged by idle reflection. Lives only in
- * pending_checks.json, never in the user-owned conventions file.
+ * One item idle reflection wants the user to confirm. Lives only in
+ * `pending_checks.json`, never in a user-owned conventions file:
+ *
+ * - `proposal`: a hard-rule/workflow/prohibition bookmark distilled
+ *   into a suggested convention. The user approves it (choosing the
+ *   layer, optionally tweaking the text) and only then is the
+ *   wording appended to that layer's `conventions.md`.
+ * - `conflict`: an existing convention suspected outdated or
+ *   conflicting with newer evidence. Approving merely confirms the
+ *   review; nothing is appended (the convention already exists).
+ *
+ * Legacy entries written before PR-12 carry no `type` and read back
+ * as conflicts.
  */
 export interface PendingCheck {
   id: string;
   scope: MemoryScope;
+  type?: "proposal" | "conflict" | undefined;
+  /** Proposal only: layer the user is asked to write to (never model-written). */
+  suggestedLayer?: ConventionLayer | null | undefined;
+  /** Proposal only: the suggested convention wording (the user's original words). */
+  suggestedText?: string | null | undefined;
   conventionEventId: number | null;
   conventionExcerpt: string;
   suspicion: string;
   evidenceEventIds: number[];
   status: PendingCheckStatus;
   createdAt: string;
+  /** Resolution bookkeeping, set when the user approves/dismisses in the UI. */
+  resolvedAt?: string | null | undefined;
+  resolvedLayer?: ConventionLayer | null | undefined;
+  finalText?: string | null | undefined;
+}
+
+/** The outcome of approving one pending check (see `approvePendingCheck`). */
+export interface PendingCheckResolution {
+  check: PendingCheck;
+  /** True when the approval appended a new line to a conventions layer. */
+  appended: boolean;
+  /** The layer the resolution targeted (proposal) or recorded (conflict). */
+  layer: ConventionLayer;
+  /** That layer's conventions content after the resolution. */
+  content: string;
 }
 
 export interface PendingChecksFile {
@@ -93,6 +133,19 @@ function atomicWrite(filePath: string, content: string): void {
 function readUtf8(filePath: string): string {
   if (!existsSync(filePath)) return "";
   return readFileSync(filePath, "utf8");
+}
+
+/**
+ * The wording of one convention with its list marker and any prior
+ * `[#e<id>]` anchor stripped, so the canonical `- [#e<id>] text`
+ * line can be rebuilt (and exact-duplicate lines detected).
+ */
+export function normalizeConventionText(text: string): string {
+  return text
+    .trim()
+    .replace(/^[-*•]\s+/, "")
+    .replace(/^\[#e\d+\]\s*/, "")
+    .trimEnd();
 }
 
 export function estimateTokens(text: string): number {
@@ -209,8 +262,14 @@ export class MemoryFiles {
   readonly historyDir: string;
   readonly pendingChecksPath: string;
   readonly anchorValidator: ((text: string) => AnchorValidation) | undefined;
+  private readonly cognitionLockTimeoutMs: number;
 
   constructor(options: MemoryFilesOptions) {
+    const lockTimeout = options.cognitionLockTimeoutMs ?? 5000;
+    if (!Number.isFinite(lockTimeout) || lockTimeout < 0) {
+      throw new RangeError(`Invalid cognitionLockTimeoutMs: ${options.cognitionLockTimeoutMs}`);
+    }
+    this.cognitionLockTimeoutMs = Math.floor(lockTimeout);
     this.anchorValidator = options.anchorValidator;
     this.dataDir = expandHome(options.dataDir);
     this.conventionsPath = join(this.dataDir, "conventions.md");
@@ -286,12 +345,42 @@ export class MemoryFiles {
 
   /** User-only: append one convention line, preserving the user's wording. */
   addConvention(text: string, eventId?: number): string {
-    const current = this.readConventions();
+    return this.appendConventionLine("bot", text, eventId).content;
+  }
+
+  /**
+   * User-only: append one convention line to the chosen layer
+   * (global / workspace / bot), preserving the wording and stamping
+   * the `[#e<id>]` anchor. Re-adding an identical line is a no-op,
+   * so re-approving a proposal can never duplicate it.
+   */
+  addLayerConvention(layer: ConventionLayer, text: string, eventId?: number): string {
+    return this.appendConventionLine(layer, text, eventId).content;
+  }
+
+  private appendConventionLine(
+    layer: ConventionLayer,
+    text: string,
+    eventId?: number,
+  ): { content: string; appended: boolean } {
+    const normalized = normalizeConventionText(text);
+    if (normalized.length === 0) {
+      throw new Error("Refusing to append an empty convention");
+    }
     const anchor = eventId != null ? `[#e${eventId}] ` : "";
-    const line = text.startsWith("- ") ? `- ${anchor}${text.slice(2)}` : `- ${anchor}${text}`;
-    const next = current.length === 0 ? `${line}\n` : current.endsWith("\n") ? `${current}${line}\n` : `${current}\n${line}\n`;
-    this.saveConventions(next);
-    return next;
+    const line = `- ${anchor}${normalized}`;
+    const current = this.readLayeredConventions()[layer];
+    if (current.split("\n").some((existing) => existing.trim() === line)) {
+      return { content: current, appended: false };
+    }
+    const next =
+      current.length === 0
+        ? `${line}\n`
+        : current.endsWith("\n")
+          ? `${current}${line}\n`
+          : `${current}\n${line}\n`;
+    this.saveLayerConventions(layer, next);
+    return { content: next, appended: true };
   }
 
   /** User-only: remove convention lines that contain the given excerpt. */
@@ -316,12 +405,27 @@ export class MemoryFiles {
   readPendingChecks(): PendingCheck[] {
     if (!existsSync(this.pendingChecksPath)) return [];
     const parsed: unknown = JSON.parse(readFileSync(this.pendingChecksPath, "utf8"));
-    if (Array.isArray(parsed)) return parsed as PendingCheck[];
-    if (parsed != null && typeof parsed === "object") {
-      const checks = (parsed as { checks?: unknown }).checks;
-      if (Array.isArray(checks)) return checks as PendingCheck[];
+    let checks: PendingCheck[] | undefined;
+    if (Array.isArray(parsed)) {
+      checks = parsed as PendingCheck[];
+    } else if (parsed != null && typeof parsed === "object") {
+      const list = (parsed as { checks?: unknown }).checks;
+      if (Array.isArray(list)) checks = list as PendingCheck[];
     }
-    throw new Error(`Invalid pending_checks.json at ${this.pendingChecksPath}: expected { checks: [...] }`);
+    if (checks === undefined) {
+      throw new Error(`Invalid pending_checks.json at ${this.pendingChecksPath}: expected { checks: [...] }`);
+    }
+    // Legacy entries predate the proposal/conflict split: they are
+    // conflicts unless they carry suggested proposal text.
+    return checks.map((check) => ({
+      ...check,
+      type:
+        check.type === "proposal" || check.type === "conflict"
+          ? check.type
+          : check.suggestedText != null && String(check.suggestedText).trim().length > 0
+            ? "proposal"
+            : "conflict",
+    }));
   }
 
   /** Atomically replace pending_checks.json with the given checks. */
@@ -339,7 +443,7 @@ export class MemoryFiles {
     if (checks.length === 0) return [];
     const existing = this.readPendingChecks();
     const keyOf = (check: PendingCheck): string =>
-      `${check.conventionExcerpt}\n${check.suspicion}\n${check.evidenceEventIds.join(",")}`;
+      `${check.type ?? "conflict"}\n${check.suggestedLayer ?? ""}\n${check.suggestedText ?? check.conventionExcerpt}\n${check.suspicion}\n${check.evidenceEventIds.join(",")}`;
     const seenIds = new Set(existing.map((check) => check.id));
     const seenKeys = new Set(existing.map(keyOf));
     const added: PendingCheck[] = [];
@@ -353,6 +457,88 @@ export class MemoryFiles {
     return added;
   }
 
+  /**
+   * User-only resolution of one pending check — the ONLY path by
+   * which a reflection proposal reaches a `conventions.md` file:
+   * the user approves in the UI, the (possibly tweaked) wording is
+   * appended verbatim with its `[#e<id>]` anchor to the chosen
+   * layer, and the check settles as confirmed. Conflict checks
+   * append nothing (their convention already exists) and settle as
+   * confirmed-reviewed. Approving an already-confirmed check is an
+   * idempotent no-op (never a duplicate line); approving a
+   * dismissed one is refused.
+   */
+  approvePendingCheck(
+    id: string,
+    options: { layer?: ConventionLayer | undefined; text?: string | undefined } = {},
+  ): PendingCheckResolution {
+    const checks = this.readPendingChecks();
+    const index = checks.findIndex((check) => check.id === id);
+    if (index < 0) throw new Error(`Unknown pending check: ${id}`);
+    const check = checks[index]!;
+    const layer: ConventionLayer =
+      options.layer ?? (check.suggestedLayer ?? "bot");
+    if (layer !== "global" && layer !== "workspace" && layer !== "bot") {
+      throw new RangeError(`Unknown conventions layer: ${String(layer)} (expected global, workspace, or bot)`);
+    }
+    if (check.status === "confirmed") {
+      return { check, appended: false, layer, content: this.readLayeredConventions()[layer] };
+    }
+    if (check.status === "dismissed") {
+      throw new Error(`Pending check ${id} was dismissed and cannot be approved`);
+    }
+    const isProposal =
+      check.type === "proposal" || (check.suggestedText != null && check.suggestedText.trim().length > 0);
+    let appended = false;
+    let finalText: string | null = null;
+    let content = this.readLayeredConventions()[layer];
+    if (isProposal) {
+      finalText = normalizeConventionText(options.text ?? check.suggestedText ?? check.conventionExcerpt);
+      if (finalText.length === 0) {
+        throw new Error(`Pending check ${id} has no convention text to approve`);
+      }
+      const anchorId = check.evidenceEventIds[0] ?? check.conventionEventId ?? undefined;
+      const result = this.appendConventionLine(layer, finalText, anchorId ?? undefined);
+      appended = result.appended;
+      content = result.content;
+    }
+    const resolved: PendingCheck = {
+      ...check,
+      status: "confirmed",
+      resolvedAt: new Date().toISOString(),
+      resolvedLayer: layer,
+      ...(finalText != null ? { finalText } : {}),
+    };
+    checks[index] = resolved;
+    this.writePendingChecks(checks);
+    return { check: resolved, appended, layer, content };
+  }
+
+  /**
+   * User-only dismissal of one pending check (忽略/驳回): settles it
+   * as dismissed without touching any conventions file. Idempotent
+   * when already dismissed; a confirmed check cannot be dismissed
+   * after the fact.
+   */
+  dismissPendingCheck(id: string): PendingCheck {
+    const checks = this.readPendingChecks();
+    const index = checks.findIndex((check) => check.id === id);
+    if (index < 0) throw new Error(`Unknown pending check: ${id}`);
+    const check = checks[index]!;
+    if (check.status === "confirmed") {
+      throw new Error(`Pending check ${id} is already confirmed and cannot be dismissed`);
+    }
+    if (check.status === "dismissed") return check;
+    const resolved: PendingCheck = {
+      ...check,
+      status: "dismissed",
+      resolvedAt: new Date().toISOString(),
+    };
+    checks[index] = resolved;
+    this.writePendingChecks(checks);
+    return resolved;
+  }
+
   listCognitionHistory(): string[] {
     if (!existsSync(this.historyDir)) return [];
     return readdirSync(this.historyDir)
@@ -364,7 +550,89 @@ export class MemoryFiles {
     return truncateToBudget(this.readCognition(), maxTokens).content;
   }
 
+  /**
+   * Manual cognition save (the memory panel's editor): exactly the
+   * rewrite path — the replaced version is archived to
+   * `cognition.history/` (newest 5 kept) under the cognition lock.
+   */
+  saveCognition(
+    content: string,
+    maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
+  ): CognitionRewriteResult {
+    return this.rewriteCognition(content, maxTokens);
+  }
+
   rewriteCognition(
+    content: string,
+    maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
+  ): CognitionRewriteResult {
+    return this.withCognitionLock(() => this.rewriteCognitionLocked(content, maxTokens));
+  }
+
+  /**
+   * Serialize cognition writers (reflection, manual saves, rollback)
+   * with a `cognition.lock` file in the data directory: two Bots
+   * (or a manual save racing a reflection) can never snapshot and
+   * rename over each other. Acquisition is a synchronous spin on
+   * the lock file's mtime; a lock untouched for 30s is assumed
+   * crashed and stolen, and expiry of the wait budget fails loudly
+   * (callers such as reflection then leave their cursor untouched).
+   */
+  private withCognitionLock<T>(run: () => T): T {
+    const lockPath = join(this.dataDir, "cognition.lock");
+    mkdirSync(this.dataDir, { recursive: true });
+    const staleMs = 30_000;
+    const deadline = Date.now() + this.cognitionLockTimeoutMs;
+    let fd: number | null = null;
+    const waitSlot = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        fd = openSync(lockPath, "wx");
+        writeFileSync(fd, `${process.pid} ${new Date().toISOString()}\n`, "utf8");
+        break;
+      } catch (error) {
+        if ((error as { code?: unknown })?.code !== "EEXIST") throw error;
+        let stale = false;
+        try {
+          stale = Date.now() - statSync(lockPath).mtimeMs > staleMs;
+        } catch {
+          stale = true; // vanished between open and stat: retry at once
+        }
+        if (stale) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // Another contender took or removed it first; loop retries.
+          }
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Timed out after ${this.cognitionLockTimeoutMs}ms acquiring the cognition lock at ${lockPath}; another writer appears stuck`,
+          );
+        }
+        Atomics.wait(waitSlot, 0, 0, 5);
+      }
+    }
+    try {
+      return run();
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Already closed; still unlink below.
+        }
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // Lock file already gone (stolen as stale); nothing to clean.
+      }
+    }
+  }
+
+  private rewriteCognitionLocked(
     content: string,
     maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
   ): CognitionRewriteResult {

@@ -27,21 +27,29 @@
 // the send succeeds). `cancelled` is a lock reconciliation never breaks.
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, rmdirSync } from "node:fs";
 import {
+  DEFAULT_CHAT_SEGMENT_IDLE_MS,
   MAX_COGNITION_HISTORY,
   openMemory,
   type BotIdentityInfo,
   type BotSessionRecord,
+  type ChatSegmentModelCaller,
+  type ChatSegmentModelInput,
   type DelegationRecord,
   type DelegationRole,
   type DelegationStatus,
   type DelegationTerminalStatus,
+  type EpisodeRecord,
   type ListEpisodesInput,
   type Memory,
   type MemoryQueryInput,
   type MemoryReadInput,
   type MemorySearchInput,
+  type ReflectionModelCaller,
+  type ReflectionModelInput,
+  type ReflectionModelOutput,
   type SessionSteward,
   type StewardAction,
   type StewardDecision,
@@ -75,10 +83,15 @@ import {
   type WorkspaceSessionListItem,
   type WorkspaceSessionRecord,
   type CancelDelegationInput,
+  type CaptureBotEventsInput,
+  type CaptureBotEventsResult,
   type CheckDelegationInput,
   type CheckDelegationResult,
   type CompleteCompactionInput,
   type CompleteRolloverInput,
+  type EpisodeEventsView,
+  type EpisodeTimelineEntry,
+  type EpisodeTimelineView,
   type DelegateToAgentInput,
   type DelegationResult,
   type DelegationView,
@@ -86,6 +99,10 @@ import {
   type MemoryBookmarkResult,
   type MemoryToolInput,
   type MemoryToolName,
+  type ReflectionStatusView,
+  type ResolvePendingCheckInput,
+  type ResolvePendingCheckResult,
+  type SaveCognitionResult,
   WorkbenchBridgeContract,
   type MarkStewardOperationExecutedInput,
   type MemoryToolResult,
@@ -149,6 +166,176 @@ export const SNAPSHOT_EXECUTIONS_PER_BOT = 20;
 /** History versions shown (and kept) in the cognition panel. */
 export const MAX_HISTORY_SHOWN = MAX_COGNITION_HISTORY;
 
+/**
+ * PR-12 memory-loop defaults: chat segments after 10 idle minutes
+ * (memory-core's `DEFAULT_CHAT_SEGMENT_IDLE_MS`), reflection once
+ * the Bot has been idle 2 minutes with new material, the production
+ * idle sweep every minute, and a 2-minute budget for a one-shot
+ * reflection session to answer.
+ */
+export const DEFAULT_REFLECTION_IDLE_MS = 120_000;
+export const DEFAULT_MEMORY_LOOP_INTERVAL_MS = 60_000;
+export const DEFAULT_REFLECTION_ONE_SHOT_TIMEOUT_MS = 120_000;
+const REFLECTION_ONE_SHOT_POLL_MS = 250;
+/** Hard cap on captured events accepted per `captureEvents` call. */
+const CAPTURE_BATCH_LIMIT = 1000;
+
+/**
+ * One isolated reflection run (PR-12): the host executes `prompt` in
+ * a brand-new blank session (never the Bot's primary transcript) on
+ * the Bot's `reflectModel` (or the host default model when null) and
+ * returns the model's text. `null` means "no model/host available"
+ * and records reflection `skipped`; a throw records `failed`.
+ */
+export interface ReflectionOneShotInput {
+  bot: BotRecord;
+  model: string | null;
+  prompt: string;
+  requestId: string;
+}
+
+export type ReflectionOneShotRunner = (
+  input: ReflectionOneShotInput,
+) => Promise<string | null> | string | null;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function oneShotExcerpt(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/**
+ * The isolated reflection prompt (PR-12): current cognition, the
+ * three convention layers (read-only conflict reference), new
+ * episodes, and the user's own words + bookmarks since the cursor.
+ * The model must answer with one JSON object; see
+ * `parseReflectionOneShotOutput`.
+ */
+export function buildReflectionPrompt(input: ReflectionModelInput): string {
+  const episodeLines = input.episodes
+    .slice(0, 50)
+    .map(
+      (episode) =>
+        `- [ep ${episode.id}] ${oneShotExcerpt(episode.title, 120)} (events ${episode.start_event_id}-${episode.end_event_id}): ${oneShotExcerpt(episode.summary, 400)}`,
+    );
+  const userLines: string[] = [];
+  let budget = 12_000;
+  for (const event of input.events) {
+    if (event.actor !== "user" && event.kind !== "bookmark") continue;
+    const line = `- [#e${event.id}] (${event.kind}) ${oneShotExcerpt(event.content, 600)}`;
+    if (budget <= 0) break;
+    budget -= line.length;
+    userLines.push(line);
+  }
+  return [
+    "You are the idle-reflection organizer for a Pi Roam Workbench Bot. You run in an isolated one-shot session; the host parses your reply as JSON and persists it. Do not ask questions.",
+    "",
+    "Rules:",
+    "1. Reply with ONLY one JSON object: {\"cognition\": \"<full new cognition.md markdown>\", \"pendingChecks\": [...], \"episodes\": []}. No markdown fences, no commentary.",
+    "2. cognition is a FULL rewrite (not a patch), at most about 1500 tokens. Every bullet ends with an anchor [#e<id>] naming a real event below. Cover only what helps future collaboration: current focus, preferences, delegation strategy, project understanding. If nothing substantively changes, return the current cognition unchanged.",
+    "3. Never edit conventions. For hard-rule / workflow / prohibition bookmarks, add a proposal: {\"type\":\"proposal\",\"suggestedLayer\":\"global|workspace|bot\",\"suggestedText\":\"<the original hard-rule wording>\",\"suspicion\":\"<why it is a hard rule>\",\"evidenceEventIds\":[<bookmark/event ids>]}. Preference/background bookmarks go into cognition, not proposals.",
+    "4. If an existing convention looks outdated or conflicts with newer evidence, add a conflict: {\"type\":\"conflict\",\"conventionEventId\":<id or null>,\"conventionExcerpt\":\"<existing convention wording>\",\"suspicion\":\"<why it may be outdated>\",\"evidenceEventIds\":[...]}.",
+    "5. episodes is normally [] (chat is already segmented). Add one only for a distinct titled segment: {\"kind\":\"chat_segment\",\"title\":\"...\",\"summary\":\"...\",\"startEventId\":N,\"endEventId\":M}.",
+    "",
+    "## Current cognition.md",
+    input.currentCognition.length > 0 ? input.currentCognition : "(none)",
+    "",
+    "## Conventions (read-only reference — never modify)",
+    input.conventions,
+    "",
+    "## New episodes since the last reflection",
+    episodeLines.length > 0 ? episodeLines.join("\n") : "(none)",
+    "",
+    "## User words and bookmarks since the last reflection",
+    userLines.length > 0 ? userLines.join("\n") : "(none)",
+  ].join("\n");
+}
+
+/** Extract the first JSON object from a one-shot reply (tolerates surrounding prose). */
+function extractJsonObject(text: string): Record<string, unknown> {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    throw new Error("Reflection one-shot returned no JSON object");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch (error) {
+    throw new Error(
+      `Reflection one-shot returned unparseable JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Reflection one-shot JSON is not an object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** Parse a one-shot reflection reply into the engine's model output (validating loosely). */
+export function parseReflectionOneShotOutput(text: string): ReflectionModelOutput {
+  const parsed = extractJsonObject(text);
+  const cognition = parsed.cognition;
+  if (typeof cognition !== "string" || cognition.trim().length === 0) {
+    throw new Error("Reflection one-shot reply is missing a non-empty cognition");
+  }
+  const rawChecks = Array.isArray(parsed.pendingChecks) ? parsed.pendingChecks : [];
+  const pendingChecks = rawChecks
+    .filter((item): item is Record<string, unknown> => item !== null && typeof item === "object")
+    .map((item) => ({
+      type: item.type === "proposal" ? ("proposal" as const) : ("conflict" as const),
+      suggestedLayer:
+        item.suggestedLayer === "global" || item.suggestedLayer === "workspace" || item.suggestedLayer === "bot"
+          ? item.suggestedLayer
+          : null,
+      suggestedText: typeof item.suggestedText === "string" ? item.suggestedText : null,
+      conventionEventId:
+        typeof item.conventionEventId === "number" ? item.conventionEventId : null,
+      conventionExcerpt: typeof item.conventionExcerpt === "string" ? item.conventionExcerpt : "",
+      suspicion: typeof item.suspicion === "string" ? item.suspicion : "",
+      evidenceEventIds: Array.isArray(item.evidenceEventIds)
+        ? item.evidenceEventIds.filter((id): id is number => typeof id === "number")
+        : [],
+    }));
+  const rawEpisodes = Array.isArray(parsed.episodes) ? parsed.episodes : [];
+  const episodes = rawEpisodes
+    .filter((item): item is Record<string, unknown> => item !== null && typeof item === "object")
+    .map((item) => ({
+      kind: typeof item.kind === "string" ? item.kind : undefined,
+      title: typeof item.title === "string" ? item.title : "",
+      summary: typeof item.summary === "string" ? item.summary : "",
+      startEventId: typeof item.startEventId === "number" ? item.startEventId : null,
+      endEventId: typeof item.endEventId === "number" ? item.endEventId : null,
+    }));
+  return { cognition, pendingChecks, episodes };
+}
+
+/** The one-shot prompt for a chat-segment summary (title + summary as JSON). */
+export function buildChatSegmentPrompt(input: ChatSegmentModelInput): string {
+  const lines = input.events
+    .slice(0, 120)
+    .map((event) => `- [#e${event.id}] ${event.actor}/${event.kind}: ${oneShotExcerpt(event.content, 400)}`);
+  return [
+    "Summarize one chat segment of a Pi Roam Workbench Bot conversation. Reply with ONLY one JSON object: {\"title\": \"<short high-signal title>\", \"summary\": \"<2-4 sentence factual summary: what the user asked, what was decided/done, open items>\"}. No markdown fences.",
+    "",
+    ...lines,
+  ].join("\n");
+}
+
+/** Parse a one-shot segment reply; throws on unparseable output (caller falls back deterministically). */
+export function parseChatSegmentOneShotOutput(text: string): { title: string; summary: string } {
+  const parsed = extractJsonObject(text);
+  const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
+  const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+  if (title.length === 0 || summary.length === 0) {
+    throw new Error("Segment one-shot reply is missing title/summary");
+  }
+  return { title, summary };
+}
+
 export interface WorkbenchServerOptions {
   /** Defaults to `~/.config/pi/workbench/` (see `WorkbenchStore`). */
   dataDir?: string;
@@ -184,6 +371,36 @@ export interface WorkbenchServerOptions {
   listIdleBots?: (() => Promise<readonly string[]> | readonly string[]) | undefined;
   /** Wake hook: invoked after a timer sweep records pending steward work for a Bot. */
   onBotIdle?: ((botId: string, sessionId: string, result: IdleBotSweepResult) => void | Promise<void>) | undefined;
+  /**
+   * PR-12: direct reflection model caller (tests / embedded hosts).
+   * Wins over `runReflectionOneShot`. Returning `null` signals
+   * "no model available" → reflection records `skipped`.
+   */
+  reflectionModelCaller?: ReflectionModelCaller | undefined;
+  /** PR-12: chat-segment summarizer; wins over the one-shot path. */
+  segmentModelCaller?: ChatSegmentModelCaller | undefined;
+  /**
+   * PR-12: isolated one-shot reflection runner. When unset, the
+   * server builds one from the resolved `SessionHost` (fresh blank
+   * session + `SessionControl` send/poll); with no host at all,
+   * reflection records `skipped` instead of crashing.
+   */
+  runReflectionOneShot?: ReflectionOneShotRunner | undefined;
+  /** PR-12: one-shot answer wait budget (default 2 minutes). */
+  reflectionOneShotTimeoutMs?: number | undefined;
+  /** PR-12: idle minutes before unsegmented chat becomes a segment (default 10). */
+  chatSegmentIdleMs?: number | undefined;
+  /** PR-12: Bot idle time before idle reflection may run (default 2 minutes). */
+  reflectionIdleMs?: number | undefined;
+  /**
+   * PR-12: when > 0, the memory-loop timer starts with the server
+   * (segment + reflect idle Bots on this cadence). Unset = manual /
+   * sweep-only (tests); `0` disables. The production facet sets a
+   * one-minute default.
+   */
+  memoryLoopIntervalMs?: number | undefined;
+  /** PR-12: clock (epoch ms) for idle computations; defaults to `Date.now`. */
+  clock?: (() => number) | undefined;
 }
 
 /** Per-Bot outcome of startup recovery; one Bot's failure never aborts the rest. */
@@ -242,6 +459,25 @@ export function workbenchSessionAuthor(): SessionControlAuthor {
   return { kind: "plugin", plugin: workbenchPlugin.name, name: "Workbench" };
 }
 
+/** Keep only primitive meta values from a capture payload (bounded, JSON-safe). */
+function sanitizeCaptureMeta(meta: unknown): Record<string, unknown> | undefined {
+  if (meta === null || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(meta as Record<string, unknown>)) {
+    if (key.length > 64) continue;
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean" ||
+      value === null
+    ) {
+      out[key] = typeof value === "string" ? value.slice(0, 512) : value;
+    }
+    if (Object.keys(out).length >= 16) break;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Collapse whitespace and truncate to a concise one-line summary (never a raw log/diff dump). */
 export function conciseDelegationSummary(text: string, max = 500): string {
   const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
@@ -272,6 +508,24 @@ export function delegationAnswerMatches(
     return author.kind === "plugin" && author.plugin === workbenchPlugin.name;
   }
   return hasTimestamp;
+}
+
+/**
+ * Whether a one-shot reflection session's answer belongs to OUR
+ * prompt: authored by this plugin, or stamped at/after dispatch
+ * (the same two signals delegation matching uses, either suffices
+ * because the session was created solely for this prompt).
+ */
+export function reflectionAnswerMatches(
+  answer: SessionControlAnswerRecord,
+  startedAtMs: number,
+): boolean {
+  if (!answer || typeof answer.text !== "string" || answer.text.trim().length === 0) return false;
+  const author = answer.author;
+  if (author != null) {
+    return author.kind === "plugin" && author.plugin === workbenchPlugin.name;
+  }
+  return typeof answer.at === "number" && answer.at > 0 && answer.at >= startedAtMs;
 }
 
 /** Whether a `SessionControl.answer` result shows a run still in progress. */
@@ -375,6 +629,19 @@ export class WorkbenchServer implements WorkbenchBridge {
   private reconcileInFlight: Promise<ReconcileDelegationsResult> | null = null;
   /** Last dispatch/delivery failure per delegation (pending rows awaiting recovery). */
   private readonly delegationErrors = new Map<string, string>();
+  // -- PR-12 memory loop ----------------------------------------------------
+  private readonly reflectionModelCallerOption: ReflectionModelCaller | undefined;
+  private readonly segmentModelCallerOption: ChatSegmentModelCaller | undefined;
+  private readonly runReflectionOneShotOption: ReflectionOneShotRunner | undefined;
+  private readonly reflectionOneShotTimeoutMs: number;
+  private readonly chatSegmentIdleMs: number;
+  private readonly reflectionIdleMs: number;
+  private readonly clockFn: () => number;
+  private memoryLoopTimer: ReturnType<typeof setInterval> | null = null;
+  /** In-flight memory-loop pass per Bot; concurrent triggers coalesce. */
+  private readonly memoryLoopInFlight = new Map<string, Promise<ReflectionStatusView>>();
+  /** Last memory-loop failure a timer/manual sweep swallowed into status. */
+  lastMemoryLoopError: Error | null = null;
 
   constructor(options: WorkbenchServerOptions = {}) {
     this.store = new WorkbenchStore(options.dataDir !== undefined ? { dataDir: options.dataDir } : {});
@@ -388,6 +655,29 @@ export class WorkbenchServer implements WorkbenchBridge {
       throw new RangeError(`Invalid delegation startup grace: ${options.delegationStartupGraceMs}`);
     }
     this.delegationStartupGraceMs = startupGraceMs;
+    this.reflectionModelCallerOption = options.reflectionModelCaller;
+    this.segmentModelCallerOption = options.segmentModelCaller;
+    this.runReflectionOneShotOption = options.runReflectionOneShot;
+    const oneShotTimeout = options.reflectionOneShotTimeoutMs ?? DEFAULT_REFLECTION_ONE_SHOT_TIMEOUT_MS;
+    if (!Number.isFinite(oneShotTimeout) || oneShotTimeout <= 0) {
+      throw new RangeError(`Invalid reflection one-shot timeout: ${options.reflectionOneShotTimeoutMs}`);
+    }
+    this.reflectionOneShotTimeoutMs = oneShotTimeout;
+    const segmentIdle = options.chatSegmentIdleMs ?? DEFAULT_CHAT_SEGMENT_IDLE_MS;
+    if (!Number.isFinite(segmentIdle) || segmentIdle < 0) {
+      throw new RangeError(`Invalid chat segment idle threshold: ${options.chatSegmentIdleMs}`);
+    }
+    this.chatSegmentIdleMs = segmentIdle;
+    const reflectionIdle = options.reflectionIdleMs ?? DEFAULT_REFLECTION_IDLE_MS;
+    if (!Number.isFinite(reflectionIdle) || reflectionIdle < 0) {
+      throw new RangeError(`Invalid reflection idle threshold: ${options.reflectionIdleMs}`);
+    }
+    this.reflectionIdleMs = reflectionIdle;
+    this.clockFn = options.clock ?? (() => Date.now());
+    const memoryLoopIntervalMs = options.memoryLoopIntervalMs;
+    if (memoryLoopIntervalMs !== undefined && (!Number.isFinite(memoryLoopIntervalMs) || memoryLoopIntervalMs < 0)) {
+      throw new RangeError(`Invalid memory loop interval: ${memoryLoopIntervalMs}`);
+    }
     // Startup recovery: re-disable automatic compaction for every Bot
     // that already has a bound session, so the setting survives restarts,
     // and run delegation crash recovery (creating/running/undelivered
@@ -407,6 +697,9 @@ export class WorkbenchServer implements WorkbenchBridge {
     const reconcileIntervalMs = options.delegationReconcileIntervalMs;
     if (reconcileIntervalMs !== undefined && reconcileIntervalMs !== 0) {
       this.startDelegationReconciler(reconcileIntervalMs);
+    }
+    if (memoryLoopIntervalMs !== undefined && memoryLoopIntervalMs !== 0) {
+      this.startMemoryLoopTimer(memoryLoopIntervalMs);
     }
   }
 
@@ -481,6 +774,7 @@ export class WorkbenchServer implements WorkbenchBridge {
 
   close(): void {
     this.stopIdleSweep();
+    this.stopMemoryLoopTimer();
     this.stopDelegationReconciler();
     this.activeSessionHosts.clear();
     this.delegationObservedWorking.clear();
@@ -663,6 +957,260 @@ export class WorkbenchServer implements WorkbenchBridge {
     return results;
   }
 
+  // -- PR-12 memory loop: segmentation + idle reflection -------------------
+  // Scheduling law: segment unsegmented chat (idle-gated, or forced
+  // by a manual trigger), then reflect ONLY when the Bot has been
+  // idle past `reflectionIdleMs` (manual triggers bypass idleness)
+  // AND new episodes/bookmarks exist past the reflection cursor.
+  // Nothing new → no model call, no spinning. Reflection itself is
+  // cursor-atomic in memory-core: failures record `failed` (or
+  // `skipped` with no model) and never advance the watermark, and
+  // the whole pass runs in an isolated one-shot session that never
+  // touches the Bot's primary transcript.
+
+  /** The reflection-status view for one Bot (state + cursor + pending + model). */
+  reflectionStatusViewFor(bot: BotRecord, memory: Memory): ReflectionStatusView {
+    const state = memory.getReflectionState();
+    const pending = memory.reflectionPendingCounts();
+    return {
+      botId: bot.botId,
+      status: state.status,
+      reason: state.reason,
+      lastRunAt: state.last_run_at,
+      lastEventId: state.last_event_id,
+      lastEpisodeId: state.last_episode_id,
+      pendingEvents: pending.events,
+      pendingBookmarks: pending.bookmarks,
+      pendingEpisodes: pending.episodes,
+      reflectModel: bot.reflectModel ?? null,
+    };
+  }
+
+  /** `reflectionStatus` (UI bridge): the status view without running anything. */
+  async reflectionStatus(botId: string): Promise<ReflectionStatusView> {
+    const { bot, memory } = this.memoryFor(botId);
+    return this.reflectionStatusViewFor(bot, memory);
+  }
+
+  /** `requestReflection` (UI bridge): manual “立即整理” — segment now, then reflect now. */
+  async requestReflection(botId: string): Promise<ReflectionStatusView> {
+    return this.runMemoryLoopForBot(botId, { trigger: "manual" });
+  }
+
+  /**
+   * One memory-loop pass for a Bot (manual or idle), coalescing
+   * concurrent triggers per Bot onto a single in-flight pass. Model
+   * failures surface in the returned status view (`failed`/`skipped`
+   * with a reason) instead of throwing at the caller.
+   */
+  runMemoryLoopForBot(
+    botId: string,
+    options: { trigger: "manual" | "idle"; nowMs?: number | undefined } = { trigger: "idle" },
+  ): Promise<ReflectionStatusView> {
+    const existing = this.memoryLoopInFlight.get(botId);
+    if (existing) return existing;
+    const promise: Promise<ReflectionStatusView> = (async (): Promise<ReflectionStatusView> => {
+      try {
+        return await this.runMemoryLoopOnce(botId, options);
+      } finally {
+        this.memoryLoopInFlight.delete(botId);
+      }
+    })();
+    this.memoryLoopInFlight.set(botId, promise);
+    return promise;
+  }
+
+  private async runMemoryLoopOnce(
+    botId: string,
+    options: { trigger: "manual" | "idle"; nowMs?: number | undefined },
+  ): Promise<ReflectionStatusView> {
+    const { bot, memory } = this.memoryFor(botId);
+    const nowMs = options.nowMs ?? this.clockFn();
+    const manual = options.trigger === "manual";
+    try {
+      await memory.segmentChat({
+        force: manual,
+        idleThresholdMs: this.chatSegmentIdleMs,
+        nowMs,
+        modelCaller: this.segmentCallerFor(bot),
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      this.lastMemoryLoopError = error instanceof Error ? error : new Error(message);
+      try {
+        memory.recordReflectionStatus({
+          status: "failed",
+          reason: `Chat segmentation failed: ${message}`,
+        });
+      } catch {
+        // Status recording is best-effort against a broken store.
+      }
+      return this.reflectionStatusViewFor(bot, memory);
+    }
+
+    const pending = memory.reflectionPendingCounts();
+    if (pending.events === 0 && pending.episodes === 0) {
+      return this.reflectionStatusViewFor(bot, memory);
+    }
+    if (!manual) {
+      const lastActivity = memory.lastEventTimestampMs();
+      if (lastActivity !== null && nowMs - lastActivity < this.reflectionIdleMs) {
+        return this.reflectionStatusViewFor(bot, memory);
+      }
+    }
+    try {
+      await memory.reflect(this.reflectionCallerFor(bot));
+    } catch (error) {
+      // The engine already recorded `failed` + reason; keep it for the timer path.
+      this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
+    }
+    return this.reflectionStatusViewFor(bot, memory);
+  }
+
+  /**
+   * One idle memory-loop sweep over every bound Bot session (the
+   * timer tick and the test/manual entry point): each Bot segments
+   * and reflects only past its idle thresholds with new material.
+   * Per-Bot failures are isolated and recorded, never thrown.
+   */
+  async sweepIdleMemory(nowMs?: number): Promise<ReflectionStatusView[]> {
+    const views: ReflectionStatusView[] = [];
+    for (const bot of this.store.listBots()) {
+      if (bot.sessionId === null) continue;
+      try {
+        views.push(await this.runMemoryLoopForBot(bot.botId, { trigger: "idle", nowMs }));
+      } catch (error) {
+        this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
+        try {
+          views.push(await this.reflectionStatus(bot.botId));
+        } catch {
+          // Unknown Bot between listing and reading: skip it in this sweep.
+        }
+      }
+    }
+    return views;
+  }
+
+  /** Start the periodic idle memory-loop timer (see `memoryLoopIntervalMs`). */
+  startMemoryLoopTimer(intervalMs: number): void {
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError(`Invalid memory loop interval: ${intervalMs}`);
+    }
+    this.stopMemoryLoopTimer();
+    this.memoryLoopTimer = setInterval(() => {
+      void this.sweepIdleMemory().catch((error: unknown) => {
+        this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
+      });
+    }, intervalMs);
+    this.memoryLoopTimer.unref?.();
+  }
+
+  stopMemoryLoopTimer(): void {
+    if (this.memoryLoopTimer !== null) {
+      clearInterval(this.memoryLoopTimer);
+      this.memoryLoopTimer = null;
+    }
+  }
+
+  /** The segment summarizer for one Bot: explicit caller, else the one-shot path. */
+  private segmentCallerFor(bot: BotRecord): ChatSegmentModelCaller {
+    const direct = this.segmentModelCallerOption;
+    if (direct) {
+      return (input) => direct(input);
+    }
+    return async (input) => {
+      const runner = this.runReflectionOneShotOption;
+      if (!runner && !this.resolveSessionHost()?.makeWorkspace) return null;
+      const requestId = `segment:${bot.botId}:${randomUUID()}`;
+      const prompt = buildChatSegmentPrompt(input);
+      const text = runner
+        ? await runner({ bot, model: bot.reflectModel ?? null, prompt, requestId })
+        : await this.runHostOneShot(bot, { model: bot.reflectModel ?? null, prompt, requestId });
+      if (text === null || text.trim().length === 0) return null;
+      return parseChatSegmentOneShotOutput(text);
+    };
+  }
+
+  /** The reflection model caller for one Bot: explicit caller, else the one-shot path. */
+  private reflectionCallerFor(bot: BotRecord): ReflectionModelCaller {
+    const direct = this.reflectionModelCallerOption;
+    if (direct) {
+      return (input) => direct(input);
+    }
+    return async (input) => this.runReflectionViaOneShot(bot, input);
+  }
+
+  private async runReflectionViaOneShot(
+    bot: BotRecord,
+    input: ReflectionModelInput,
+  ): Promise<ReflectionModelOutput | null> {
+    const runner = this.runReflectionOneShotOption;
+    if (!runner && !this.resolveSessionHost()?.makeWorkspace) {
+      // No host (headless) and no injected runner: the engine records
+      // `skipped` from this null, with the cursor untouched.
+      return null;
+    }
+    const prompt = buildReflectionPrompt(input);
+    const requestId = `reflect:${bot.botId}:${randomUUID()}`;
+    const text = runner
+      ? await runner({ bot, model: bot.reflectModel ?? null, prompt, requestId })
+      : await this.runHostOneShot(bot, { model: bot.reflectModel ?? null, prompt, requestId });
+    if (text === null || text.trim().length === 0) return null;
+    return parseReflectionOneShotOutput(text);
+  }
+
+  /**
+   * The default one-shot runner over the resolved `SessionHost`: a
+   * fresh blank session (named per attempt, never the Bot's bound
+   * session, so its transcript is fully isolated from the primary
+   * chat), one `SessionControl.send` with a unique request id, then
+   * a poll of `answer()` for the plugin-authored reply. Returns
+   * `null` when no host is resolvable; throws on timeout/protocol
+   * failure so reflection records `failed` and keeps its cursor.
+   */
+  private async runHostOneShot(
+    bot: BotRecord,
+    input: { model: string | null; prompt: string; requestId: string },
+  ): Promise<string | null> {
+    const host = this.resolveSessionHost();
+    if (!host?.makeWorkspace) return null;
+    if (typeof host.sessionControl !== "function") {
+      throw new Error("Reflection one-shot unavailable: session host has no session control");
+    }
+    const workspace = this.store.getWorkspace(bot.workspaceId);
+    if (!workspace) throw new Error(`Unknown workspace for reflection bot: ${bot.workspaceId}`);
+    const startedAt = Date.now();
+    const made = await host.makeWorkspace({
+      name: `workbench-reflect-${bot.botId}-${randomUUID().slice(0, 8)}`,
+      model: input.model,
+      location: workspace.dir,
+      shared: false,
+    });
+    const control = host.sessionControl(made.sessionId);
+    if (!control) {
+      throw new Error(`Reflection one-shot unavailable: no session control for ${made.sessionId}`);
+    }
+    await control.send({
+      text: input.prompt,
+      author: workbenchSessionAuthor(),
+      requestId: input.requestId,
+    });
+    const deadline = startedAt + this.reflectionOneShotTimeoutMs;
+    for (;;) {
+      const answer = await control.answer({ entries: 20 });
+      const match = [...(answer.answers ?? [])]
+        .reverse()
+        .find((record) => reflectionAnswerMatches(record, startedAt));
+      if (match && answer.state === "idle") return match.text;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Reflection one-shot timed out after ${this.reflectionOneShotTimeoutMs}ms waiting for session ${made.sessionId}`,
+        );
+      }
+      await sleepMs(REFLECTION_ONE_SHOT_POLL_MS);
+    }
+  }
+
   /**
    * Start the periodic idle sweep. An explicit idle-bot source is
    * required — the `source` argument or the `listIdleBots` host option —
@@ -772,6 +1320,74 @@ export class WorkbenchServer implements WorkbenchBridge {
         return this.bookmark(memory, bot, input as MemoryBookmarkInput);
     }
     throw new Error(`Unknown memory tool: ${tool}`);
+  }
+
+  /**
+   * PR-12 event capture (worker → server, sole writer): append the
+   * Bot session's real user/Bot messages and tool calls/results to
+   * `events.sqlite`. Every row is secret-redacted by the memory
+   * core and deduped by its idempotency key, so the worker may
+   * re-send its whole visible history on every request without
+   * ever duplicating a row (streaming chunks, reconnects, restarts,
+   * repeated hooks). Bot/workspace/session identity always comes
+   * from the registry resolution of `sessionId`, never from the
+   * payload. Malformed entries are counted `skipped`, not fatal.
+   */
+  async captureEvents(sessionId: string, input: CaptureBotEventsInput): Promise<CaptureBotEventsResult> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const events = Array.isArray(input?.events) ? input.events : [];
+    let captured = 0;
+    let duplicates = 0;
+    let skipped = 0;
+    const eventIds: number[] = [];
+    for (const event of events.slice(0, CAPTURE_BATCH_LIMIT)) {
+      if (event === null || typeof event !== "object") {
+        skipped += 1;
+        continue;
+      }
+      const actor = event.actor;
+      const kind = event.kind;
+      if (
+        (actor !== "user" && actor !== "bot") ||
+        (kind !== "message" && kind !== "tool_call" && kind !== "tool_result") ||
+        typeof event.content !== "string" ||
+        event.content.trim().length === 0
+      ) {
+        skipped += 1;
+        continue;
+      }
+      const content: string = event.content;
+      const ts =
+        typeof event.ts === "string" && Number.isFinite(Date.parse(event.ts)) ? event.ts : undefined;
+      let dedupeKey =
+        typeof event.dedupeKey === "string" && event.dedupeKey.trim().length > 0
+          ? event.dedupeKey.trim().slice(0, 256)
+          : null;
+      if (dedupeKey === null) {
+        dedupeKey = `auto:${createHash("sha256")
+          .update(`${sessionId}|${actor}|${kind}|${ts ?? ""}|${content}`)
+          .digest("hex")}`;
+      }
+      const existing = memory.findEventByDedupeKey(dedupeKey);
+      if (existing) {
+        duplicates += 1;
+        eventIds.push(existing.id);
+        continue;
+      }
+      const meta = sanitizeCaptureMeta(event.meta);
+      const record = memory.append({
+        actor,
+        kind,
+        content,
+        sessionId: bot.sessionId ?? sessionId,
+        dedupeKey,
+        ...(ts !== undefined ? { ts } : {}),
+        ...(meta !== undefined ? { meta } : {}),
+      });
+      captured += 1;
+      eventIds.push(record.id);
+    }
+    return { captured, duplicates, skipped, eventIds };
   }
 
   async evaluateSteward(sessionId: string, input: StewardInput): Promise<StewardDecision> {
@@ -1169,16 +1785,126 @@ export class WorkbenchServer implements WorkbenchBridge {
     return { botId, workspaceId: bot.workspaceId, layer, content: savedContent, eventId: event.id };
   }
 
-  /** The cognition panel: current text, the newest 5 history versions, and pending checks. */
+  private episodeTimelineEntry(episode: EpisodeRecord): EpisodeTimelineEntry {
+    return {
+      id: episode.id,
+      kind: episode.kind,
+      title: episode.title,
+      summary: episode.summary,
+      ts: episode.ts,
+      startEventId: episode.start_event_id,
+      endEventId: episode.end_event_id,
+    };
+  }
+
+  /** The cognition panel: current text, the newest 5 history versions, pending checks, timeline, reflection status. */
   async cognitionPanel(botId: string): Promise<CognitionPanelView> {
-    const { memory } = this.memoryFor(botId);
+    const { bot, memory } = this.memoryFor(botId);
     const names = memory.listCognitionHistory().slice(-MAX_HISTORY_SHOWN).reverse();
     return {
       botId,
       current: memory.readCognition(),
       history: names.map((name) => ({ name, content: memory.readCognitionHistoryEntry(name) })),
       pendingChecks: memory.readPendingChecks(),
+      episodes: memory.episodeTimeline({ limit: 50 }).map((episode) => this.episodeTimelineEntry(episode)),
+      reflectionStatus: this.reflectionStatusViewFor(bot, memory),
     };
+  }
+
+  /**
+   * Manual cognition save (UI bridge only): the replaced version is
+   * archived to `cognition.history/` (newest 5 kept) under the
+   * cognition lock, and the change rides the PR-11 delta tail.
+   */
+  async saveCognition(botId: string, content: string): Promise<SaveCognitionResult> {
+    if (typeof content !== "string") throw new TypeError("saveCognition requires string content");
+    const { bot, memory } = this.memoryFor(botId);
+    const rewrite = memory.saveCognition(content);
+    const event = memory.append({
+      actor: "user",
+      kind: "cognition_saved",
+      content: `Cognition saved by the user (${rewrite.content.length} chars)`,
+      sessionId: bot.sessionId ?? botId,
+      meta: { botId },
+    });
+    return { botId, content: rewrite.content, eventId: event.id, panel: await this.cognitionPanel(botId) };
+  }
+
+  /**
+   * Approve/dismiss one pending check (UI bridge ONLY — there is
+   * deliberately no model-side equivalent, so no Bot tool can ever
+   * write `conventions.md`). Approving a proposal appends the
+   * (possibly tweaked) wording with its `[#e<id>]` anchor to the
+   * chosen layer; the next Bot request re-reads the layer files,
+   * so the convention applies from the next request on.
+   */
+  async resolvePendingCheck(
+    botId: string,
+    input: ResolvePendingCheckInput,
+  ): Promise<ResolvePendingCheckResult> {
+    if (!input || typeof input !== "object") throw new TypeError("resolvePendingCheck requires an input object");
+    const checkId = typeof input.checkId === "string" ? input.checkId.trim() : "";
+    if (checkId.length === 0) throw new TypeError("resolvePendingCheck requires a non-empty checkId");
+    if (input.action !== "approve" && input.action !== "dismiss") {
+      throw new RangeError(`resolvePendingCheck action must be approve or dismiss, got: ${String(input.action)}`);
+    }
+    const layer =
+      input.layer === "global" || input.layer === "workspace" || input.layer === "bot"
+        ? input.layer
+        : input.layer == null
+          ? undefined
+          : (() => {
+              throw new RangeError(
+                `Unknown conventions layer: ${String(input.layer)} (expected global, workspace, or bot)`,
+              );
+            })();
+    const { bot, memory } = this.memoryFor(botId);
+    let check;
+    let appended = false;
+    if (input.action === "dismiss") {
+      check = memory.dismissPendingCheck(checkId);
+    } else {
+      const resolution = memory.approvePendingCheck(checkId, {
+        ...(layer !== undefined ? { layer } : {}),
+        ...(typeof input.text === "string" ? { text: input.text } : {}),
+      });
+      check = resolution.check;
+      appended = resolution.appended;
+    }
+    memory.append({
+      actor: "user",
+      kind: "pending_check_resolved",
+      content: `Pending check ${input.action === "approve" ? "approved" : "dismissed"} by the user (${checkId})`,
+      sessionId: bot.sessionId ?? botId,
+      meta: {
+        botId,
+        checkId,
+        action: input.action,
+        ...(check.resolvedLayer ? { layer: check.resolvedLayer } : {}),
+      },
+    });
+    return { botId, check, appended, panel: await this.cognitionPanel(botId) };
+  }
+
+  /** The episode timeline (UI bridge): episodes newest first. */
+  async episodeTimeline(botId: string): Promise<EpisodeTimelineView> {
+    const { memory } = this.memoryFor(botId);
+    return {
+      botId,
+      episodes: memory.episodeTimeline({ limit: 100 }).map((episode) => this.episodeTimelineEntry(episode)),
+    };
+  }
+
+  /** The raw events inside one episode (UI bridge, timeline expand). */
+  async episodeEvents(botId: string, episodeId: string): Promise<EpisodeEventsView> {
+    const parsed = Number(episodeId);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new TypeError(`episodeId must be a positive integer, got: ${String(episodeId)}`);
+    }
+    const { memory } = this.memoryFor(botId);
+    const events = memory.episodeEvents(parsed);
+    if (events === undefined) throw new Error(`Unknown episode: ${parsed}`);
+    return { botId, episodeId: parsed, events };
   }
 
   /**
@@ -2409,6 +3135,8 @@ export function workbenchBridgeImplementation(
       withHost(() => bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput)),
     updateBotProfile: async (args) =>
       withHost(() => bridge.updateBotProfile(args.sessionId, (args.input ?? {}) as BotProfileInput)),
+    captureEvents: async (args) =>
+      withHost(() => bridge.captureEvents(args.sessionId, (args.input ?? {}) as CaptureBotEventsInput)),
   };
 }
 
@@ -2444,6 +3172,12 @@ export interface WorkbenchUiServer {
   updateBotProfileForBot(botId: string, input: BotProfileInput): Promise<BotRecord>;
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
+  saveCognition(botId: string, content: string): Promise<SaveCognitionResult>;
+  resolvePendingCheck(botId: string, input: ResolvePendingCheckInput): Promise<ResolvePendingCheckResult>;
+  episodeTimeline(botId: string): Promise<EpisodeTimelineView>;
+  episodeEvents(botId: string, episodeId: string): Promise<EpisodeEventsView>;
+  reflectionStatus(botId: string): Promise<ReflectionStatusView>;
+  requestReflection(botId: string): Promise<ReflectionStatusView>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
   ensureBotSessionView(botId: string): Promise<WorkbenchBotView>;
   createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceRecord>;
@@ -2512,6 +3246,22 @@ export function workbenchUiImplementation(
           ...(typeof args.profile === "string" ? { profile: args.profile } : {}),
         }),
       ),
+    saveCognition: async (args) =>
+      withHost(() => server.saveCognition(args.botId as string, args.content as string)),
+    resolvePendingCheck: async (args) =>
+      withHost(() =>
+        server.resolvePendingCheck(args.botId as string, {
+          checkId: args.checkId as string,
+          action: args.action as "approve" | "dismiss",
+          ...(typeof args.layer === "string" ? { layer: args.layer as ConventionLayer } : {}),
+          ...(typeof args.text === "string" ? { text: args.text } : {}),
+        }),
+      ),
+    episodeTimeline: async (args) => withHost(() => server.episodeTimeline(args.botId as string)),
+    episodeEvents: async (args) =>
+      withHost(() => server.episodeEvents(args.botId as string, args.episodeId as string)),
+    reflectionStatus: async (args) => withHost(() => server.reflectionStatus(args.botId as string)),
+    requestReflection: async (args) => withHost(() => server.requestReflection(args.botId as string)),
   };
 }
 
@@ -2544,6 +3294,12 @@ export interface DefaultServerFacetOptions {
   dataDir?: string;
   /** Reconciler interval; defaults to `DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS`. */
   delegationReconcileIntervalMs?: number;
+  /**
+   * PR-12 memory-loop interval; defaults to
+   * `DEFAULT_MEMORY_LOOP_INTERVAL_MS` (one minute). `0` disables
+   * the idle segmentation/reflection sweep.
+   */
+  memoryLoopIntervalMs?: number;
   /**
    * Per-instance host builder (tests): given one Served instance's
    * `PartSelf`, return the session host bound to THAT instance's
@@ -2645,6 +3401,9 @@ export function buildProductionWorkbenchServer(
     ...(sessionHost !== undefined ? { sessionHost } : {}),
     delegationReconcileIntervalMs:
       options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+    ...(options.memoryLoopIntervalMs !== undefined
+      ? { memoryLoopIntervalMs: options.memoryLoopIntervalMs }
+      : {}),
   });
 }
 
@@ -2685,6 +3444,8 @@ export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}
           sessionHost: pickActiveHost,
           delegationReconcileIntervalMs:
             options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+          memoryLoopIntervalMs:
+            options.memoryLoopIntervalMs ?? DEFAULT_MEMORY_LOOP_INTERVAL_MS,
         });
       }
       if (instanceHost) {

@@ -22,8 +22,11 @@ CREATE TABLE IF NOT EXISTS events (
   actor         TEXT    NOT NULL CHECK (actor IN ('user', 'bot', 'agent', 'system')),
   kind          TEXT    NOT NULL,
   content       TEXT    NOT NULL,
-  meta_json     TEXT    NOT NULL DEFAULT '{}'
+  meta_json     TEXT    NOT NULL DEFAULT '{}',
+  dedupe_key    TEXT
 );
+-- PR-12 capture idempotency index is created by migratePr12Columns
+-- (after the column is guaranteed to exist on pre-PR-12 databases).
 CREATE INDEX IF NOT EXISTS events_session ON events (session_id, id);
 CREATE INDEX IF NOT EXISTS events_scope   ON events (scope, workspace_id, bot_id, id);
 
@@ -68,7 +71,12 @@ CREATE TABLE IF NOT EXISTS reflection_state (
   bot_id           TEXT PRIMARY KEY,
   last_event_id    INTEGER NOT NULL DEFAULT 0,
   last_episode_id  INTEGER NOT NULL DEFAULT 0,
-  updated_at       TEXT NOT NULL
+  updated_at       TEXT NOT NULL,
+  -- PR-12 reflection status surface (idle/running/succeeded/skipped/
+  -- failed + reason + last run time); defaults keep legacy rows idle.
+  status           TEXT NOT NULL DEFAULT 'idle',
+  reason           TEXT NOT NULL DEFAULT '',
+  last_run_at      TEXT NOT NULL DEFAULT ''
 );
 
 -- Session Steward persistence (PR-2). CREATE TABLE IF NOT EXISTS makes this
@@ -230,6 +238,33 @@ CREATE INDEX IF NOT EXISTS steward_operations_bot ON steward_operations (bot_id,
   });
 }
 
+/**
+ * PR-12 migrations for pre-PR-12 databases: `events.dedupe_key` (plus
+ * its partial unique index) and the `reflection_state` status columns.
+ * Fresh databases already have both from SCHEMA_SQL; existing rows
+ * read back as keyless / idle, so this is a pure additive upgrade.
+ */
+function migratePr12Columns(db: DatabaseSync): void {
+  const eventColumns = db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>;
+  if (!eventColumns.some((column) => column.name === "dedupe_key")) {
+    db.exec("ALTER TABLE events ADD COLUMN dedupe_key TEXT");
+  }
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS events_dedupe ON events (dedupe_key) WHERE dedupe_key IS NOT NULL",
+  );
+  const stateColumns = db.prepare("PRAGMA table_info(reflection_state)").all() as Array<{
+    name: string;
+  }>;
+  const addStateColumn = (name: string, ddl: string): void => {
+    if (!stateColumns.some((column) => column.name === name)) {
+      db.exec(`ALTER TABLE reflection_state ADD COLUMN ${ddl}`);
+    }
+  };
+  addStateColumn("status", "status TEXT NOT NULL DEFAULT 'idle'");
+  addStateColumn("reason", "reason TEXT NOT NULL DEFAULT ''");
+  addStateColumn("last_run_at", "last_run_at TEXT NOT NULL DEFAULT ''");
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -238,6 +273,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
   migrateEpisodesSourceColumn(db);
   migrateBotSessionsColumns(db);
   migrateStewardOperationColumns(db);
+  migratePr12Columns(db);
   return db;
 }
 

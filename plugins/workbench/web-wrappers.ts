@@ -23,6 +23,8 @@ import {
   type CognitionPanelView,
   type ConventionLayer,
   type ConventionsView,
+  type EpisodeEventsView,
+  type EventRecord,
   type LayeredConventionsView,
   type WorkbenchBotView,
   type WorkbenchSnapshot,
@@ -45,6 +47,7 @@ import {
   type CreateWorkspaceBotField,
   type CreateWorkspaceBotFormState,
   type CreateWorkspaceBotFormValues,
+  type PendingCheckDraft,
   type UiEnv,
 } from "./ui.ts";
 import {
@@ -394,6 +397,11 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   const [draftOwnerA] = useStateHook<{ botId: string | null }>({ botId: null });
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
   const [selectedHistory, setSelectedHistory] = useStateHook("");
+  // PR-12: cognition editor draft, pending-check drafts, timeline expansion.
+  const [cognitionDraft, setCognitionDraft] = useStateHook<string | null>(null);
+  const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
+  const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
+  const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
   const [conventionsOpen, setConventionsOpen] = useStateHook(true);
   const [cognitionOpen, setCognitionOpen] = useStateHook(true);
   const [error, setError] = useStateHook<string | null>(null);
@@ -414,6 +422,10 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
             setLayerDrafts({});
             setProfileDrafts({});
             setConvLayer("bot");
+            setCognitionDraft(null);
+            setPendingDrafts({});
+            setExpandedEpisodeIds([]);
+            setEpisodeEventsById({});
           }
           const [nextLayered, nextCognition] = await Promise.all([
             callUi<LayeredConventionsView>(plain, "readLayeredConventions", { botId }),
@@ -514,6 +526,63 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         await callUi(plain, "rollbackCognition", { botId: rollbackBotId, historyName: name });
         setSelectedHistory("");
       }),
+    onCognitionDraft: (_botId, content) => setCognitionDraft(content),
+    onSaveCognition: (saveBotId, content) =>
+      runAction(async () => {
+        await callUi(plain, "saveCognition", { botId: saveBotId, content });
+        setCognitionDraft(null);
+      }),
+    onPendingDraft: (_botId, checkId, patch) => {
+      const next: PendingCheckDraft = {
+        ...pendingDrafts[checkId],
+        ...(patch.layer !== undefined ? { layer: patch.layer } : {}),
+        ...(patch.text !== undefined ? { text: patch.text } : {}),
+      };
+      setPendingDrafts({ ...pendingDrafts, [checkId]: next });
+    },
+    onApprovePendingCheck: (approveBotId, checkId, layer, text) =>
+      runAction(async () => {
+        await callUi(plain, "resolvePendingCheck", {
+          botId: approveBotId,
+          checkId,
+          action: "approve",
+          layer,
+          text,
+        });
+      }),
+    onDismissPendingCheck: (dismissBotId, checkId) =>
+      runAction(async () => {
+        await callUi(plain, "resolvePendingCheck", {
+          botId: dismissBotId,
+          checkId,
+          action: "dismiss",
+        });
+      }),
+    onExpandEpisode: (expandBotId, episodeId) => {
+      const expanding = !expandedEpisodeIds.includes(episodeId);
+      setExpandedEpisodeIds(
+        expanding
+          ? [...expandedEpisodeIds, episodeId]
+          : expandedEpisodeIds.filter((id) => id !== episodeId),
+      );
+      if (expanding && episodeEventsById[episodeId] === undefined) {
+        void (async () => {
+          try {
+            const view = await callUi<EpisodeEventsView>(plain, "episodeEvents", {
+              botId: expandBotId,
+              episodeId: String(episodeId),
+            });
+            setEpisodeEventsById({ ...episodeEventsById, [episodeId]: view.events });
+          } catch (caught) {
+            setError(errorText(caught));
+          }
+        })();
+      }
+    },
+    onRequestReflection: (reflectBotId) =>
+      runAction(async () => {
+        await callUi(plain, "requestReflection", { botId: reflectBotId });
+      }),
     onCommandRollover: rollover,
     onToggleConventionsPanel: () => setConventionsOpen(!conventionsOpen),
     onToggleCognitionPanel: () => setCognitionOpen(!cognitionOpen),
@@ -552,6 +621,10 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
           panel: cognition,
           expanded: cognitionOpen,
           ...(selectedHistory ? { selectedHistoryName: selectedHistory } : {}),
+          cognitionDraft,
+          pendingDrafts,
+          expandedEpisodeIds,
+          episodeEventsById,
         },
         env,
       ),
@@ -1134,6 +1207,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
   const [selectedHistoryName, setSelectedHistoryName] = useStateHook("");
   const [pendingChecksDone, setPendingChecksDone] = useStateHook<readonly string[]>([]);
+  // PR-12: cognition draft, pending-check drafts, timeline expansion cache.
+  const [cognitionDraft, setCognitionDraft] = useStateHook<string | null>(null);
+  const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
+  const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
+  const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
   const [handoffBotId, setHandoffBotId] = useStateHook("");
   const [confirmingArchiveFor, setConfirmingArchiveFor] = useStateHook<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useStateHook(false);
@@ -1190,6 +1268,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       setProfileNameDraft(null);
       setProfileDraft(null);
       setConventionLayer("bot");
+      setCognitionDraft(null);
+      setPendingDrafts({});
+      setExpandedEpisodeIds([]);
+      setEpisodeEventsById({});
     }
     let live = true;
     void (async () => {
@@ -1418,6 +1500,57 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       await callUi(plain, "rollbackCognition", { botId, historyName });
       setNotice(m.rolledBackMsg);
       setSelectedHistoryName("");
+      refresh();
+    });
+  };
+
+  const saveCognitionManual = (botId: string, content: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "saveCognition", { botId, content });
+      setCognitionDraft(null);
+      setNotice(m.cognitionSavedMsg);
+      refresh();
+    });
+  };
+
+  const resolvePendingCheckAction = (
+    botId: string,
+    checkId: string,
+    action: "approve" | "dismiss",
+    layer?: ConventionLayer,
+    text?: string,
+  ): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "resolvePendingCheck", {
+        botId,
+        checkId,
+        action,
+        ...(layer !== undefined ? { layer } : {}),
+        ...(text !== undefined ? { text } : {}),
+      });
+      refresh();
+    });
+  };
+
+  const expandEpisode = (botId: string, episodeId: number): void => {
+    const expanding = !expandedEpisodeIds.includes(episodeId);
+    setExpandedEpisodeIds(
+      expanding ? [...expandedEpisodeIds, episodeId] : expandedEpisodeIds.filter((id) => id !== episodeId),
+    );
+    if (expanding && episodeEventsById[episodeId] === undefined) {
+      void runGuarded(async () => {
+        const view = await callUi<EpisodeEventsView>(plain, "episodeEvents", {
+          botId,
+          episodeId: String(episodeId),
+        });
+        setEpisodeEventsById({ ...episodeEventsById, [episodeId]: view.events });
+      });
+    }
+  };
+
+  const requestReflectionNow = (botId: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "requestReflection", { botId });
       refresh();
     });
   };
@@ -1673,6 +1806,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       cognition,
       selectedHistoryName,
       pendingChecksDone,
+      cognitionDraft,
+      pendingDrafts,
+      expandedEpisodeIds,
+      episodeEventsById,
       handoffBotId,
       confirmingArchiveRecordId: confirmingArchiveFor,
       paletteOpen,
@@ -1753,6 +1890,21 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onSaveBotProfile: saveBotProfile,
       onSelectHistory: (name) => setSelectedHistoryName(name),
       onRollbackCognition: rollbackCognition,
+      onCognitionDraft: (content) => setCognitionDraft(content),
+      onSaveCognition: saveCognitionManual,
+      onPendingDraft: (checkId, patch) => {
+        const next: PendingCheckDraft = {
+          ...pendingDrafts[checkId],
+          ...(patch.layer !== undefined ? { layer: patch.layer } : {}),
+          ...(patch.text !== undefined ? { text: patch.text } : {}),
+        };
+        setPendingDrafts({ ...pendingDrafts, [checkId]: next });
+      },
+      onApprovePendingCheck: (botId, checkId, layer, text) =>
+        resolvePendingCheckAction(botId, checkId, "approve", layer, text),
+      onDismissPendingCheck: (botId, checkId) => resolvePendingCheckAction(botId, checkId, "dismiss"),
+      onExpandEpisode: expandEpisode,
+      onRequestReflection: requestReflectionNow,
       onRollover: requestRollover,
       onCancelDelegation: cancelDelegation,
       onTogglePendingCheck: (checkId) =>

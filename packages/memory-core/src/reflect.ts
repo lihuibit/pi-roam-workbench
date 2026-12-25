@@ -15,6 +15,7 @@ import {
   validateAnchors,
   type AnchorValidation,
   type CognitionRewriteResult,
+  type ConventionLayer,
   type MemoryFiles,
   type PendingCheck,
   type PendingCheckStatus,
@@ -38,11 +39,24 @@ import { buildConventionsBlock } from "./render.ts";
 
 export const REFLECTION_EPISODE_SOURCE = "reflection";
 
+/** Reason recorded when no reflection model is available (status `skipped`). */
+export const REFLECTION_NO_MODEL_REASON =
+  "No reflection model available: configure reflectModel or inject a reflection model caller";
+
+/** Lifecycle states surfaced by the reflection-status UI (PR-12). */
+export type ReflectionStatus = "idle" | "running" | "succeeded" | "skipped" | "failed";
+
 export interface ReflectionState {
   bot_id: string;
   last_event_id: number;
   last_episode_id: number;
   updated_at: string;
+  /** Last recorded reflection lifecycle state (`idle` until the first pass). */
+  status: ReflectionStatus;
+  /** Human-readable detail for the current status (failure/skipped reason). */
+  reason: string;
+  /** ISO time of the last reflection attempt that reached a model/skip decision. */
+  last_run_at: string;
 }
 
 export interface ReflectionModelInput {
@@ -52,6 +66,8 @@ export interface ReflectionModelInput {
   conventions: string;
   currentCognition: string;
   events: EventRecord[];
+  /** The `bookmark` subset of `events` (hard-rule bookmarks become proposals). */
+  bookmarks: EventRecord[];
   episodes: EpisodeRecord[];
   lastEventId: number;
   lastEpisodeId: number;
@@ -60,9 +76,21 @@ export interface ReflectionModelInput {
 
 export interface ReflectionPendingCheckInput {
   id?: string | undefined;
+  /**
+   * `proposal`: a hard-rule bookmark becomes a suggested convention
+   * awaiting user confirmation (needs `suggestedText`). `conflict`
+   * (default): an existing convention is suspected outdated.
+   */
+  type?: "proposal" | "conflict" | undefined;
+  /** Proposal only: layer suggested to the user (validated here; never auto-written). */
+  suggestedLayer?: ConventionLayer | string | null | undefined;
+  /** Proposal only: the suggested convention wording (user's original words). */
+  suggestedText?: string | null | undefined;
   conventionEventId?: number | null | undefined;
-  conventionExcerpt: string;
-  suspicion: string;
+  /** Existing convention wording (conflicts) or the proposal wording fallback. */
+  conventionExcerpt?: string | undefined;
+  /** Why this needs the user; proposals get a default when omitted. */
+  suspicion?: string | undefined;
   evidenceEventIds?: number[] | undefined;
   status?: string | undefined;
   createdAt?: string | undefined;
@@ -83,7 +111,12 @@ export interface ReflectionModelOutput {
   episodes?: ReflectionEpisodeInput[] | undefined;
 }
 
-export type ReflectionModelResult = string | ReflectionModelOutput;
+/**
+ * What a reflection model caller returns. `null`/`undefined` is the
+ * explicit "no model available" signal (PR-12): the pass records
+ * status `skipped`, never advances the cursor, and never throws.
+ */
+export type ReflectionModelResult = string | ReflectionModelOutput | null | undefined;
 
 export type ReflectionModelCaller = (
   input: ReflectionModelInput,
@@ -110,7 +143,7 @@ export interface ReflectionEngineOptions {
 }
 
 export interface ReflectionResult {
-  status: "updated" | "noop";
+  status: "updated" | "noop" | "skipped";
   reason: string;
   /** True when cognition.md was actually rewritten. */
   changed: boolean;
@@ -133,6 +166,23 @@ export interface AdvanceReflectionWatermarkInput {
   lastEventId?: number | undefined;
   lastEpisodeId?: number | undefined;
   updatedAt?: string | undefined;
+  /** Lifecycle state recorded alongside the move (default `succeeded`). */
+  status?: ReflectionStatus | undefined;
+  reason?: string | undefined;
+}
+
+const REFLECTION_STATUSES: ReadonlySet<string> = new Set([
+  "idle",
+  "running",
+  "succeeded",
+  "skipped",
+  "failed",
+]);
+
+function mapReflectionStatus(value: unknown): ReflectionStatus {
+  return typeof value === "string" && REFLECTION_STATUSES.has(value)
+    ? (value as ReflectionStatus)
+    : "idle";
 }
 
 /** Persisted reflection cursor for a bot (defaults to 0/0 when never run). */
@@ -141,13 +191,104 @@ export function getReflectionState(db: DatabaseSync, botId: string): ReflectionS
   const row = db.prepare("SELECT * FROM reflection_state WHERE bot_id = ?").get(botId) as
     | Record<string, unknown>
     | undefined;
-  if (!row) return { bot_id: botId, last_event_id: 0, last_episode_id: 0, updated_at: "" };
+  if (!row) {
+    return {
+      bot_id: botId,
+      last_event_id: 0,
+      last_episode_id: 0,
+      updated_at: "",
+      status: "idle",
+      reason: "",
+      last_run_at: "",
+    };
+  }
   const asNum = (v: unknown): number => (typeof v === "bigint" ? Number(v) : Number(v ?? 0));
   return {
     bot_id: String(row.bot_id),
     last_event_id: asNum(row.last_event_id),
     last_episode_id: asNum(row.last_episode_id),
     updated_at: typeof row.updated_at === "string" ? row.updated_at : "",
+    status: mapReflectionStatus(row.status),
+    reason: typeof row.reason === "string" ? row.reason : "",
+    last_run_at: typeof row.last_run_at === "string" ? row.last_run_at : "",
+  };
+}
+
+/**
+ * Record a reflection lifecycle transition (running/skipped/failed)
+ * WITHOUT touching the cursor: the watermark only ever moves inside
+ * `advanceReflectionWatermark` after a successful commit. Creates
+ * the state row (cursor 0/0) when the Bot has never reflected.
+ */
+export function recordReflectionStatus(
+  db: DatabaseSync,
+  botId: string,
+  input: { status: ReflectionStatus; reason?: string | undefined; now?: string | undefined },
+): ReflectionState {
+  requireBotId(botId);
+  if (!REFLECTION_STATUSES.has(input.status)) {
+    throw new RangeError(`Invalid reflection status: ${input.status}`);
+  }
+  const stamp = input.now ?? new Date().toISOString();
+  db.prepare(
+    `INSERT INTO reflection_state (bot_id, last_event_id, last_episode_id, updated_at, status, reason, last_run_at)
+     VALUES (?, 0, 0, ?, ?, ?, ?)
+     ON CONFLICT (bot_id) DO UPDATE SET
+       updated_at = excluded.updated_at,
+       status = excluded.status,
+       reason = excluded.reason,
+       last_run_at = excluded.last_run_at`,
+  ).run(botId, stamp, input.status, input.reason ?? "", stamp);
+  return getReflectionState(db, botId);
+}
+
+/** What a reflection pass would consume right now (post-cursor counts for the status UI). */
+export interface ReflectionPendingCounts {
+  events: number;
+  bookmarks: number;
+  episodes: number;
+}
+
+/** Counts of visible events/bookmarks/episodes newer than the cursor. */
+export function getReflectionPendingCounts(
+  db: DatabaseSync,
+  botId: string,
+  workspaceId?: string | null | undefined,
+): ReflectionPendingCounts {
+  requireBotId(botId);
+  const state = getReflectionState(db, botId);
+  const parts = ["scope = 'global'"];
+  const params: string[] = [];
+  if (workspaceId) {
+    parts.push("(scope = 'workspace' AND workspace_id = ?)");
+    params.push(workspaceId);
+  }
+  parts.push("(scope = 'bot' AND bot_id = ?)");
+  params.push(botId);
+  const visSql = `(${parts.join(" OR ")})`;
+  const countOf = (sql: string, ...args: Array<string | number>): number => {
+    const row = db.prepare(sql).get(...args) as Record<string, unknown> | undefined;
+    const value = row?.n;
+    return typeof value === "bigint" ? Number(value) : Number(value ?? 0);
+  };
+  return {
+    events: countOf(
+      `SELECT COUNT(*) AS n FROM events WHERE id > ? AND ${visSql}`,
+      state.last_event_id,
+      ...params,
+    ),
+    bookmarks: countOf(
+      `SELECT COUNT(*) AS n FROM events WHERE id > ? AND kind = 'bookmark' AND ${visSql}`,
+      state.last_event_id,
+      ...params,
+    ),
+    episodes: countOf(
+      `SELECT COUNT(*) AS n FROM episodes
+       WHERE id > ? AND ${visSql} AND (source IS NULL OR source <> ?)`,
+      state.last_episode_id,
+      ...params,
+      REFLECTION_EPISODE_SOURCE,
+    ),
   };
 }
 
@@ -167,14 +308,22 @@ export function advanceReflectionWatermark(
   if (!Number.isFinite(lastEpisodeId) || lastEpisodeId < 0) {
     throw new RangeError(`Invalid lastEpisodeId: ${lastEpisodeId}`);
   }
+  const stamp = input.updatedAt ?? new Date().toISOString();
+  const status = input.status ?? "succeeded";
+  if (!REFLECTION_STATUSES.has(status)) {
+    throw new RangeError(`Invalid reflection status: ${status}`);
+  }
   db.prepare(
-    `INSERT INTO reflection_state (bot_id, last_event_id, last_episode_id, updated_at)
-     VALUES (?, ?, ?, ?)
+    `INSERT INTO reflection_state (bot_id, last_event_id, last_episode_id, updated_at, status, reason, last_run_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (bot_id) DO UPDATE SET
        last_event_id = excluded.last_event_id,
        last_episode_id = excluded.last_episode_id,
-       updated_at = excluded.updated_at`,
-  ).run(botId, lastEventId, lastEpisodeId, input.updatedAt ?? new Date().toISOString());
+       updated_at = excluded.updated_at,
+       status = excluded.status,
+       reason = excluded.reason,
+       last_run_at = excluded.last_run_at`,
+  ).run(botId, lastEventId, lastEpisodeId, stamp, status, input.reason ?? "", stamp);
   return getReflectionState(db, botId);
 }
 
@@ -334,24 +483,104 @@ export class ReflectionEngine {
       };
     }
 
-    if (!modelCaller) {
-      throw new TypeError(
-        "Reflection requires an injected model caller (modelCaller); memory-core ships no model SDK",
-      );
-    }
-
-    const raw = await modelCaller({
-      botId: this.botId,
-      workspaceId: this.workspaceId,
-      conventions: buildConventionsBlock(this.files.readLayeredConventions()),
-      currentCognition,
-      events: deltaEvents,
-      episodes: deltaEpisodes,
+    const skippedResult = (): ReflectionResult => ({
+      ...base,
+      status: "skipped",
+      reason: REFLECTION_NO_MODEL_REASON,
+      changed: false,
+      modelCalled: false,
       lastEventId: state.last_event_id,
       lastEpisodeId: state.last_episode_id,
-      cognitionTokenBudget: budget,
+      cognition: currentCognition,
+      truncated: false,
+      rewrite: null,
+      anchorValidation: null,
+      pendingChecks: [],
+      episodesCreated: [],
     });
 
+    // No model configured (or the host reports none available): a
+    // clean `skipped`, never a crash, and the cursor stays put.
+    if (!modelCaller) {
+      this.safeRecordStatus("skipped", REFLECTION_NO_MODEL_REASON, nowIso);
+      return skippedResult();
+    }
+
+    this.safeRecordStatus("running", "Reflection in progress", nowIso);
+    let raw: string | ReflectionModelOutput;
+    try {
+      const called = await modelCaller({
+        botId: this.botId,
+        workspaceId: this.workspaceId,
+        conventions: buildConventionsBlock(this.files.readLayeredConventions()),
+        currentCognition,
+        events: deltaEvents,
+        bookmarks: deltaEvents.filter((event) => event.kind === "bookmark"),
+        episodes: deltaEpisodes,
+        lastEventId: state.last_event_id,
+        lastEpisodeId: state.last_episode_id,
+        cognitionTokenBudget: budget,
+      });
+      if (called == null) {
+        this.safeRecordStatus("skipped", REFLECTION_NO_MODEL_REASON, nowIso);
+        return skippedResult();
+      }
+      raw = called;
+    } catch (error) {
+      this.safeRecordStatus(
+        "failed",
+        error instanceof Error ? error.message : String(error),
+        nowIso,
+      );
+      throw error;
+    }
+
+    try {
+      return this.commitReflection({
+        raw,
+        budget,
+        nowIso,
+        state,
+        base,
+        currentCognition,
+        deltaEvents,
+        deltaEpisodes,
+      });
+    } catch (error) {
+      this.safeRecordStatus(
+        "failed",
+        error instanceof Error ? error.message : String(error),
+        nowIso,
+      );
+      throw error;
+    }
+  }
+
+  /** Record a lifecycle transition; a status-write failure never masks the real outcome. */
+  private safeRecordStatus(status: ReflectionStatus, reason: string, nowIso: () => string): void {
+    try {
+      recordReflectionStatus(this.db, this.botId, { status, reason, now: nowIso() });
+    } catch {
+      // The cursor/result of the pass itself is the source of truth.
+    }
+  }
+
+  private commitReflection(args: {
+    raw: string | ReflectionModelOutput;
+    budget: number;
+    nowIso: () => string;
+    state: ReflectionState;
+    base: {
+      eventsProcessed: number;
+      episodesProcessed: number;
+      fromEventId: number;
+      fromEpisodeId: number;
+    };
+    currentCognition: string;
+    deltaEvents: EventRecord[];
+    deltaEpisodes: EpisodeRecord[];
+  }): ReflectionResult {
+    const { raw, budget, nowIso, state, base, currentCognition, deltaEvents, deltaEpisodes } = args;
     const cognitionRaw = typeof raw === "string" ? raw : raw.cognition;
     if (typeof cognitionRaw !== "string" || cognitionRaw.trim().length === 0) {
       throw new Error("Reflection model returned empty cognition; refusing to commit");
@@ -374,8 +603,14 @@ export class ReflectionEngine {
       );
     }
 
-    const pending = this.preparePendingChecks(typeof raw === "string" ? [] : (raw.pendingChecks ?? []), nowIso());
-    const episodeSpecs = this.prepareEpisodeSpecs(typeof raw === "string" ? [] : (raw.episodes ?? []), deltaEvents);
+    const pending = this.preparePendingChecks(
+      typeof raw === "string" ? [] : (raw.pendingChecks ?? []),
+      nowIso(),
+    );
+    const episodeSpecs = this.prepareEpisodeSpecs(
+      typeof raw === "string" ? [] : (raw.episodes ?? []),
+      deltaEvents,
+    );
 
     // Commit phase: episodes, then pending checks, then the cognition
     // rewrite, and only then the watermark. Any earlier failure leaves
@@ -402,6 +637,8 @@ export class ReflectionEngine {
           ? (deltaEpisodes[deltaEpisodes.length - 1]?.id ?? state.last_episode_id)
           : state.last_episode_id,
       updatedAt: nowIso(),
+      status: "succeeded",
+      reason: "Reflection succeeded",
     });
 
     const updatedSomething = rewrite != null || addedPending.length > 0 || episodesCreated.length > 0;
@@ -429,9 +666,26 @@ export class ReflectionEngine {
     const usedIds = new Set(existing.map((check) => check.id));
     const prepared: PendingCheck[] = [];
     for (const item of inputs) {
-      const excerpt = (item.conventionExcerpt ?? "").trim();
-      const suspicion = (item.suspicion ?? "").trim();
+      // PR-12: a proposal carries its suggested wording in
+      // `suggestedText` (falling back to the excerpt); a conflict
+      // carries the existing convention's excerpt. Proposals get a
+      // default suspicion so a bare hard-rule bookmark still lands.
+      const suggestedText = (item.suggestedText ?? "").trim();
+      const isProposal = item.type === "proposal" || suggestedText.length > 0;
+      const excerpt = (isProposal && suggestedText.length > 0
+        ? suggestedText
+        : (item.conventionExcerpt ?? "").trim());
+      const suspicion =
+        (item.suspicion ?? "").trim() ||
+        (isProposal ? "Hard-rule bookmark proposed as a convention; awaiting user confirmation." : "");
       if (excerpt.length === 0 || suspicion.length === 0) continue;
+      const suggestedLayer: ConventionLayer | null = isProposal
+        ? item.suggestedLayer === "global" ||
+          item.suggestedLayer === "workspace" ||
+          item.suggestedLayer === "bot"
+          ? item.suggestedLayer
+          : "bot"
+        : null;
       // Evidence must exist and be visible to this bot.
       const evidenceEventIds: number[] = [];
       const seenEvidence = new Set<number>();
@@ -460,7 +714,12 @@ export class ReflectionEngine {
         id,
         // Scope is clamped to this bot (QA3): model-supplied scopes are
         // never trusted, so a check can never become globally visible.
+        // A proposal's *suggested* layer is data for the user's
+        // approval dialog only — nothing is written to any layer here.
         scope: "bot",
+        type: isProposal ? "proposal" : "conflict",
+        suggestedLayer,
+        suggestedText: isProposal ? excerpt : null,
         conventionEventId,
         conventionExcerpt: excerpt,
         suspicion,

@@ -20,7 +20,9 @@ import type {
   CognitionPanelView,
   ConventionLayer,
   CreateWorkspaceBotInput,
+  EventRecord,
   LayeredConventionsView,
+  ReflectionStatusView,
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
@@ -199,6 +201,24 @@ export interface UiEnv {
   onToggleConventionsPanel?: ((botId: string) => void) | undefined;
   /** Cognition panel collapse/expand toggle. */
   onToggleCognitionPanel?: ((botId: string) => void) | undefined;
+  /** PR-12: cognition editor draft edited (controlled textarea state). */
+  onCognitionDraft?: ((botId: string, content: string) => void) | undefined;
+  /** PR-12: manual cognition save (archives the replaced version). */
+  onSaveCognition?: ((botId: string, content: string) => void | Promise<void>) | undefined;
+  /** PR-12: pending-check draft edited (target layer and/or convention text). */
+  onPendingDraft?:
+    | ((botId: string, checkId: string, patch: { layer?: ConventionLayer; text?: string }) => void)
+    | undefined;
+  /** PR-12: approve one pending check in the UI (appends a proposal to its layer). */
+  onApprovePendingCheck?:
+    | ((botId: string, checkId: string, layer: ConventionLayer, text: string) => void | Promise<void>)
+    | undefined;
+  /** PR-12: dismiss one pending check in the UI (no conventions file is touched). */
+  onDismissPendingCheck?: ((botId: string, checkId: string) => void | Promise<void>) | undefined;
+  /** PR-12: expand/collapse one episode in the timeline (raw events load on expand). */
+  onExpandEpisode?: ((botId: string, episodeId: number) => void) | undefined;
+  /** PR-12: manual reflection trigger (“立即整理”). */
+  onRequestReflection?: ((botId: string) => void | Promise<void>) | undefined;
   /**
    * Active UI locale (`"en"`/`"zh"`): every string a component renders
    * follows it, matching Pi Roam's `Translations` title language (no
@@ -1012,6 +1032,31 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
   return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, ...parts);
 }
 
+/** Localized label for a reflection lifecycle state (shared by both workbench surfaces). */
+export function reflectionStatusLabel(
+  status: ReflectionStatusView["status"],
+  m: (typeof messages)[MessageLocale],
+): string {
+  switch (status) {
+    case "running":
+      return m.statusRunning;
+    case "succeeded":
+      return m.reflectionSucceeded;
+    case "skipped":
+      return m.reflectionSkipped;
+    case "failed":
+      return m.reflectionFailed;
+    default:
+      return m.statusIdle;
+  }
+}
+
+/** Per-check editor drafts (PR-12): chosen layer and/or tweaked convention text. */
+export interface PendingCheckDraft {
+  readonly layer?: ConventionLayer | undefined;
+  readonly text?: string | undefined;
+}
+
 /** The cognition panel's props: the panel data, and the history version picked for diffing. */
 export interface CognitionPanelProps {
   readonly panel?: CognitionPanelView | null | undefined;
@@ -1020,6 +1065,14 @@ export interface CognitionPanelProps {
   readonly expanded?: boolean | undefined;
   /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
   readonly locale?: MessageLocale | undefined;
+  /** PR-12: manual cognition editor draft (absent = the saved text). */
+  readonly cognitionDraft?: string | null | undefined;
+  /** PR-12: pending-check editor drafts by check id. */
+  readonly pendingDrafts?: Readonly<Record<string, PendingCheckDraft>> | undefined;
+  /** PR-12: episode ids currently expanded in the timeline. */
+  readonly expandedEpisodeIds?: readonly number[] | undefined;
+  /** PR-12: raw events fetched per expanded episode id. */
+  readonly episodeEventsById?: Readonly<Record<number, readonly EventRecord[]>> | undefined;
 }
 
 /**
@@ -1085,38 +1138,241 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
             h("div", { "data-diff-line": line.kind }, `${line.kind === "add" ? "+ " : line.kind === "delete" ? "- " : "  "}${line.text}`),
           ),
         );
-  const pending = panel.pendingChecks.map((check) =>
+  const cognitionViewStyle = {
+    whiteSpace: "pre-wrap",
+    overflowX: "auto",
+    margin: "6px 0",
+    padding: "6px 8px",
+    borderRadius: 6,
+    border: "1px solid rgba(127,127,127,0.3)",
+    background: "rgba(127,127,127,0.08)",
+    fontSize: 12,
+  } as const;
+  const cognitionDraftValue = props.cognitionDraft ?? panel.current;
+  const smallLabelStyle = { fontSize: 11, opacity: 0.8 } as const;
+
+  // Reflection status (PR-12): lifecycle, last run, cursor + pending
+  // counts, configured reflection model, and the manual trigger.
+  const rs = panel.reflectionStatus;
+  const reflectionSection = h(
+    "div",
+    { "data-reflection-status": "", style: { marginTop: 8 } },
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.reflectionStatusTitle),
+    rs === undefined
+      ? h("p", { style: smallLabelStyle }, m.none)
+      : h(
+          "div",
+          null,
+          h(
+            "div",
+            { "data-reflection-state": "", style: { fontSize: 12 } },
+            `${reflectionStatusLabel(rs.status, m)}${rs.reason.length > 0 ? ` — ${rs.reason}` : ""}`,
+          ),
+          h(
+            "div",
+            { style: smallLabelStyle },
+            `${m.lastReflection}: ${rs.lastRunAt.length > 0 ? rs.lastRunAt : m.none} · ${m.reflectionCursor}: e${rs.lastEventId} / ep${rs.lastEpisodeId}`,
+          ),
+          h(
+            "div",
+            { style: smallLabelStyle },
+            `${rs.pendingEvents} ${m.pendingNewEvents} · ${rs.pendingBookmarks} ${m.pendingBookmarks} · ${rs.pendingEpisodes} ${m.pendingEpisodes}`,
+          ),
+          h(
+            "div",
+            { style: smallLabelStyle },
+            `${m.reflectModelLabel}: ${rs.reflectModel ?? m.none}`,
+          ),
+        ),
     h(
-      "div",
-      { "data-pending-check": check.id, key: check.id },
-      h("div", null, check.conventionExcerpt),
-      h("div", null, check.suspicion),
-      h("div", null, check.status),
+      "button",
+      {
+        type: "button",
+        style: { ...secondaryButtonStyle, marginTop: 4 },
+        "data-reflect-now": "",
+        onClick: () => void env.onRequestReflection?.(panel.botId),
+      },
+      m.reflectNow,
     ),
   );
+
+  // Pending checks (PR-12): open proposals/conflicts carry the
+  // layer choice, optional text tweak, approve and dismiss controls;
+  // resolved entries stay visible as plain records.
+  const pending = panel.pendingChecks.map((check) => {
+    const isOpen = check.status === "open";
+    const isProposal = check.type === "proposal";
+    const draft = props.pendingDrafts?.[check.id];
+    const layer: ConventionLayer = draft?.layer ?? check.suggestedLayer ?? "bot";
+    const textValue = draft?.text ?? check.suggestedText ?? check.conventionExcerpt;
+    const evidenceIds = [
+      ...new Set([
+        ...(check.conventionEventId != null ? [check.conventionEventId] : []),
+        ...check.evidenceEventIds,
+      ]),
+    ];
+    const parts: unknown[] = [
+      h(
+        "div",
+        { style: { fontSize: 11, opacity: 0.8 } },
+        isProposal ? m.proposedConvention : m.conflictSuspect,
+      ),
+      h("div", null, check.conventionExcerpt),
+      h("div", null, check.suspicion),
+      h(
+        "div",
+        { "data-pending-evidence": check.id, style: smallLabelStyle },
+        `${m.evidenceLabel}: ${evidenceIds.map((id) => `[#e${id}]`).join(" ") || m.none}`,
+      ),
+    ];
+    if (isOpen && isProposal) {
+      const layerButton = (key: ConventionLayer, label: string): unknown =>
+        h(
+          "button",
+          {
+            type: "button",
+            "data-pending-layer": `${check.id}:${key}`,
+            style:
+              layer === key
+                ? { ...primaryButtonStyle, padding: "2px 8px", marginRight: 4, fontSize: 12 }
+                : { ...secondaryButtonStyle, padding: "2px 8px", marginRight: 4, fontSize: 12 },
+            onClick: () => env.onPendingDraft?.(panel.botId, check.id, { layer: key }),
+          },
+          label,
+        );
+      parts.push(
+        h(
+          "div",
+          { style: { margin: "4px 0" }, "data-pending-layers": check.id },
+          layerButton("global", m.convLayerGlobal),
+          layerButton("workspace", m.convLayerWorkspace),
+          layerButton("bot", m.convLayerBot),
+        ),
+        h("textarea", {
+          "data-pending-text": check.id,
+          style: { ...cognitionViewStyle, width: "100%", boxSizing: "border-box" as const },
+          value: textValue,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onPendingDraft?.(panel.botId, check.id, {
+              text: typeof event?.target?.value === "string" ? event.target.value : "",
+            }),
+        }),
+      );
+    }
+    if (isOpen) {
+      parts.push(
+        h(
+          "div",
+          { style: { margin: "4px 0" } },
+          h(
+            "button",
+            {
+              type: "button",
+              style: { ...primaryButtonStyle, padding: "2px 10px", marginRight: 4, fontSize: 12 },
+              "data-pending-approve": check.id,
+              onClick: () => void env.onApprovePendingCheck?.(panel.botId, check.id, layer, textValue),
+            },
+            m.approveConvention,
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              style: { ...secondaryButtonStyle, padding: "2px 10px", fontSize: 12 },
+              "data-pending-dismiss": check.id,
+              onClick: () => void env.onDismissPendingCheck?.(panel.botId, check.id),
+            },
+            m.dismissCheck,
+          ),
+        ),
+      );
+    }
+    parts.push(h("div", { style: smallLabelStyle }, check.status));
+    return h("div", { "data-pending-check": check.id, key: check.id, style: { marginBottom: 8 } }, ...parts);
+  });
+
+  // Episode timeline (PR-12): reverse-chronological episodes with
+  // expand-to-raw-events (fetched by the wrapper on first expand).
+  const episodes = panel.episodes ?? [];
+  const expandedEpisodeIds = props.expandedEpisodeIds ?? [];
+  const episodeNodes = episodes.map((episode) => {
+    const isExpanded = expandedEpisodeIds.includes(episode.id);
+    const loaded = props.episodeEventsById?.[episode.id];
+    const eventsNode = !isExpanded
+      ? null
+      : h(
+          "div",
+          { "data-episode-events": String(episode.id), style: { margin: "4px 0 4px 8px" } },
+          loaded === undefined
+            ? h("div", { style: smallLabelStyle }, m.loading)
+            : loaded.length === 0
+              ? h("div", { style: smallLabelStyle }, m.noEventsInEpisode)
+              : loaded.map((event) =>
+                  h(
+                    "div",
+                    { key: String(event.id), style: { fontSize: 12, whiteSpace: "pre-wrap", overflowX: "auto" } },
+                    `[#e${event.id}] ${event.actor}/${event.kind}: ${event.content}`,
+                  ),
+                ),
+        );
+    return h(
+      "div",
+      { "data-episode": String(episode.id), key: String(episode.id), style: { marginBottom: 8 } },
+      h("div", { "data-episode-title": String(episode.id) }, episode.title),
+      h(
+        "div",
+        { style: smallLabelStyle },
+        `${episode.kind} · ${episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
+      ),
+      h("div", { style: { fontSize: 12, whiteSpace: "pre-wrap" } }, episode.summary),
+      h(
+        "button",
+        {
+          type: "button",
+          style: { ...secondaryButtonStyle, padding: "2px 8px", fontSize: 12, marginTop: 2 },
+          "data-episode-expand": String(episode.id),
+          onClick: () => env.onExpandEpisode?.(panel.botId, episode.id),
+        },
+        isExpanded ? m.collapse : m.expand,
+      ),
+      eventsNode,
+    );
+  });
+
   return h(
     "section",
     { "data-cognition-panel": panel.botId, style: panelStyle },
     toggle,
+    h("pre", { "data-cognition-current": "", style: cognitionViewStyle }, panel.current),
     h(
-      "pre",
-      {
-        "data-cognition-current": "",
-        style: {
-          whiteSpace: "pre-wrap",
-          overflowX: "auto",
-          margin: "6px 0",
-          padding: "6px 8px",
-          borderRadius: 6,
-          border: "1px solid rgba(127,127,127,0.3)",
-          background: "rgba(127,127,127,0.08)",
-          fontSize: 12,
-        },
-      },
-      panel.current,
+      "label",
+      { style: { ...fieldStyle, marginTop: 6 } },
+      m.editCognition,
+      h("textarea", {
+        "data-cognition-editor": "",
+        style: { ...cognitionViewStyle, width: "100%", boxSizing: "border-box" as const, minHeight: 80 },
+        value: cognitionDraftValue,
+        onChange: (event: { target?: { value?: unknown } } | undefined) =>
+          env.onCognitionDraft?.(panel.botId, typeof event?.target?.value === "string" ? event.target.value : ""),
+      }),
     ),
+    h(
+      "button",
+      {
+        type: "button",
+        style: { ...primaryButtonStyle, marginTop: 4 },
+        "data-cognition-save": "",
+        onClick: () => void env.onSaveCognition?.(panel.botId, cognitionDraftValue),
+      },
+      m.saveCognition,
+    ),
+    reflectionSection,
     h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.pendingChecksTitle),
     ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.none)]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.episodeTimelineTitle),
+    ...(episodeNodes.length > 0
+      ? episodeNodes
+      : [h("p", { "data-episode-timeline-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.none)]),
     h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.historyTitle),
     ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.noHistory)]),
     ...(diff === null ? [] : [diff]),

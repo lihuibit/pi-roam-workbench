@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   appendEvent,
   createEpisode,
+  findEventByDedupeKey,
   getEvent,
   listEpisodes,
   type AppendEventInput,
@@ -25,12 +26,24 @@ import {
 } from "./files.ts";
 import {
   ReflectionEngine,
+  getReflectionPendingCounts,
   getReflectionState,
+  recordReflectionStatus,
   type ReflectionModelCaller,
+  type ReflectionPendingCounts,
   type ReflectionResult,
   type ReflectionState,
+  type ReflectionStatus,
   type RunReflectionOptions,
 } from "./reflect.ts";
+import {
+  episodeEvents,
+  listEpisodeTimeline,
+  segmentUnsegmentedChat,
+  type EpisodeTimelineInput,
+  type SegmentChatResult,
+  type SegmentUnsegmentedOptions,
+} from "./segment.ts";
 import {
   ContextRenderer,
   type BotIdentityInfo,
@@ -116,7 +129,8 @@ export {
   MAX_COGNITION_HISTORY,
 } from "./files.ts";
 export type { AnchorValidation, AnchorVisibility, CognitionRewriteResult } from "./files.ts";
-export type { PendingCheck, PendingChecksFile, PendingCheckStatus } from "./files.ts";
+export type { PendingCheck, PendingCheckResolution, PendingChecksFile, PendingCheckStatus } from "./files.ts";
+export { normalizeConventionText } from "./files.ts";
 export type { ConventionLayer, LayeredConventions } from "./files.ts";
 export type { BotIdentityInfo, RenderedContext } from "./render.ts";
 export {
@@ -142,8 +156,32 @@ export {
   runReflection,
   getReflectionState,
   advanceReflectionWatermark,
+  recordReflectionStatus,
+  getReflectionPendingCounts,
   REFLECTION_EPISODE_SOURCE,
+  REFLECTION_NO_MODEL_REASON,
 } from "./reflect.ts";
+export type { ReflectionPendingCounts, ReflectionStatus } from "./reflect.ts";
+export {
+  segmentUnsegmentedChat,
+  listEpisodeTimeline,
+  episodeEvents,
+  deterministicSegmentTitle,
+  deterministicSegmentSummary,
+  DEFAULT_CHAT_SEGMENT_IDLE_MS,
+  CHAT_SEGMENT_SOURCE,
+  CHAT_SEGMENT_EVENT_KINDS,
+} from "./segment.ts";
+export type {
+  ChatSegmentModelCaller,
+  ChatSegmentModelInput,
+  ChatSegmentModelOutput,
+  ChatSegmentModelResult,
+  EpisodeTimelineInput,
+  SegmentChatResult,
+  SegmentUnsegmentedOptions,
+} from "./segment.ts";
+export { findEventByDedupeKey, appendDedupeKey } from "./events.ts";
 export type {
   AdvanceReflectionWatermarkInput,
   ReflectionEngineOptions,
@@ -266,6 +304,8 @@ export interface OpenMemoryOptions {
    * next request; a static value is replaced via `updateBotIdentity`.
    */
   identity?: BotIdentityInfo | (() => BotIdentityInfo | undefined) | undefined;
+  /** Cognition-write lock wait budget in ms (see MemoryFilesOptions). */
+  cognitionLockTimeoutMs?: number | undefined;
 }
 
 export class Memory {
@@ -289,6 +329,9 @@ export class Memory {
       dataDir: this.dataDir,
       globalDir: join(this.root, "global"),
       ...(this.workspaceId ? { workspaceDir: join(this.root, "workspaces", this.workspaceId) } : {}),
+      ...(options.cognitionLockTimeoutMs !== undefined
+        ? { cognitionLockTimeoutMs: options.cognitionLockTimeoutMs }
+        : {}),
       anchorValidator: (text) =>
         validateAnchors(this.db, text, {
           botId: this.botId,
@@ -315,7 +358,13 @@ export class Memory {
       content: input.content,
       ...(input.meta ? { meta: input.meta } : {}),
       ...(input.ts ? { ts: input.ts } : {}),
+      ...(input.dedupeKey != null ? { dedupeKey: input.dedupeKey } : {}),
     });
+  }
+
+  /** The already-captured event for an idempotency key, if one was written. */
+  findEventByDedupeKey(dedupeKey: string): EventRecord | undefined {
+    return findEventByDedupeKey(this.db, dedupeKey);
   }
 
   getEvent(id: number): EventRecord | undefined {
@@ -386,6 +435,11 @@ export class Memory {
     return this.files.addConvention(text, eventId);
   }
 
+  /** User-only: append one convention line to a chosen layer (global/workspace/bot). */
+  addLayerConvention(layer: ConventionLayer, text: string, eventId?: number): string {
+    return this.files.addLayerConvention(layer, text, eventId);
+  }
+
   removeConvention(excerpt: string): string {
     return this.files.removeConvention(excerpt);
   }
@@ -398,6 +452,13 @@ export class Memory {
     return maxTokens == null
       ? this.files.rewriteCognition(content)
       : this.files.rewriteCognition(content, maxTokens);
+  }
+
+  /** Manual cognition save from the memory panel: archives the replaced version (newest 5 kept). */
+  saveCognition(content: string, maxTokens?: number): CognitionRewriteResult {
+    return maxTokens == null
+      ? this.files.saveCognition(content)
+      : this.files.saveCognition(content, maxTokens);
   }
 
   listCognitionHistory(): string[] {
@@ -430,8 +491,86 @@ export class Memory {
     return this.files.readPendingChecks();
   }
 
+  /**
+   * User-only: approve one pending check. Proposals append their
+   * (possibly tweaked) wording to the chosen layer's
+   * `conventions.md` with its `[#e<id>]` anchor; conflicts settle as
+   * confirmed-reviewed. This is the sole proposal→conventions path.
+   */
+  approvePendingCheck(
+    id: string,
+    options: { layer?: ConventionLayer | undefined; text?: string | undefined } = {},
+  ): import("./files.ts").PendingCheckResolution {
+    return this.files.approvePendingCheck(id, options);
+  }
+
+  /** User-only: dismiss one pending check without touching any conventions file. */
+  dismissPendingCheck(id: string): PendingCheck {
+    return this.files.dismissPendingCheck(id);
+  }
+
   getReflectionState(): ReflectionState {
     return getReflectionState(this.db, this.botId);
+  }
+
+  /** Post-cursor counts (events / bookmarks / episodes) for the reflection-status UI. */
+  reflectionPendingCounts(): ReflectionPendingCounts {
+    return getReflectionPendingCounts(this.db, this.botId, this.workspaceId ?? null);
+  }
+
+  /** Epoch-ms of this Bot's most recently captured event, or null when none. */
+  lastEventTimestampMs(): number | null {
+    const row = this.db
+      .prepare(
+        "SELECT ts FROM events WHERE scope = 'bot' AND bot_id = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(this.botId) as Record<string, unknown> | undefined;
+    if (!row || typeof row.ts !== "string") return null;
+    const parsed = Date.parse(row.ts);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  /** Record a reflection lifecycle transition without moving the cursor. */
+  recordReflectionStatus(input: {
+    status: ReflectionStatus;
+    reason?: string | undefined;
+    now?: string | undefined;
+  }): ReflectionState {
+    return recordReflectionStatus(this.db, this.botId, input);
+  }
+
+  /**
+   * Segment unsegmented captured chat events into `chat_segment`
+   * episodes (PR-12). Idle-gated unless `force`; model failures fall
+   * back to a deterministic summary inside the segmenter.
+   */
+  async segmentChat(
+    options: Omit<SegmentUnsegmentedOptions, "botId"> & Partial<Pick<SegmentUnsegmentedOptions, "botId">> = {},
+  ): Promise<SegmentChatResult> {
+    return segmentUnsegmentedChat(this.db, {
+      ...options,
+      botId: this.botId,
+      ...(options.workspaceId !== undefined ? {} : this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+    });
+  }
+
+  /** Reverse-chronological episode timeline visible to this Bot. */
+  episodeTimeline(input: EpisodeTimelineInput = {}): EpisodeRecord[] {
+    return listEpisodeTimeline(this.db, {
+      ...input,
+      botId: this.botId,
+      ...(input.workspaceId !== undefined ? {} : this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+    });
+  }
+
+  /** Raw events inside one visible episode's range (timeline expand view). */
+  episodeEvents(episodeId: number, limit?: number): EventRecord[] | undefined {
+    return episodeEvents(this.db, {
+      botId: this.botId,
+      ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+      episodeId,
+      ...(limit !== undefined ? { limit } : {}),
+    });
   }
 
   /**
