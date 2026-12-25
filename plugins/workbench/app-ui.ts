@@ -183,7 +183,13 @@ export interface WorkbenchAppProps {
   readonly homeHref: string;
   readonly error: string | null;
   readonly notice: string | null;
-  readonly rolloverNotice: string | null;
+  /**
+   * Rollover banner as STRUCTURED status (QA Round 1 P2-4): a message
+   * key + params, rendered through the locale catalog at render time
+   * — never a pre-rendered string, so EN never leaks ZH text and a
+   * 中/EN switch re-renders the banner in the new language.
+   */
+  readonly rolloverNotice: RolloverNoticeView | null;
   readonly paletteOpen: boolean;
   readonly paletteQuery: string;
   readonly paletteHighlight: number;
@@ -191,6 +197,24 @@ export interface WorkbenchAppProps {
   readonly modal: WorkbenchAppModal;
   readonly modalValues: WorkbenchAppModalValues;
   readonly locale?: MessageLocale | undefined;
+}
+
+/** Structured rollover banner (QA Round 1 P2-4): key + params, localized at render. */
+export type RolloverNoticeView =
+  | { readonly kind: "done"; readonly part: number; readonly epoch: number }
+  | { readonly kind: "doneGeneric" }
+  | { readonly kind: "pending" };
+
+/** Render a structured rollover notice through the locale catalog. */
+export function rolloverNoticeText(notice: RolloverNoticeView, m: Msg): string {
+  switch (notice.kind) {
+    case "done":
+      return `${m.rolloverDone} · ${m.part} ${notice.part} · ${m.epoch} ${notice.epoch}`;
+    case "pending":
+      return m.pendingRolloverHint;
+    case "doneGeneric":
+      return m.rolloverDone;
+  }
 }
 
 function msg(env: WorkbenchAppEnv, explicit?: string | null | undefined): Msg {
@@ -1733,7 +1757,12 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
       ? h("div", { className: "wb-rollover-note" }, m.pendingRolloverHint)
       : null,
     props.rolloverNotice !== null
-      ? h("div", { className: "wb-rollover-ok", "data-rollover-notice": "" }, wbIcon(env, "CheckIcon", "wb-ic sm"), h("span", null, props.rolloverNotice))
+      ? h(
+          "div",
+          { className: "wb-rollover-ok", "data-rollover-notice": "" },
+          wbIcon(env, "CheckIcon", "wb-ic sm"),
+          h("span", null, rolloverNoticeText(props.rolloverNotice, m)),
+        )
       : null,
     h(
       "button",

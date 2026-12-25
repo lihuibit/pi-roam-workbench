@@ -304,6 +304,48 @@ export function runEndAllowsStewardEvaluation(end: RunEnd): boolean {
 }
 
 /**
+ * Whether a request continues an in-progress tool loop (QA Round 1
+ * P1-2): the last non-system message is a tool result, or an
+ * assistant tool call whose results have not landed yet. Rollover /
+ * compaction must NEVER execute from such a request — reset would
+ * land mid-loop and drop the tool results from the active context.
+ * A trailing user message is a brand-new turn (safe boundary); a
+ * trailing assistant text message is a finished answer.
+ */
+export function requestContinuesToolLoop(messages: readonly Message[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message === undefined || message.role === "system") continue;
+    if (message.role === "toolResult") return true;
+    if (message.role === "assistant") {
+      const content = Array.isArray(message.content) ? message.content : [];
+      return content.some(
+        (block) => (block as { type?: unknown }).type === "toolCall",
+      );
+    }
+    return false; // user — a brand-new turn
+  }
+  return false;
+}
+
+/**
+ * Best-available durable entry anchor for a message (PR-13 P2-5):
+ * the host's entry id when it carries one, else its timestamp.
+ * Recorded as `parts.start_entry` / `end_entry` on rollover.
+ */
+export function entryAnchorOf(message: Message | undefined): string | null {
+  if (message === undefined) return null;
+  const record = message as unknown as Record<string, unknown>;
+  for (const key of ["entryId", "entry_id", "id"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  const timestamp = record.timestamp;
+  return typeof timestamp === "number" && Number.isFinite(timestamp) ? `ts:${timestamp}` : null;
+}
+
+/**
  * Whether a settled compaction task completed. Strictly `"completed"`:
  * every other terminal status (`"failed"`, `"aborted"`, `"faulted"`, …)
  * means no compaction landed and `epoch` must not advance. Also accepts
@@ -355,7 +397,18 @@ export interface BotWorkerOptions {
    * rejects plain `{}` contexts). Wired by `setupWorkerFacet`.
    */
   bridgeContextHolder?: { current: unknown } | undefined;
+  /**
+   * Pending-steward poll interval in ms (QA Round 1 P1-1/P1-2): how
+   * often an idle worker checks for persisted `pending_rollover` /
+   * `pending_compaction` and executes it at a genuine turn boundary.
+   * Defaults to 2000ms; `0` disables the timer (tests drive
+   * `pollPendingRollover()` directly). The timer is unref'd.
+   */
+  pendingPollMs?: number | undefined;
 }
+
+/** Default pending-steward poll interval for production workers. */
+export const DEFAULT_PENDING_POLL_MS = 2000;
 
 interface OperationState {
   operationId: string;
@@ -671,6 +724,23 @@ export class BotWorker {
   private readonly sentCaptureKeys = new Set<string>();
   /** True only while this worker executes its own steward `conversation.compact(...)`. */
   private stewardCompactionInFlight = false;
+  /**
+   * True while a turn (generation / tool loop) is believed in
+   * progress (QA Round 1 P1-2): set on every `beforeRequest`, cleared
+   * in `onRunEnd`'s `finally` for EVERY end kind — answered, aborted,
+   * faulted — so a crashed/aborted turn can never wedge the session.
+   * Pending steward work never executes while this is set.
+   */
+  private activeTurn = false;
+  /**
+   * True after an `onRunEnd` in THIS instance and until the next
+   * request (QA Round 1 P1-2): distinguishes "run ended (aborted
+   * mid-tool-loop)" from "fresh instance, context mid-tool-loop, run
+   * may still be in flight elsewhere" — only the former may execute
+   * pending steward work from a tool-result-trailing context.
+   */
+  private runEndedCleanly = false;
+  private pendingPollTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: BotWorkerOptions) {
     if (!options.bridge) throw new TypeError("bridge is required");
@@ -690,6 +760,33 @@ export class BotWorker {
     this.ownerToken = options.ownerToken ?? randomUUID();
     this.operationLeaseMs = options.operationLeaseMs;
     this.primaryConversationIdOption = options.primaryConversationId;
+    const pollMs = options.pendingPollMs ?? DEFAULT_PENDING_POLL_MS;
+    if (!Number.isFinite(pollMs) || pollMs < 0) {
+      throw new RangeError(`Invalid pendingPollMs: ${options.pendingPollMs}`);
+    }
+    if (pollMs > 0) {
+      // Idle wake (QA Round 1 P1-1): an idle Bot has no run-end coming,
+      // so the worker itself polls for persisted pending steward work
+      // and executes it at the next genuine boundary. Unref'd: never
+      // keeps the process alive; lease claiming dedupes across workers.
+      this.pendingPollTimer = setInterval(() => {
+        void this.pollPendingRollover().catch(() => undefined);
+      }, pollMs);
+      this.pendingPollTimer.unref?.();
+    }
+  }
+
+  /** Stop the pending-steward poll timer (tests / facet teardown). */
+  stopPendingPoll(): void {
+    if (this.pendingPollTimer !== null) {
+      clearInterval(this.pendingPollTimer);
+      this.pendingPollTimer = null;
+    }
+  }
+
+  /** Whether a turn is currently believed in progress (QA Round 1 P1-2). */
+  get inActiveTurn(): boolean {
+    return this.activeTurn;
   }
 
   /** Resolves when every queued steward operation has settled. */
@@ -1024,17 +1121,28 @@ export class BotWorker {
       const adjusted = tailIndex >= snapshotIndex ? tailIndex + 1 : tailIndex;
       out.splice(adjusted, 0, ...tailMessages);
     }
+    // Turn tracking (QA Round 1 P1-2): every request belongs to a
+    // run; a tool-result-trailing request CONTINUES a tool loop and
+    // must never execute steward work (see noteContextAndPending).
+    const continuesToolLoop = requestContinuesToolLoop(request.messages);
+    this.activeTurn = true;
+    this.runEndedCleanly = false;
     // PR-13: report this request's context occupancy for the header
     // snapshot, and pick up steward work recorded while idle (a
     // manual rollover, an idle-sweep decision) so it executes at this
     // boundary instead of waiting for a run-end that may not come.
     // Fire-and-forget: never delays or breaks the request itself.
-    this.noteContextAndPending(request.messages);
+    this.noteContextAndPending(request.messages, continuesToolLoop);
     return { messages: out };
   }
 
-  /** Best-effort occupancy report + pending-steward pickup (see `beforeRequest`). */
-  private noteContextAndPending(messages: readonly Message[]): void {
+  /**
+   * Best-effort occupancy report + pending-steward pickup (see
+   * `beforeRequest`). Pickup is refused inside a tool loop
+   * (`continuesToolLoop`): queued work waits for `onRunEnd` or the
+   * next brand-new user turn (QA Round 1 P1-2).
+   */
+  private noteContextAndPending(messages: readonly Message[], continuesToolLoop: boolean): void {
     const bridge = this.bridge as Partial<WorkbenchBridge>;
     if (typeof bridge.reportContextUsage === "function") {
       const tokens = estimateContextTokens(messages);
@@ -1042,6 +1150,7 @@ export class BotWorker {
         .reportContextUsage(this.sessionId, { contextTokens: tokens })
         .catch(() => undefined);
     }
+    if (continuesToolLoop) return;
     if (typeof bridge.botSession === "function") {
       void bridge
         .botSession(this.sessionId)
@@ -1052,6 +1161,43 @@ export class BotWorker {
         })
         .catch(() => undefined);
     }
+  }
+
+  /**
+   * One pending-steward poll (QA Round 1 P1-1 idle wake): when no
+   * turn is active and the durable context is not mid-tool-loop,
+   * execute persisted pending rollover/compaction at this idle
+   * boundary. Returns true when a boundary evaluation ran. All
+   * bridge failures fold to `false` (the next poll retries); lease
+   * claiming keeps concurrent pollers exactly-once.
+   */
+  async pollPendingRollover(): Promise<boolean> {
+    if (this.activeTurn) return false;
+    const bridge = this.bridge as Partial<WorkbenchBridge>;
+    if (typeof bridge.botSession !== "function") return false;
+    let session: BotSessionRecord;
+    try {
+      session = await bridge.botSession(this.sessionId);
+    } catch {
+      return false; // not a Bot session (or bridge down): nothing to do
+    }
+    if (session.pending_rollover == null && session.pending_compaction == null) return false;
+    try {
+      const conversation = await this.primaryConversation(this.ambientContext);
+      const view = await conversation.context?.(this.ambientContext);
+      if (view && requestContinuesToolLoop(view.messages) && !this.runEndedCleanly) {
+        // Context mid-tool-loop with no run-end observed in this
+        // instance: a run may still be in flight (e.g. this worker
+        // instance just started). Refuse and treat as active; the
+        // run's own beforeRequest/onRunEnd cycle will clear the way.
+        this.activeTurn = true;
+        return false;
+      }
+    } catch {
+      // Context unreadable: the activeTurn flag already said idle.
+    }
+    await this.runIdleBoundary();
+    return true;
   }
 
   /**
@@ -1144,7 +1290,18 @@ export class BotWorker {
    */
   onRunEnd(end: RunEnd, api: RunEndApi, context: Context): void {
     this.noteBridgeContext(context);
-    void this.enqueue(() => this.handleRunEnd(end, api, context)).catch(() => {});
+    // QA Round 1 P1-2: EVERY run end — answered, aborted, faulted —
+    // clears the active-turn flag in `finally` INSIDE the queued
+    // work, so queue settlement implies cleared and a crashed/aborted
+    // turn can never wedge the session against future boundaries.
+    void this.enqueue(async () => {
+      try {
+        await this.handleRunEnd(end, api, context);
+      } finally {
+        this.activeTurn = false;
+        this.runEndedCleanly = true;
+      }
+    }).catch(() => undefined);
   }
 
   /**
@@ -1153,7 +1310,10 @@ export class BotWorker {
    * rollover/compaction recovered after a restart). Serialized with
    * `onRunEnd` work on the same queue; never executes mid-turn.
    */
-  async runIdleBoundary(metrics: Partial<RunEndMetrics> = {}): Promise<StewardDecision | null> {
+  async runIdleBoundary(
+    metrics: Partial<RunEndMetrics> = {},
+    options: { turnInProgress?: boolean | undefined } = {},
+  ): Promise<StewardDecision | null> {
     return this.enqueue(async () => {
       const resolved = await this.resolveMetrics(
         { conversationId: this.sessionId, now: () => this.clock?.() ?? Date.now() },
@@ -1162,7 +1322,7 @@ export class BotWorker {
         metrics,
       );
       if (!resolved) return null;
-      return this.evaluateAndExecute(resolved, this.ambientContext);
+      return this.evaluateAndExecute(resolved, this.ambientContext, options.turnInProgress ?? false);
     });
   }
 
@@ -1207,8 +1367,9 @@ export class BotWorker {
   private async evaluateAndExecute(
     metrics: RunEndMetrics,
     context: Context,
+    turnInProgress = false,
   ): Promise<StewardDecision> {
-    const decision = await this.evaluate(metrics);
+    const decision = await this.evaluate(metrics, turnInProgress);
     this.lastDecision = decision;
     if (decision.action === "none") return decision;
     const key = `${decision.action}:${metrics.contextTokens}`;
@@ -1256,6 +1417,11 @@ export class BotWorker {
       state.operationId = claim.operationId;
       if (claim.state === "executed") state.executed = true;
     }
+    // Rollover entry anchors (PR-13 P2-5), captured around the reset
+    // when the operation actually executes here; a resumed takeover
+    // (already executed) has no fresh anchors to give.
+    let rolloverEndEntry: string | null = null;
+    let rolloverStartEntry: string | null = null;
     if (!state.executed) {
       const conversation = await this.primaryConversation(context);
       if (action === "compact") {
@@ -1294,7 +1460,21 @@ export class BotWorker {
           decision.handoff ??
           decision.handoffPack?.text ??
           buildHandoffPack(this.handoffInput?.() ?? {}).text;
+        // Anchor the closed part's last entry before resetting, and
+        // the new part's first entry (the handoff) right after.
+        try {
+          const before = await conversation.context?.(context);
+          rolloverEndEntry = entryAnchorOf(before?.messages[before.messages.length - 1]);
+        } catch {
+          rolloverEndEntry = null;
+        }
         await conversation.reset(handoff, context);
+        try {
+          const after = await conversation.context?.(context);
+          rolloverStartEntry = entryAnchorOf(after?.messages[0]);
+        } catch {
+          rolloverStartEntry = null;
+        }
       }
       // Persist executed BEFORE completion bookkeeping: if this worker
       // dies or completion fails, the next claim (same or restarted
@@ -1314,6 +1494,8 @@ export class BotWorker {
         : await this.bridge.completeRollover(this.sessionId, {
             operationId: state.operationId,
             decision,
+            ...(rolloverEndEntry !== null ? { endEntry: rolloverEndEntry } : {}),
+            ...(rolloverStartEntry !== null ? { startEntry: rolloverStartEntry } : {}),
           });
     this.operationState = null;
     return session;
@@ -1351,7 +1533,7 @@ export class BotWorker {
     }
   }
 
-  private async evaluate(metrics: RunEndMetrics): Promise<StewardDecision> {
+  private async evaluate(metrics: RunEndMetrics, turnInProgress = false): Promise<StewardDecision> {
     const handoff = this.handoffInput?.() ?? {};
     const input: StewardInput = {
       ...handoff,
@@ -1362,7 +1544,10 @@ export class BotWorker {
       usableTokens: metrics.usableTokens,
       windowTokens: metrics.windowTokens,
       reserveTokens: metrics.reserveTokens,
-      turnInProgress: false,
+      // QA Round 1 P1-2: the TRUE turn state, never a hardcoded
+      // false. Only `onRunEnd` and confirmed-idle boundaries pass
+      // false; a mid-tool-loop evaluation defers via pending intent.
+      turnInProgress,
       hasActiveWork: metrics.hasActiveWork,
       hasUnansweredQuestion: metrics.hasUnansweredQuestion,
       hasOpenItems: metrics.hasOpenItems,

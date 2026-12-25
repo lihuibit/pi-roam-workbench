@@ -84,6 +84,7 @@ import {
   type WorkbenchAppModalValues,
   type WorkbenchAppInspTab,
   type WorkbenchAppMemTab,
+  type RolloverNoticeView,
   type WorkbenchSelection,
 } from "./app-ui.ts";
 
@@ -1262,7 +1263,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [modalValues, setModalValues] = useStateHook<WorkbenchAppModalValues>(initialWorkbenchAppModalValues);
   const [error, setError] = useStateHook<string | null>(null);
   const [notice, setNotice] = useStateHook<string | null>(null);
-  const [rolloverNotice, setRolloverNotice] = useStateHook<string | null>(null);
+  const [rolloverNotice, setRolloverNotice] = useStateHook<RolloverNoticeView | null>(null);
   const [mainConversation, setMainConversation] = useStateHook<string | undefined>(undefined);
   const [refreshTick, setRefreshTick] = useStateHook(0);
 
@@ -1604,12 +1605,14 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       // report the FRESH part/epoch (never the pre-rollover values);
       // while it is still queued the notice says so honestly.
       const latest = await pollHeaderAfterRollover(plain, sessionId);
+      // QA Round 1 P2-4: store structured status, never a rendered
+      // string — the catalog renders it in the CURRENT locale.
       if (latest !== null && !latest.pendingRollover && (previousPart === null || latest.part > previousPart)) {
-        setRolloverNotice(`${m.rolloverDone} · ${m.part} ${latest.part} · ${m.epoch} ${latest.epoch}`);
+        setRolloverNotice({ kind: "done", part: latest.part, epoch: latest.epoch });
       } else if (latest !== null && latest.pendingRollover) {
-        setRolloverNotice(m.pendingRolloverHint);
+        setRolloverNotice({ kind: "pending" });
       } else {
-        setRolloverNotice(m.rolloverDone);
+        setRolloverNotice({ kind: "doneGeneric" });
       }
       refresh();
     });

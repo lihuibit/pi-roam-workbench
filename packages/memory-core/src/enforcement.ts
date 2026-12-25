@@ -203,7 +203,9 @@ const READ_ONLY_COMMANDS: ReadonlySet<string> = new Set([
   "head",
   "tail",
   "less",
-  "find",
+  // NOTE: `find` is deliberately NOT here — plain find reads, but
+  // `find <path> -delete` mutates (QA bypass D); commandIsMutating
+  // separates the two.
   "tree",
   "pwd",
   "echo",
@@ -301,17 +303,21 @@ function gitSubcommand(tokens: string[]): { subcommand: string; args: string[] }
   return { subcommand, args: tokens.slice(index + 1) };
 }
 
-/** Options that consume the following token as their value (when judging push refspecs). */
+/**
+ * Options that consume the following token as their value (when
+ * judging push refspecs). Audited against `git push`: only true
+ * value-taking options belong here. Boolean and optional-value flags
+ * (`-u`/`--set-upstream`, `--signed[=keyid]`, `--force-with-lease[=ref]`)
+ * must NOT be listed — consuming the next token (`origin`) as their
+ * "value" would hide the real refspec (QA bypass A).
+ */
 const VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "-o",
   "--push-option",
   "--repo",
   "--receive-pack",
   "--exec",
-  "--signed",
-  "-u",
   "--set-upstream-to",
-  "--force-with-lease",
 ]);
 
 function isForcePushToken(token: string): boolean {
@@ -358,12 +364,76 @@ const MUTATING_COMMANDS: ReadonlySet<string> = new Set([
   "ln",
 ]);
 
+/** Interpreter heads whose `-c`/`-e` payloads can write files (QA bypass D). */
+const INTERPRETER_COMMANDS: ReadonlySet<string> = new Set([
+  "python",
+  "python3",
+  "node",
+  "bun",
+  "deno",
+  "ruby",
+  "perl",
+]);
+
+/**
+ * Whether a segment carries a recognizable file-writing payload:
+ * Python `open(..., 'w'|'a'|'x'|...)` / `mode='w'`, Node
+ * `writeFile(Sync)`/`appendFile(Sync)`/`createWriteStream`, Ruby/
+ * Perl equivalents. Read-mode opens (`'r'`) never match.
+ */
+function hasInterpreterWritePattern(segment: string): boolean {
+  return (
+    /\bopen\s*\([^)]*['"][wa+x]/i.test(segment) ||
+    /\bmode\s*=\s*['"][wa+x]/i.test(segment) ||
+    /\bwriteFile(?:Sync)?\s*\(/.test(segment) ||
+    /\bappendFile(?:Sync)?\s*\(/.test(segment) ||
+    /\bcreateWriteStream\s*\(/.test(segment) ||
+    /\bFile\.write\s*\(/.test(segment) ||
+    /\bIO\.write\s*\(/.test(segment)
+  );
+}
+
+/** Quoted string contents of a segment (single or double quotes). */
+function quotedStrings(segment: string): string[] {
+  const out: string[] = [];
+  for (const match of segment.matchAll(/'([^']*)'|"([^"]*)"/g)) {
+    const value = match[1] ?? match[2] ?? "";
+    if (value.length > 0) out.push(value);
+  }
+  return out;
+}
+
+/**
+ * Path-like substrings embedded in code text (`open('/srv/x','w')`
+ * yields `/srv/x`): absolute paths and relative paths containing a
+ * slash, harvested from the raw segment so code-wrapped candidates
+ * compare correctly against forbidden paths.
+ */
+function embeddedPaths(segment: string): string[] {
+  const out: string[] = [];
+  const pattern = /(?:\/[\w.~%+-]+(?:\/[\w.~%+-]+)+\/?)|(?:[\w][\w.~%+-]*(?:\/[\w.~%+-]+)+\/?)/g;
+  for (const match of segment.matchAll(pattern)) {
+    const value = match[0];
+    if (value.length > 1) out.push(value);
+  }
+  return out;
+}
+
 function commandIsMutating(segment: string, tokens: string[]): boolean {
   if (segment.includes(">")) return true;
   const head = tokens.find((token) => token !== "sudo" && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token) && token !== "env");
   if (head === undefined) return false;
   if (READ_ONLY_COMMANDS.has(head)) return false;
-  if (head === "sed" || head === "perl") return tokens.some((token) => token === "-i" || token.startsWith("-i"));
+  if (head === "sed" || head === "perl") {
+    return tokens.some((token) => token === "-i" || token.startsWith("-i"));
+  }
+  // `find <path> -delete` / `-exec rm|mv|cp` mutates; plain find reads.
+  if (head === "find") {
+    if (tokens.includes("-delete")) return true;
+    const execAt = tokens.indexOf("-exec");
+    return execAt >= 0 && ["rm", "mv", "cp"].includes(tokens[execAt + 1] ?? "");
+  }
+  if (INTERPRETER_COMMANDS.has(head)) return hasInterpreterWritePattern(segment);
   if (DESTRUCTIVE_COMMANDS.has(head) || MUTATING_COMMANDS.has(head)) return true;
   if (head === "git") {
     const parsed = gitSubcommand(tokens);
@@ -434,6 +504,52 @@ function currentBranchOf(invocation: ToolProhibitionInvocation): string | undefi
   return typeof branch === "string" && branch.length > 0 ? branch : undefined;
 }
 
+const SHELL_WRAPPER_RE =
+  /(?:^|[\s;|&])(?:sudo\s+)?(?:env\s+(?:\w+=\S+\s+)*)?(bash|sh|zsh|fish|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*(?:\s+(?:\S+))?\s+('(?:[^']*)'|"(?:[^"]*)")/g;
+const EVAL_RE = /(?:^|[\s;|&])(?:sudo\s+)?eval\s+('(?:[^']*)'|"(?:[^"]*)"|[^;&|]+)/g;
+
+/**
+ * Inner command strings hidden inside shell wrappers (`bash -c '…'`,
+ * `sh -lc "…"`, `eval '…'`, QA bypass C), collected recursively to a
+ * bounded depth so nested wrappers cannot hide a forbidden command.
+ */
+function unwrapShellCommands(command: string, depth = 3): string[] {
+  if (depth <= 0) return [];
+  const found: string[] = [];
+  const unquote = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (
+      (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"'))
+    ) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  };
+  for (const match of command.matchAll(SHELL_WRAPPER_RE)) {
+    const inner = unquote(match[2] ?? "");
+    if (inner.length > 0) found.push(inner, ...unwrapShellCommands(inner, depth - 1));
+  }
+  for (const match of command.matchAll(EVAL_RE)) {
+    const inner = unquote(match[1] ?? "");
+    if (inner.length > 0) found.push(inner, ...unwrapShellCommands(inner, depth - 1));
+  }
+  // Unquoted `-c` payloads (`bash -c git push …`): the rest of the
+  // simple command. Only collected when it cannot be mistaken for a
+  // quoted payload (handled above).
+  const unquoted = /(?:^|[\s;|&])(?:sudo\s+)?(?:bash|sh|zsh|fish|dash|ksh)\s+-(?:[a-zA-Z]*c[a-zA-Z]*)\s+(?!['"])([^;&|\n]+)/g;
+  for (const match of command.matchAll(unquoted)) {
+    const inner = (match[1] ?? "").trim();
+    if (inner.length > 0) found.push(inner, ...unwrapShellCommands(inner, depth - 1));
+  }
+  return [...new Set(found)];
+}
+
+/** The command plus every unwrapped inner command (outermost first). */
+function collectCommandTexts(command: string): string[] {
+  return [command, ...unwrapShellCommands(command)];
+}
+
 /**
  * Judge one tool invocation against parsed prohibitions. Returns the
  * first blocking rule (force push → protected branch → forbidden
@@ -452,25 +568,29 @@ export function evaluateToolProhibition(
   const pathRules = rules.filter((rule) => rule.kind === "forbidden_path");
   const currentBranch = currentBranchOf(invocation);
 
-  // 1 + 2. Shell commands: git push/commit in any segment of the command.
+  // 1 + 2. Shell commands: git push/commit in any segment of the
+  // command, including payloads hidden inside `bash -c '…'` wrappers.
   const command = commandTextOf(invocation);
-  if (command !== undefined) {
-    for (const segment of splitSegments(command)) {
+  const commandTexts = command !== undefined ? collectCommandTexts(command) : [];
+  for (const commandText of commandTexts) {
+    for (const segment of splitSegments(commandText)) {
       const tokens = tokenize(segment);
       const parsed = gitSubcommand(tokens);
       if (parsed?.subcommand === "push") {
+        const positional = parsed.args.filter(
+          (token, position) =>
+            !token.startsWith("-") &&
+            !(position > 0 && VALUE_OPTIONS.has(parsed.args[position - 1] ?? "")),
+        );
+        const refspecs = positional.slice(1); // first positional is the remote
         for (const rule of forcePushRules) {
-          if (parsed.args.some(isForcePushToken)) {
+          // `-f`/`--force…` flags, or a `+`-prefixed refspec (QA bypass B:
+          // `git push origin +feature` is a force push by refspec).
+          if (parsed.args.some(isForcePushToken) || refspecs.some((refspec) => refspec.startsWith("+"))) {
             return verdict(rule, `force push is prohibited (matched: git push ${parsed.args.join(" ")})`);
           }
         }
         for (const rule of branchRules) {
-          const positional = parsed.args.filter(
-            (token, position) =>
-              !token.startsWith("-") &&
-              !(position > 0 && VALUE_OPTIONS.has(parsed.args[position - 1] ?? "")),
-          );
-          const refspecs = positional.slice(1); // first positional is the remote
           for (const refspec of refspecs) {
             const branch = refspecBranch(refspec);
             if (branch === "HEAD" || branch === "@") {
@@ -505,14 +625,24 @@ export function evaluateToolProhibition(
     }
   }
 
-  // 3a. Forbidden paths inside mutating shell commands.
-  if (command !== undefined && pathRules.length > 0) {
-    for (const segment of splitSegments(command)) {
+  // 3a. Forbidden paths inside mutating shell commands (including
+  // unwrapped `bash -c '…'` payloads and interpreter write patterns).
+  if (pathRules.length > 0) {
+    for (const commandText of commandTexts) {
+    for (const segment of splitSegments(commandText)) {
       const tokens = tokenize(segment);
       if (!commandIsMutating(segment, tokens)) continue;
       const head = tokens.find((token) => token !== "sudo" && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token) && token !== "env");
       const destructive = head !== undefined && DESTRUCTIVE_COMMANDS.has(head);
-      for (const candidate of segmentPaths(tokens)) {
+      const candidates = segmentPaths(tokens);
+      // Interpreter payloads and `find` hide paths inside quoted code
+      // (`open('/srv/protected/a','w')`, `find /srv/protected -delete`):
+      // quoted contents are candidates too (QA bypass D). Read-only
+      // payloads never reach here — the segment must be mutating.
+      if (head !== undefined && (INTERPRETER_COMMANDS.has(head) || head === "find")) {
+        candidates.push(...quotedStrings(segment), ...embeddedPaths(segment));
+      }
+      for (const candidate of candidates) {
         for (const rule of pathRules) {
           for (const rulePath of rule.paths) {
             if (pathMatchesRule(candidate, rulePath) || (destructive && isAncestorOf(candidate, rulePath))) {
@@ -521,6 +651,7 @@ export function evaluateToolProhibition(
           }
         }
       }
+    }
     }
   }
 

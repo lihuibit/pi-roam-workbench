@@ -3,9 +3,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { estimateTokens } from "../../../packages/memory-core/src/index.ts";
-import type { Message } from "../host.ts";
+import { rolloverNoticeText } from "../app-ui.ts";
+import type { HookApi, Message, RunEndApi } from "../host.ts";
+import { messages } from "../messages.ts";
 import { botHeaderModel } from "../ui.ts";
-import { BotWorker, estimateContextTokens } from "../worker.ts";
+import { BotWorker, estimateContextTokens, requestContinuesToolLoop } from "../worker.ts";
 import {
   FakeConversation,
   FakeHarness,
@@ -52,9 +54,50 @@ async function setupBot(
   return { sessionId: bot.sessionId, eventId: event.id };
 }
 
-function makeWorker(tmp: TempWorkbench, sessionId: string, conversation: FakeConversation): BotWorker {
-  return new BotWorker({ sessionId, bridge: tmp.server, harness: new FakeHarness(conversation) });
+function makeWorker(
+  tmp: TempWorkbench,
+  sessionId: string,
+  conversation: FakeConversation,
+  options: { pendingPollMs?: number } = {},
+): BotWorker {
+  return new BotWorker({
+    sessionId,
+    bridge: tmp.server,
+    harness: new FakeHarness(conversation),
+    // Deterministic by default: tests drive pollPendingRollover()
+    // explicitly unless they opt into a real timer.
+    pendingPollMs: options.pendingPollMs ?? 0,
+  });
 }
+
+function generationHook(worker: BotWorker) {
+  return worker.extension().hooks?.find((entry) => entry.task === "pi.generation")?.handlers as {
+    beforeRequest: (
+      request: { messages: readonly Message[] },
+      api: HookApi,
+      context: object,
+    ) => Promise<{ messages: readonly Message[] } | undefined>;
+    onRunEnd: (end: unknown, api: RunEndApi, context: object) => void;
+  };
+}
+
+const TOOL_LOOP: Message[] = [
+  { role: "system", content: "sys", timestamp: 1 },
+  { role: "user", content: "做端口镜像", timestamp: 2 },
+  {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "git status" } }],
+    timestamp: 3,
+  },
+  {
+    role: "toolResult",
+    toolCallId: "c1",
+    toolName: "bash",
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+    timestamp: 4,
+  },
+];
 
 describe("PR-13 manual rollover: full handoff flow", () => {
   it("button request -> worker boundary: verbatim pack, parts row, episode, part/epoch/base advance", async () => {
@@ -492,6 +535,202 @@ describe("PR-13 beforeTool gate + execution-session fallback", () => {
       } finally {
         seed.close();
       }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("QA Round 1 P1-1/P1-2: idle execution + turn-boundary safety", () => {
+  it("idle manual rollover executes via the worker poll (part/epoch advance, rows written)", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+
+      const queued = tmp.server.requestBotRollover("planner", "manual");
+      assert.equal(queued.pending_rollover, "manual");
+      assert.equal(queued.part, 1);
+      assert.equal(conversation.resetCalls.length, 0, "server alone never resets");
+
+      assert.equal(await worker.pollPendingRollover(), true, "idle poll executes the rollover");
+      assert.equal(conversation.resetCalls.length, 1);
+      const session = await tmp.server.botSession(sessionId);
+      assert.equal(session.part, 2);
+      assert.equal(session.epoch, 2);
+      assert.equal(session.pending_rollover, null);
+
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const closed = seed.listParts(10).find((part) => part.part === 1);
+        assert.ok(closed, "part 1 row exists");
+        assert.ok(closed.ended_at !== null);
+        assert.ok(closed.handoff?.includes(BOT_RULE), "handoff pack verbatim");
+        const episode = seed.listEpisodes({ botId: "planner", limit: 10 }).find((e) => e.id === closed?.episode_id);
+        assert.equal(episode?.title, "Part rollover");
+        assert.ok(episode?.summary.includes("part 1 → 2"), "structured summary coordinates");
+        assert.ok(!episode?.summary.includes("用户约束"), "summary carries no localized handoff text");
+      } finally {
+        seed.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("the pending poll timer wakes an idle worker without any manual drive", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, { pendingPollMs: 25 });
+      try {
+        tmp.server.requestBotRollover("planner", "manual");
+        const deadline = Date.now() + 4000;
+        let part = 1;
+        while (Date.now() < deadline) {
+          part = (await tmp.server.botSession(sessionId)).part;
+          if (part === 2) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(part, 2, "timer poll executed the idle rollover");
+        assert.equal(conversation.resetCalls.length, 1);
+      } finally {
+        worker.stopPendingPoll();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("(a) mid-tool-loop beforeRequest with pending rollover does NOT reset; (b) onRunEnd executes it", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      assert.equal(requestContinuesToolLoop(TOOL_LOOP), true);
+      const conversation = new FakeConversation(sessionId, TOOL_LOOP);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const gen = generationHook(worker);
+      const api: HookApi & RunEndApi = { conversationId: sessionId, now: () => 0 };
+
+      tmp.server.requestBotRollover("planner", "manual");
+      await gen.beforeRequest({ messages: TOOL_LOOP }, api, {});
+      // Fire-and-forget pickup must have refused (tool loop): give any
+      // stray async work a chance to run, then prove nothing reset.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(conversation.resetCalls.length, 0, "never reset inside a tool loop");
+      assert.equal(worker.inActiveTurn, true);
+      assert.ok((await tmp.server.botSession(sessionId)).pending_rollover != null, "still queued");
+
+      gen.onRunEnd({ kind: "answered", taskId: "qa-turn-1" }, api, {});
+      await worker.whenIdle();
+      assert.equal(conversation.resetCalls.length, 1, "onRunEnd executes the queued rollover");
+      assert.equal(worker.inActiveTurn, false);
+      const session = await tmp.server.botSession(sessionId);
+      assert.equal(session.part, 2);
+      assert.equal(session.pending_rollover, null);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("(c) an aborted run clears active-turn state so the next poll can execute", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TOOL_LOOP);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const gen = generationHook(worker);
+      const api: HookApi & RunEndApi = { conversationId: sessionId, now: () => 0 };
+
+      tmp.server.requestBotRollover("planner", "manual");
+      await gen.beforeRequest({ messages: TOOL_LOOP }, api, {});
+      assert.equal(worker.inActiveTurn, true);
+      assert.equal(await worker.pollPendingRollover(), false, "poll refuses while a turn is active");
+
+      gen.onRunEnd({ kind: "unanswered", reason: "aborted", taskId: "qa-turn-2" }, api, {});
+      await worker.whenIdle();
+      assert.equal(worker.inActiveTurn, false, "abort clears the flag in finally");
+      assert.equal(conversation.resetCalls.length, 0, "unanswered ends do not evaluate steward");
+
+      assert.equal(await worker.pollPendingRollover(), true, "next idle poll executes cleanly");
+      assert.equal(conversation.resetCalls.length, 1);
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("parts rows carry entry anchors when the host provides them (P2-5)", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const withEntries = [
+        { role: "system", content: "sys", timestamp: 1, entryId: "e0" },
+        { role: "user", content: "做端口镜像", timestamp: 2, entryId: "e1" },
+        { role: "assistant", content: [{ type: "text", text: "好" }], timestamp: 3, entryId: "e2" },
+      ] as unknown as Message[];
+      const conversation = new FakeConversation(sessionId, withEntries);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      tmp.server.requestBotRollover("planner", "manual");
+      assert.equal(await worker.pollPendingRollover(), true);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      try {
+        const parts = seed.listParts(10);
+        const closed = parts.find((part) => part.part === 1);
+        const opened = parts.find((part) => part.part === 2);
+        assert.equal(closed?.end_entry, "e2", "closed part ends at the last entry");
+        assert.ok(opened?.start_entry != null && opened.start_entry.length > 0, "new part carries its start anchor");
+      } finally {
+        seed.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("QA Round 1 P2-4/P2-6: structured notice + git HEAD branch resolution", () => {
+  it("rollover notice renders through the catalog in both locales", () => {
+    const done = { kind: "done", part: 2, epoch: 2 } as const;
+    assert.equal(rolloverNoticeText(done, messages.en), "New segment started · Part 2 · Epoch 2");
+    assert.equal(rolloverNoticeText(done, messages.zh), "已换新段 · 段 2 · epoch 2");
+    assert.equal(rolloverNoticeText({ kind: "pending" }, messages.en), messages.en.pendingRolloverHint);
+    assert.equal(rolloverNoticeText({ kind: "pending" }, messages.zh), messages.zh.pendingRolloverHint);
+    assert.equal(rolloverNoticeText({ kind: "doneGeneric" }, messages.en), messages.en.rolloverDone);
+  });
+
+  it("git commit on a protected HEAD branch is blocked from .git/HEAD; feature branches pass", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId: botSession } = await setupBot(tmp);
+      writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 不要直接提交到 main/master\n");
+      const gitDir = join(tmp.projectDir, ".git");
+      mkdirSync(gitDir, { recursive: true });
+      const writeHead = (content: string): void => writeFileSync(join(gitDir, "HEAD"), content, "utf8");
+
+      writeHead("ref: refs/heads/main\n");
+      const onMain = await tmp.server.checkToolProhibition(botSession, {
+        toolName: "bash",
+        command: "git commit -am wip",
+      });
+      assert.equal(onMain.blocked, true, "direct commit on main blocked via HEAD");
+      assert.equal(onMain.kind, "protected_branch");
+
+      writeHead("ref: refs/heads/feat/login\n");
+      const onFeature = await tmp.server.checkToolProhibition(botSession, {
+        toolName: "bash",
+        command: "git commit -am wip",
+      });
+      assert.equal(onFeature.blocked, false, "feature branch commits pass");
+
+      writeHead("0123456789abcdef0123456789abcdef01234567\n"); // detached HEAD
+      const detached = await tmp.server.checkToolProhibition(botSession, {
+        toolName: "bash",
+        command: "git commit -am wip",
+      });
+      assert.equal(detached.blocked, false, "detached HEAD is unknown-branch: never guessed");
     } finally {
       tmp.cleanup();
     }

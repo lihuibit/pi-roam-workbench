@@ -202,6 +202,86 @@ describe("PR-13 prohibition evaluation: forbidden paths", () => {
   });
 });
 
+describe("QA Round 1 enforcement bypasses (regression)", () => {
+  const rules = parseProhibitions({ global: FORCE, workspace: BRANCH, bot: PATHS });
+
+  it("A: boolean push flags (-u/--signed) no longer swallow the remote/refspec", () => {
+    for (const command of [
+      "git push -u origin main",
+      "git push --signed origin main",
+      "git push --set-upstream origin main",
+      "git push -u origin master",
+    ]) {
+      const verdict = evaluateToolProhibition(rules, { toolName: "bash", command });
+      assert.equal(verdict.blocked, true, command);
+      assert.equal(verdict.kind, "protected_branch", command);
+    }
+    // Feature branches through the same flags stay allowed.
+    assert.equal(
+      evaluateToolProhibition(rules, { toolName: "bash", command: "git push -u origin feature/login" }).blocked,
+      false,
+    );
+    // A real value-taking option still consumes its value correctly.
+    assert.equal(
+      evaluateToolProhibition(rules, { toolName: "bash", command: "git push -o ci.skip origin main" }).blocked,
+      true,
+    );
+  });
+
+  it("B: +-prefixed refspecs are force pushes", () => {
+    for (const command of ["git push origin +feature", "git push origin +feature:feature"]) {
+      const verdict = evaluateToolProhibition(rules, { toolName: "bash", command });
+      assert.equal(verdict.blocked, true, command);
+      assert.equal(verdict.kind, "force_push", command);
+    }
+    // A plain refspec push to a feature branch is not force.
+    assert.equal(evaluateToolProhibition(rules, { toolName: "bash", command: "git push origin feature" }).blocked, false);
+  });
+
+  it("C: subshell -c wrappers are unwrapped recursively", () => {
+    for (const command of [
+      "bash -c 'git push --force origin main'",
+      'sh -c "git push -f origin main"',
+      "zsh -c 'git push origin main'",
+      "bash -lc 'cd /repo && git push --force'",
+      "sudo bash -c 'git push -f'",
+      "bash -c 'bash -c \"git push --force\"'",
+      "bash -c 'rm -rf /srv/sonic/src/generated'",
+    ]) {
+      const verdict = evaluateToolProhibition(rules, { toolName: "bash", command });
+      assert.equal(verdict.blocked, true, command);
+    }
+    // Read-only payloads inside wrappers pass.
+    for (const command of ["bash -c 'git status'", "bash -c 'cat src/index.ts'", "sh -c 'ls -la'"]) {
+      assert.equal(evaluateToolProhibition(rules, { toolName: "bash", command }).blocked, false, command);
+    }
+  });
+
+  it("D: interpreter writes and find -delete against protected paths", () => {
+    for (const command of [
+      `python3 -c "open('/srv/sonic/src/generated/a','w').write('x')"`,
+      `python -c "open('/srv/sonic/src/generated/a','a')"`,
+      `node -e "require('fs').writeFileSync('/srv/sonic/src/generated/a','x')"`,
+      `node -e "fs.appendFileSync('/srv/sonic/src/generated/a','x')"`,
+      "find /srv/sonic/src/generated -delete",
+      "find /srv/sonic/src/generated -name '*.tmp' -exec rm {} +",
+    ]) {
+      const verdict = evaluateToolProhibition(rules, { toolName: "bash", command });
+      assert.equal(verdict.blocked, true, command);
+      assert.equal(verdict.kind, "forbidden_path", command);
+    }
+    // Read-only counterparts pass.
+    for (const command of [
+      `python3 -c "open('/srv/sonic/src/generated/a','r').read()"`,
+      `node -e "console.log(require('fs').readFileSync('/srv/sonic/src/generated/a','utf8'))"`,
+      "find /srv/sonic/src/generated -name '*.ts'",
+      "find /srv/sonic/src -name 'x' -print",
+    ]) {
+      assert.equal(evaluateToolProhibition(rules, { toolName: "bash", command }).blocked, false, command);
+    }
+  });
+});
+
 describe("PR-13 Memory.checkToolProhibition: freshness + audit", () => {
   it("re-reads conventions from disk on every call and audits blocks redacted", () => {
     const tmp = createTempMemory({ workspaceId: "ws-a" });

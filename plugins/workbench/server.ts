@@ -28,7 +28,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, rmdirSync } from "node:fs";
+import { readFileSync, readdirSync, rmdirSync, statSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import {
   DEFAULT_CHAT_SEGMENT_IDLE_MS,
   MAX_COGNITION_HISTORY,
@@ -165,6 +166,31 @@ export type BotContextUsageSource = (
   | number
   | BotContextUsageReport
   | undefined;
+
+/**
+ * Current branch of the repo at `dir` from `.git/HEAD` (QA Round 1
+ * P2-6): handles plain `.git` directories and worktree `.git` files
+ * (`gitdir: <path>`). Detached HEAD and unreadable repos yield
+ * `undefined` — callers treat that as "branch unknown", never guess.
+ */
+export function resolveGitHeadBranch(dir: string): string | undefined {
+  try {
+    let gitDir = join(dir, ".git");
+    if (!statSync(gitDir).isDirectory()) {
+      // Worktree/submodule `.git` FILE: `gitdir: <path>` pointer.
+      const dotGit = readFileSync(gitDir, "utf8");
+      const link = /^gitdir:\s*(.+)$/m.exec(dotGit);
+      if (!link?.[1]) return undefined;
+      const target = link[1].trim();
+      gitDir = target.startsWith("/") ? target : resolvePath(dir, target);
+    }
+    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    const match = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}
 
 /** Production idle-sweep cadence (`setInterval` ms) for the steward fallback sweep. */
 export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60_000;
@@ -964,14 +990,25 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   /**
-   * Record a manual rollover request (workbench button/command). The
-   * server only persists `pending_rollover`; the Bot's worker executes
-   * `conversation.reset` at its next run-end/idle boundary — never
-   * mid-turn, never from here.
+   * Record a manual rollover request (workbench button/command) as a
+   * claimed pending steward operation (QA Round 1 P1-1): the claim
+   * persists `pending_rollover = <reason>` AND the pending operation
+   * the worker adopts. The Bot's worker executes `conversation.reset`
+   * at its next genuine turn boundary — immediately via its idle
+   * poll when the Bot is idle, or at `onRunEnd` when a turn is in
+   * progress — never mid-turn and never from the server (the server
+   * facet has no reset API; the worker owns the durable conversation).
    */
   requestBotRollover(botId: string, reason = "manual"): BotSessionRecord {
     const { memory } = this.memoryFor(botId);
-    return memory.setPendingRollover(reason);
+    memory.claimStewardOperation({ action: "switch", reason, initialState: "pending" });
+    const claimed = memory.getBotSession();
+    if (claimed && claimed.pending_rollover == null) {
+      // Another steward operation is in flight (e.g. a compaction):
+      // keep the rollover intent queued behind it explicitly.
+      return memory.setPendingRollover(reason);
+    }
+    return this.requireBotSession(memory, botId);
   }
 
   /**
@@ -1635,8 +1672,10 @@ export class WorkbenchServer implements WorkbenchBridge {
     input: ToolProhibitionInvocation,
   ): Promise<ProhibitionVerdict> {
     try {
-      const { memory } = this.memoryForSession(sessionId);
-      return memory.checkToolProhibition(input ?? {}, { sessionId });
+      const { bot, memory } = this.memoryForSession(sessionId);
+      return memory.checkToolProhibition(this.withResolvedGitBranch(bot.workspaceId, input ?? {}), {
+        sessionId,
+      });
     } catch (error) {
       if (!(error instanceof Error) || !/^Unknown bot session\b/.test(error.message)) throw error;
       // PR-13 execution sessions are not registered Bots: resolve the
@@ -1649,10 +1688,44 @@ export class WorkbenchServer implements WorkbenchBridge {
         const row = memory
           .listDelegations({ limit: 100 })
           .find((candidate) => candidate.exec_session === sessionId);
-        if (row) return memory.checkToolProhibition(input ?? {}, { sessionId });
+        if (row) {
+          return memory.checkToolProhibition(
+            this.withResolvedGitBranch(row.workspace_id, input ?? {}),
+            { sessionId },
+          );
+        }
       }
       throw error;
     }
+  }
+
+  /**
+   * Fill `currentBranch` from the workspace repo's `.git/HEAD` when a
+   * `git commit` invocation doesn't carry one (QA Round 1 P2-6): a
+   * fast synchronous file read, zero process spawn. Only consulted
+   * for commit-shaped commands; detached HEAD or an unreadable repo
+   * leaves the branch unknown (the evaluator then cannot judge the
+   * commit rule — never guesses).
+   */
+  private withResolvedGitBranch(
+    workspaceId: string,
+    input: ToolProhibitionInvocation,
+  ): ToolProhibitionInvocation {
+    if (input.currentBranch != null) return input;
+    const command =
+      input.command ??
+      (typeof input.args?.command === "string"
+        ? input.args.command
+        : typeof input.args?.cmd === "string"
+          ? input.args.cmd
+          : typeof input.args?.input === "string"
+            ? input.args.input
+            : undefined);
+    if (command === undefined || !/\bgit\s+(?:-\S+\s+)*commit\b/.test(command)) return input;
+    const workspace = this.store.getWorkspace(workspaceId);
+    if (!workspace) return input;
+    const branch = resolveGitHeadBranch(workspace.dir);
+    return branch !== undefined ? { ...input, currentBranch: branch } : input;
   }
 
   async claimStewardOperation(
@@ -1719,10 +1792,15 @@ export class WorkbenchServer implements WorkbenchBridge {
       sessionId,
       meta: { reason: input.decision.reason },
     });
+    // Structured, language-neutral episode summary (QA Round 1 P2-4):
+    // the full checkpoint text lives in the event above; the summary
+    // the UI renders carries only coordinates, never a localized
+    // string that would leak across the 中/EN switch.
+    const beforeCompaction = this.requireBotSession(memory, bot.botId);
     const episode = memory.createEpisode({
       kind: "chat_segment",
       title: "Compaction checkpoint",
-      summary: event.content,
+      summary: `part ${beforeCompaction.part} · epoch ${beforeCompaction.epoch} → ${beforeCompaction.epoch + 1} · compaction ${beforeCompaction.compactions + 1} · [#e${event.id}]`,
       startEventId: event.id,
       endEventId: event.id,
       sessionId,
@@ -1755,10 +1833,13 @@ export class WorkbenchServer implements WorkbenchBridge {
       sessionId,
       meta: { reason: input.decision.reason },
     });
+    // Structured, language-neutral episode summary (QA Round 1 P2-4):
+    // coordinates only — the full handoff lives in the event above
+    // and in `parts.handoff`, never in the UI-rendered summary.
     const episode = memory.createEpisode({
       kind: "chat_segment",
       title: "Part rollover",
-      summary: event.content,
+      summary: `part ${operation.expected_part} → ${operation.expected_part + 1} · epoch ${operation.expected_epoch} → ${operation.expected_epoch + 1} · [#e${event.id}]`,
       startEventId: event.id,
       endEventId: event.id,
       sessionId,
@@ -1766,10 +1847,13 @@ export class WorkbenchServer implements WorkbenchBridge {
     // `applyDecision` for `switch` advances part + epoch and clears any
     // persisted `pending_rollover` in the same transaction. The new
     // part's base is the post-reset context size: the handoff pack
-    // estimate the next epoch starts from (PR-13).
+    // estimate the next epoch starts from (PR-13). Entry anchors come
+    // from the executing worker (QA Round 1 P2-5).
     this.stewardFor(bot.botId).applyDecision(input.decision, {
       episodeId: episode.id,
       tokensAfter: estimateTokens(handoff),
+      ...(input.endEntry != null ? { endEntry: input.endEntry } : {}),
+      ...(input.startEntry != null ? { startEntry: input.startEntry } : {}),
     });
     memory.completeStewardOperation(operation.operation_id);
     return this.requireBotSession(memory, bot.botId);

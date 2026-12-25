@@ -321,6 +321,10 @@ export interface CompleteCompactionInput {
 export interface CompleteRolloverInput {
   operationId: string;
   decision: StewardDecision;
+  /** Durable entry anchor where the closed part ends (PR-13 P2-5), when the worker could read it. */
+  endEntry?: string | null | undefined;
+  /** Durable entry anchor where the new part starts (the reset handoff entry). */
+  startEntry?: string | null | undefined;
 }
 
 // ---------------------------------------------------------------------------
