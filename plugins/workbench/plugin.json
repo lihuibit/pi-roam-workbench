@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "lihui.workbench",
+  "version": "0.1.0",
+  "title": "Workbench",
+  "description": "Local-first personal dev workbench for Pi Roam: workspaces, multi-Bot managers, and three-layer memory.",
+  "icon": "smart_toy",
+  "requires": ["pi.sessions"]
+}

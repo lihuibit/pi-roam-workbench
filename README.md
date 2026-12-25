@@ -11,7 +11,7 @@ Local-first personal dev workbench for Pi Roam: Workspaces, Multi-Bot managers, 
 
 ```
 packages/memory-core/   Framework-agnostic memory engine (no Pi Roam runtime dependency)
-plugins/workbench/      Reserved Pi Roam plugin package (later PRs)
+plugins/workbench/      Pi Roam plugin `lihui.workbench`: shell, workspace registry, bot registry
 ```
 
 ## Storage
@@ -20,6 +20,7 @@ Memory files and the event log live under `~/.config/pi/workbench/`:
 
 ```
 ~/.config/pi/workbench/
+├── registry.sqlite               # Workspace/bot registries (plugin server is the sole writer)
 ├── events.sqlite                 # L1 episodes + L2 append-only events (WAL)
 ├── global/                       # user-level conventions and cognition
 ├── workspaces/<workspaceId>/     # project-shared conventions and cognition
@@ -27,6 +28,8 @@ Memory files and the event log live under `~/.config/pi/workbench/`:
 ```
 
 `packages/memory-core` defaults Markdown storage to `~/.config/pi/workbench/bots/<botId>/`. The data directory is configurable.
+
+The plugin (`plugins/workbench`) registers workspaces and Bots in `registry.sqlite` (server is the sole writer), binds each Bot to its three-layer directory, and creates each Bot's long-lived session idempotently through an injected host adapter. A workspace's `AGENTS.md` is recorded by path only — never read or copied into memory storage.
 
 `conventions.md` is user-authored and stored verbatim. Model and reflection paths can only read it.
 

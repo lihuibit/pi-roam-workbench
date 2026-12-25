@@ -1,0 +1,360 @@
+// Workspace (M1) and Bot (M2) registries: the plugin server is the sole
+// writer. State lives in one SQLite database (WAL) under the data
+// directory, beside the three memory layers it binds:
+//
+//   <dataDir>/global/                  user-level layer (all Bots)
+//   <dataDir>/workspaces/<workspaceId>/ project-shared layer
+//   <dataDir>/bots/<botId>/             Bot-private layer (isolated per Bot)
+//
+// AGENTS.md is probed by path only: existence is recorded, its contents
+// are never read or copied into the registry.
+
+import { mkdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  BotRecord,
+  RegisterBotInput,
+  RegisterWorkspaceInput,
+  UpdateBotInput,
+  UpdateWorkspaceInput,
+  WorkspaceRecord,
+} from "./contract.ts";
+
+export interface WorkbenchStoreOptions {
+  /** Defaults to `~/.config/pi/workbench/`. */
+  dataDir?: string;
+}
+
+const REGISTRY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS workspaces (
+  workspace_id          TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  dir                   TEXT NOT NULL,
+  default_dev_model     TEXT,
+  default_review_model  TEXT,
+  agents_md_path        TEXT
+);
+CREATE TABLE IF NOT EXISTS bots (
+  bot_id         TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  role           TEXT NOT NULL DEFAULT '',
+  workspace_id   TEXT NOT NULL REFERENCES workspaces (workspace_id),
+  main_model     TEXT,
+  reflect_model  TEXT,
+  session_id     TEXT
+);
+CREATE INDEX IF NOT EXISTS bots_workspace ON bots (workspace_id);
+`;
+
+// A registry id becomes exactly one path segment under its layer root, so
+// it must be a single slug: no separators, dots, or leading punctuation
+// that could traverse, collide, or hide (`..`, `a/b`, `a\\b`, `.hidden`).
+const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Validates a registry id (`workspaceId`/`botId`) against path traversal. Returns it unchanged. */
+export function assertSafeId(id: string, label: string): string {
+  if (typeof id !== "string" || !SAFE_ID.test(id)) {
+    throw new TypeError(
+      `Invalid ${label}: ${JSON.stringify(id)} (expected a slug like "planner" or "tcsgw-td5")`,
+    );
+  }
+  return id;
+}
+
+function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+/** Absolute, normalized form of a configured directory. */
+function normalizeDir(dir: string): string {
+  if (typeof dir !== "string" || dir.trim().length === 0) {
+    throw new TypeError("dir must be a non-empty string");
+  }
+  return resolve(expandHome(dir.trim()));
+}
+
+function requireName(name: string): string {
+  if (typeof name !== "string" || name.trim().length === 0) {
+    throw new TypeError("name must be a non-empty string");
+  }
+  return name.trim();
+}
+
+function optionalModel(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  if (typeof value !== "string") throw new TypeError("model must be a string or null");
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+function optionalRole(value: string | undefined): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string") throw new TypeError("role must be a string");
+  return value.trim();
+}
+
+/** `<dir>/AGENTS.md` when that file exists, else null. Existence only: never reads the file. */
+function probeAgentsMd(dir: string): string | null {
+  const candidate = join(dir, "AGENTS.md");
+  try {
+    return statSync(candidate).isFile() ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function mapWorkspace(row: Record<string, unknown>): WorkspaceRecord {
+  return {
+    workspaceId: String(row.workspace_id),
+    name: String(row.name),
+    dir: String(row.dir),
+    defaultDevModel: (row.default_dev_model as string | null) ?? null,
+    defaultReviewModel: (row.default_review_model as string | null) ?? null,
+    agentsMdPath: (row.agents_md_path as string | null) ?? null,
+  };
+}
+
+function mapBot(row: Record<string, unknown>): BotRecord {
+  return {
+    botId: String(row.bot_id),
+    name: String(row.name),
+    role: String(row.role),
+    workspaceId: String(row.workspace_id),
+    mainModel: (row.main_model as string | null) ?? null,
+    reflectModel: (row.reflect_model as string | null) ?? null,
+    sessionId: (row.session_id as string | null) ?? null,
+  };
+}
+
+export class WorkbenchStore {
+  readonly dataDir: string;
+  readonly databasePath: string;
+  private readonly db: DatabaseSync;
+
+  constructor(options: WorkbenchStoreOptions = {}) {
+    this.dataDir = normalizeDir(options.dataDir ?? join(homedir(), ".config", "pi", "workbench"));
+    this.databasePath = join(this.dataDir, "registry.sqlite");
+    mkdirSync(this.globalDir(), { recursive: true });
+    mkdirSync(join(this.dataDir, "workspaces"), { recursive: true });
+    mkdirSync(join(this.dataDir, "bots"), { recursive: true });
+    this.db = new DatabaseSync(this.databasePath);
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA foreign_keys = ON");
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.db.exec(REGISTRY_SCHEMA);
+    this.refreshAgentsMdPaths();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // -- three-layer directories -------------------------------------------
+
+  globalDir(): string {
+    return join(this.dataDir, "global");
+  }
+
+  workspaceDir(workspaceId: string): string {
+    return this.layerDir("workspaces", workspaceId, "workspaceId");
+  }
+
+  botDir(botId: string): string {
+    return this.layerDir("bots", botId, "botId");
+  }
+
+  private layerDir(layer: "workspaces" | "bots", id: string, label: string): string {
+    assertSafeId(id, label);
+    const base = resolve(join(this.dataDir, layer));
+    const dir = resolve(join(base, id));
+    if (!dir.startsWith(`${base}${sep}`)) {
+      throw new TypeError(`Invalid ${label}: ${JSON.stringify(id)} escapes its layer directory`);
+    }
+    return dir;
+  }
+
+  // -- workspaces (M1) -----------------------------------------------------
+
+  registerWorkspace(input: RegisterWorkspaceInput): WorkspaceRecord {
+    const workspaceId = assertSafeId(input.workspaceId, "workspaceId");
+    if (this.getWorkspace(workspaceId)) {
+      throw new Error(`Workspace already registered: ${workspaceId}`);
+    }
+    const dir = normalizeDir(input.dir);
+    this.db
+      .prepare(
+        `INSERT INTO workspaces
+           (workspace_id, name, dir, default_dev_model, default_review_model, agents_md_path)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        workspaceId,
+        requireName(input.name),
+        dir,
+        optionalModel(input.defaultDevModel),
+        optionalModel(input.defaultReviewModel),
+        probeAgentsMd(dir),
+      );
+    mkdirSync(this.workspaceDir(workspaceId), { recursive: true });
+    return this.requireWorkspace(workspaceId);
+  }
+
+  getWorkspace(workspaceId: string): WorkspaceRecord | undefined {
+    assertSafeId(workspaceId, "workspaceId");
+    const row = this.db.prepare("SELECT * FROM workspaces WHERE workspace_id = ?").get(workspaceId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapWorkspace(row) : undefined;
+  }
+
+  listWorkspaces(): WorkspaceRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM workspaces ORDER BY workspace_id ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map(mapWorkspace);
+  }
+
+  updateWorkspace(workspaceId: string, patch: UpdateWorkspaceInput): WorkspaceRecord {
+    const current = this.requireWorkspace(workspaceId);
+    const dir = patch.dir !== undefined ? normalizeDir(patch.dir) : current.dir;
+    this.db
+      .prepare(
+        `UPDATE workspaces
+         SET name = ?, dir = ?, default_dev_model = ?, default_review_model = ?, agents_md_path = ?
+         WHERE workspace_id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? requireName(patch.name) : current.name,
+        dir,
+        patch.defaultDevModel !== undefined ? optionalModel(patch.defaultDevModel) : current.defaultDevModel,
+        patch.defaultReviewModel !== undefined
+          ? optionalModel(patch.defaultReviewModel)
+          : current.defaultReviewModel,
+        dir === current.dir ? current.agentsMdPath : probeAgentsMd(dir),
+        current.workspaceId,
+      );
+    return this.requireWorkspace(current.workspaceId);
+  }
+
+  /** Deletes the registry row only; the workspace memory layer on disk is kept. */
+  removeWorkspace(workspaceId: string): void {
+    const current = this.requireWorkspace(workspaceId);
+    const bound = this.db.prepare("SELECT COUNT(*) AS n FROM bots WHERE workspace_id = ?").get(current.workspaceId) as {
+      n: number | bigint;
+    };
+    if (Number(bound.n) > 0) {
+      throw new Error(`Workspace ${current.workspaceId} still has Bots bound; remove them first`);
+    }
+    this.db.prepare("DELETE FROM workspaces WHERE workspace_id = ?").run(current.workspaceId);
+  }
+
+  // -- bots (M2) -----------------------------------------------------------
+
+  registerBot(input: RegisterBotInput): BotRecord {
+    const botId = assertSafeId(input.botId, "botId");
+    const workspaceId = assertSafeId(input.workspaceId, "workspaceId");
+    if (this.getBot(botId)) throw new Error(`Bot already registered: ${botId}`);
+    this.requireWorkspace(workspaceId);
+    this.db
+      .prepare(
+        `INSERT INTO bots (bot_id, name, role, workspace_id, main_model, reflect_model, session_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        botId,
+        requireName(input.name),
+        optionalRole(input.role),
+        workspaceId,
+        optionalModel(input.mainModel),
+        optionalModel(input.reflectModel),
+        optionalModel(input.sessionId),
+      );
+    mkdirSync(this.botDir(botId), { recursive: true });
+    return this.requireBot(botId);
+  }
+
+  getBot(botId: string): BotRecord | undefined {
+    assertSafeId(botId, "botId");
+    const row = this.db.prepare("SELECT * FROM bots WHERE bot_id = ?").get(botId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapBot(row) : undefined;
+  }
+
+  listBots(): BotRecord[] {
+    const rows = this.db.prepare("SELECT * FROM bots ORDER BY bot_id ASC").all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map(mapBot);
+  }
+
+  updateBot(botId: string, patch: UpdateBotInput): BotRecord {
+    const current = this.requireBot(botId);
+    const workspaceId =
+      patch.workspaceId !== undefined ? assertSafeId(patch.workspaceId, "workspaceId") : current.workspaceId;
+    if (workspaceId !== current.workspaceId) this.requireWorkspace(workspaceId);
+    this.db
+      .prepare(
+        `UPDATE bots
+         SET name = ?, role = ?, workspace_id = ?, main_model = ?, reflect_model = ?, session_id = ?
+         WHERE bot_id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? requireName(patch.name) : current.name,
+        patch.role !== undefined ? optionalRole(patch.role) : current.role,
+        workspaceId,
+        patch.mainModel !== undefined ? optionalModel(patch.mainModel) : current.mainModel,
+        patch.reflectModel !== undefined ? optionalModel(patch.reflectModel) : current.reflectModel,
+        patch.sessionId !== undefined ? optionalModel(patch.sessionId) : current.sessionId,
+        current.botId,
+      );
+    return this.requireBot(current.botId);
+  }
+
+  /** Deletes the registry row only; the Bot-private memory layer on disk is kept. */
+  removeBot(botId: string): void {
+    const current = this.requireBot(botId);
+    this.db.prepare("DELETE FROM bots WHERE bot_id = ?").run(current.botId);
+  }
+
+  /** Binds the Bot's long-lived session id (see `WorkbenchServer.ensureBotSession`). */
+  setBotSessionId(botId: string, sessionId: string): BotRecord {
+    const current = this.requireBot(botId);
+    const bound = optionalModel(sessionId);
+    if (bound === null) throw new TypeError("sessionId must be a non-empty string");
+    this.db.prepare("UPDATE bots SET session_id = ? WHERE bot_id = ?").run(bound, current.botId);
+    return this.requireBot(current.botId);
+  }
+
+  // -- internals -----------------------------------------------------------
+
+  private requireWorkspace(workspaceId: string): WorkspaceRecord {
+    const workspace = this.getWorkspace(workspaceId);
+    if (!workspace) throw new Error(`Unknown workspace: ${workspaceId}`);
+    return workspace;
+  }
+
+  private requireBot(botId: string): BotRecord {
+    const bot = this.getBot(botId);
+    if (!bot) throw new Error(`Unknown bot: ${botId}`);
+    return bot;
+  }
+
+  /** Re-probes every workspace on open, so an AGENTS.md created/removed while closed is reflected. */
+  private refreshAgentsMdPaths(): void {
+    const rows = this.db.prepare("SELECT workspace_id, dir, agents_md_path FROM workspaces").all() as Array<
+      Record<string, unknown>
+    >;
+    const update = this.db.prepare("UPDATE workspaces SET agents_md_path = ? WHERE workspace_id = ?");
+    for (const row of rows) {
+      const probed = probeAgentsMd(String(row.dir));
+      if (probed !== (row.agents_md_path as string | null)) {
+        update.run(probed, String(row.workspace_id));
+      }
+    }
+  }
+}

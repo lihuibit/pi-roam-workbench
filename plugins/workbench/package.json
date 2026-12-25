@@ -2,7 +2,7 @@
   "name": "@pi-roam-workbench/plugin",
   "version": "0.1.0",
   "private": true,
-  "description": "Reserved Pi Roam workbench plugin package. Implementation lands in later PRs.",
+  "description": "Pi Roam workbench plugin (lihui.workbench): plugin shell, workspace registry, and bot registry.",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"

@@ -103,6 +103,31 @@ describe("memory_query read-only enforcement", () => {
     }
   });
 
+  it("rejects table-valued pragma functions in SELECT queries", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({ actor: "user", kind: "message", content: "pragma guard target" });
+
+      for (const sql of [
+        "SELECT * FROM pragma_table_list",
+        "SELECT * FROM pragma_table_info('events')",
+        "SELECT * FROM pragma_database_list",
+        "SELECT name FROM pragma_table_list WHERE name = 'events'",
+      ]) {
+        assert.throws(() => tmp.memory.memory_query({ sql }), /PRAGMA/, sql);
+      }
+
+      // The word inside a string literal is data, not a pragma function.
+      const ok = tmp.memory.memory_query({ sql: "SELECT 'pragma_table_list' AS label" });
+      assert.equal(ok.rows[0]?.label, "pragma_table_list");
+
+      const stillThere = tmp.memory.memory_query({ sql: "SELECT count(*) AS n FROM events" });
+      assert.equal(Number(stillThere.rows[0]?.n), 1);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
   it("bounds results at 50 rows and reports truncation", () => {
     const tmp = createTempMemory();
     try {

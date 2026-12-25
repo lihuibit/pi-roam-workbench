@@ -66,6 +66,10 @@ export interface EpisodeCard {
 const QUERY_ROW_LIMIT = 50;
 const FORBIDDEN_SQL =
   /\b(insert|update|delete|drop|alter|create|attach|detach|vacuum|reindex|pragma|begin|commit|rollback|savepoint|release|grant|revoke|analyze)\b/i;
+// Table-valued pragma functions (`pragma_table_list`, `pragma_table_info`, …)
+// are SELECT-shaped, so the bare-word guard above cannot see them (`_` is a
+// word character); block the whole pragma_* family explicitly.
+const PRAGMA_FUNCTION_SQL = /\bpragma_\w*/i;
 const REPLACE_INTO_SQL = /\breplace\s+into\b/i;
 
 export function memoryEpisodes(ctx: MemoryToolContext, input: ListEpisodesInput = {}): EpisodeCard[] {
@@ -162,7 +166,9 @@ export function assertReadOnlySql(sql: string): string {
   if (stripped.length === 0) throw new Error("SQL is empty");
   if (stripped.includes(";")) throw new Error("Only a single SQL statement is allowed");
   if (!/^(select|with)\b/i.test(stripped)) throw new Error("Only SELECT or WITH … SELECT is allowed");
-  if (FORBIDDEN_SQL.test(stripped)) throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  if (FORBIDDEN_SQL.test(stripped) || PRAGMA_FUNCTION_SQL.test(stripped)) {
+    throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  }
   if (REPLACE_INTO_SQL.test(stripped)) throw new Error("REPLACE INTO is rejected");
   if (/\binto\b/i.test(stripped) && !/\binsert\b/i.test(stripped)) {
     // SELECT … INTO is not valid read-only usage here.
