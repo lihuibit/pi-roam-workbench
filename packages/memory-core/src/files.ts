@@ -10,7 +10,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { eventExists } from "./events.ts";
+import { eventExists, type MemoryScope } from "./events.ts";
 
 export const DEFAULT_COGNITION_TOKEN_BUDGET = 1500;
 export const MAX_COGNITION_HISTORY = 5;
@@ -33,6 +33,27 @@ export interface CognitionRewriteResult {
   historyPath: string | null;
   /** Anchor check on the written content; null when no validator was provided. */
   anchorValidation: AnchorValidation | null;
+}
+
+export type PendingCheckStatus = "open" | "confirmed" | "dismissed";
+
+/**
+ * One suspected-stale convention flagged by idle reflection. Lives only in
+ * pending_checks.json, never in the user-owned conventions file.
+ */
+export interface PendingCheck {
+  id: string;
+  scope: MemoryScope;
+  conventionEventId: number | null;
+  conventionExcerpt: string;
+  suspicion: string;
+  evidenceEventIds: number[];
+  status: PendingCheckStatus;
+  createdAt: string;
+}
+
+export interface PendingChecksFile {
+  checks: PendingCheck[];
 }
 
 export function defaultWorkbenchRoot(): string {
@@ -128,6 +149,7 @@ export class MemoryFiles {
   readonly conventionsPath: string;
   readonly cognitionPath: string;
   readonly historyDir: string;
+  readonly pendingChecksPath: string;
   readonly anchorValidator: ((text: string) => AnchorValidation) | undefined;
 
   constructor(options: MemoryFilesOptions) {
@@ -136,6 +158,7 @@ export class MemoryFiles {
     this.conventionsPath = join(this.dataDir, "conventions.md");
     this.cognitionPath = join(this.dataDir, "cognition.md");
     this.historyDir = join(this.dataDir, "cognition.history");
+    this.pendingChecksPath = join(this.dataDir, "pending_checks.json");
     mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -175,6 +198,47 @@ export class MemoryFiles {
 
   readCognition(): string {
     return readUtf8(this.cognitionPath);
+  }
+
+  /** All pending convention checks; [] when the file does not exist yet. */
+  readPendingChecks(): PendingCheck[] {
+    if (!existsSync(this.pendingChecksPath)) return [];
+    const parsed: unknown = JSON.parse(readFileSync(this.pendingChecksPath, "utf8"));
+    if (Array.isArray(parsed)) return parsed as PendingCheck[];
+    if (parsed != null && typeof parsed === "object") {
+      const checks = (parsed as { checks?: unknown }).checks;
+      if (Array.isArray(checks)) return checks as PendingCheck[];
+    }
+    throw new Error(`Invalid pending_checks.json at ${this.pendingChecksPath}: expected { checks: [...] }`);
+  }
+
+  /** Atomically replace pending_checks.json with the given checks. */
+  writePendingChecks(checks: PendingCheck[]): void {
+    const body: PendingChecksFile = { checks };
+    atomicWrite(this.pendingChecksPath, `${JSON.stringify(body, null, 2)}\n`);
+  }
+
+  /**
+   * Append checks not already present (deduped by id, or by excerpt +
+   * suspicion + evidence). Returns the checks that were actually added;
+   * the file is only rewritten when something was added.
+   */
+  appendPendingChecks(checks: PendingCheck[]): PendingCheck[] {
+    if (checks.length === 0) return [];
+    const existing = this.readPendingChecks();
+    const keyOf = (check: PendingCheck): string =>
+      `${check.conventionExcerpt}\n${check.suspicion}\n${check.evidenceEventIds.join(",")}`;
+    const seenIds = new Set(existing.map((check) => check.id));
+    const seenKeys = new Set(existing.map(keyOf));
+    const added: PendingCheck[] = [];
+    for (const check of checks) {
+      if (seenIds.has(check.id) || seenKeys.has(keyOf(check))) continue;
+      seenIds.add(check.id);
+      seenKeys.add(keyOf(check));
+      added.push(check);
+    }
+    if (added.length > 0) this.writePendingChecks([...existing, ...added]);
+    return added;
   }
 
   listCognitionHistory(): string[] {
