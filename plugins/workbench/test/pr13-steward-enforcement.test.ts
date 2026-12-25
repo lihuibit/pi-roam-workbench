@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { estimateTokens } from "../../../packages/memory-core/src/index.ts";
 import { rolloverNoticeText } from "../app-ui.ts";
 import type { HookApi, Message, RunEndApi } from "../host.ts";
+import { isChordContext, piRoamPeer, resolveBridgeContext } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { botHeaderModel } from "../ui.ts";
 import { BotWorker, estimateContextTokens, requestContinuesToolLoop } from "../worker.ts";
@@ -735,4 +736,148 @@ describe("QA Round 1 P2-4/P2-6: structured notice + git HEAD branch resolution",
       tmp.cleanup();
     }
   });
+});
+
+describe("QA Round 2: Chord context + dormant-worker wake", () => {
+  it("UI rollover request wakes the session worker via the host adapter", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const record = await tmp.server.requestBotRolloverForSession(sessionId, "manual");
+      assert.equal(record.pending_rollover, "manual");
+      assert.deepEqual(tmp.fakeHost.wakeCalls, [sessionId], "SessionStart wake issued");
+      assert.equal(tmp.server.lastWakeError, null);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("idle sweep wakes the worker when it claims a pending rollover", async () => {
+    const tmp = createTempWorkbench({ idleRolloverThresholdMs: 1000 });
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      seed.append({
+        actor: "bot",
+        kind: "message",
+        content: "旧消息",
+        ts: new Date(Date.now() - 60_000).toISOString(),
+      });
+      seed.close();
+      const results = await tmp.server.sweepIdleBotSessions({
+        idleBotIds: ["planner"],
+        metrics: { planner: { contextTokens: 10 } },
+      });
+      assert.equal(results[0]?.pendingRollover, true);
+      assert.deepEqual(tmp.fakeHost.wakeCalls, [sessionId]);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("poll executes with the supplied genuine context, never the bare ambient {}", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const sentinel = { genuine: "chord-context", value: () => undefined };
+      const worker = new BotWorker({
+        sessionId,
+        bridge: tmp.server,
+        harness: new FakeHarness(conversation),
+        pendingPollMs: 0,
+        contextSupplier: () => sentinel as never,
+      });
+      tmp.server.requestBotRollover("planner", "manual");
+      assert.equal(await worker.pollPendingRollover(), true);
+      assert.equal(conversation.resetCalls[0]?.context, sentinel, "reset received the resolved context");
+      assert.equal(worker.pollError, null);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("poll failures surface via pollError (warned once per distinct error), never silent", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const failingBridge = {
+        ...tmp.server,
+        botSession: async (): Promise<never> => {
+          throw new Error("chord: invalid context token");
+        },
+      };
+      const worker = new BotWorker({
+        sessionId,
+        bridge: failingBridge as never,
+        harness: new FakeHarness(conversation),
+        pendingPollMs: 0,
+      });
+      const warns: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => {
+        warns.push(args.map(String).join(" "));
+      };
+      try {
+        assert.equal(await worker.pollPendingRollover(), false);
+        assert.match(worker.pollError ?? "", /pending-rollover poll failed: chord: invalid context token/);
+        assert.equal(await worker.pollPendingRollover(), false);
+        assert.equal(warns.length, 1, "same error warned once, not every poll");
+      } finally {
+        console.warn = originalWarn;
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("beforeRequest AWAITS the pending pickup at a brand-new user turn (no race)", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation);
+      const gen = generationHook(worker);
+      const api: HookApi & RunEndApi = { conversationId: sessionId, now: () => 0 };
+      tmp.server.requestBotRollover("planner", "manual");
+      const result = await gen.beforeRequest({ messages: TRANSCRIPT }, api, {});
+      assert.ok(result, "request still returns injected messages");
+      assert.equal(conversation.resetCalls.length, 1, "pickup completed before beforeRequest returned");
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("QA Round 2 (peer): real Chord Context validation", () => {
+  it(
+    "resolveBridgeContext yields a genuine Chord context and poll reset receives one",
+    { skip: piRoamPeer === null },
+    async () => {
+      assert.equal(isChordContext(resolveBridgeContext(undefined)), true, "BACKGROUND_CONTEXT is genuine");
+      const tmp = createTempWorkbench();
+      try {
+        const { sessionId } = await setupBot(tmp);
+        const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+        // No supplier and a bare-{} ambient: resolution must still
+        // land on the genuine background context, never {}.
+        const worker = new BotWorker({
+          sessionId,
+          bridge: tmp.server,
+          harness: new FakeHarness(conversation),
+          pendingPollMs: 0,
+          context: {},
+          contextSupplier: () => ({}),
+        });
+        tmp.server.requestBotRollover("planner", "manual");
+        assert.equal(await worker.pollPendingRollover(), true);
+        const resetContext = conversation.resetCalls[0]?.context;
+        assert.equal(isChordContext(resetContext), true, "reset() received a real Chord Context");
+      } finally {
+        tmp.cleanup();
+      }
+    },
+  );
 });

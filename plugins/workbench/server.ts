@@ -1103,6 +1103,11 @@ export class WorkbenchServer implements WorkbenchBridge {
         operationId = claim.operation.operation_id;
         pendingRollover = decision.action === "switch" && claim.operation.action === "switch";
         pendingCompaction = decision.action === "compact" && claim.operation.action === "compact";
+        // QA Round 2: wake a dormant worker so its poll can execute
+        // the pending work (idle workers stop after ~5 minutes).
+        if (pendingRollover || pendingCompaction) {
+          await this.wakeBotWorker(bot);
+        }
       }
       results.push({
         botId,
@@ -2106,13 +2111,50 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   /**
-   * UI rollover request, scoped by the Bot's session: persists
-   * `pending_rollover` only. The Bot's worker executes the rollover at
-   * its next run-end/idle boundary — never mid-turn, never from here.
+   * UI rollover request, scoped by the Bot's session: claims the
+   * pending steward operation, then WAKES the session worker
+   * (QA Round 2: Pi Roam stops idle session workers after ~5
+   * minutes, so a worker-internal timer alone can never execute a
+   * rollover on a dormant worker). The wake holds `SessionStart`
+   * until the worker host is up; the worker's own poll/hook paths
+   * then execute at the next genuine turn boundary — never mid-turn.
+   * Wake failures are recorded on `lastWakeError`, never thrown into
+   * the request (the claim is already durably recorded).
    */
-  requestBotRolloverForSession(sessionId: string, reason = "manual"): BotSessionRecord {
+  async requestBotRolloverForSession(
+    sessionId: string,
+    reason = "manual",
+  ): Promise<BotSessionRecord> {
     const { bot } = this.memoryForSession(sessionId);
-    return this.requestBotRollover(bot.botId, reason && reason.trim().length > 0 ? reason : "manual");
+    const record = this.requestBotRollover(
+      bot.botId,
+      reason && reason.trim().length > 0 ? reason : "manual",
+    );
+    await this.wakeBotWorker(bot);
+    return record;
+  }
+
+  /** Last worker-wake failure, for surfacing/diagnosis (QA Round 2). */
+  lastWakeError: Error | null = null;
+
+  /**
+   * Start the Bot session's worker host if stopped (QA Round 2),
+   * via the host adapter's `wakeSession` (real Pi Roam:
+   * `root.get(SessionStart, {session})` held until up). No-op when
+   * the host cannot wake or the Bot has no session; failures land
+   * on `lastWakeError` instead of throwing.
+   */
+  async wakeBotWorker(bot: BotRecord): Promise<void> {
+    const sessionId = bot.sessionId;
+    if (sessionId === null) return;
+    const host = this.resolveSessionHost();
+    if (!host?.wakeSession) return;
+    try {
+      await host.wakeSession(sessionId);
+      this.lastWakeError = null;
+    } catch (error) {
+      this.lastWakeError = error instanceof Error ? error : new Error(String(error));
+    }
   }
 
   /** The Bot's verbatim conventions text, for the user-only editor. */
@@ -3601,7 +3643,7 @@ export function serveWorkbenchBridge(host: FacetHost, bridge: WorkbenchBridge): 
 export interface WorkbenchUiServer {
   workbenchSnapshot(): Promise<WorkbenchSnapshot>;
   botHeader(sessionId: string): Promise<BotHeaderView>;
-  requestBotRolloverForSession(sessionId: string, reason?: string): BotSessionRecord;
+  requestBotRolloverForSession(sessionId: string, reason?: string): Promise<BotSessionRecord>;
   readConventions(botId: string): Promise<ConventionsView>;
   saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
   readLayeredConventions(botId: string): Promise<LayeredConventionsView>;

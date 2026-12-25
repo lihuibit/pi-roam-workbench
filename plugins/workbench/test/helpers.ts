@@ -153,6 +153,8 @@ export interface FakeSessionHost {
   agents: Map<string, FakeSessionAgent>;
   controls: Map<string, FakeSessionControl>;
   makeWorkspaceCalls: MakeWorkspaceInput[];
+  /** Session ids passed to `wakeSession` (QA Round 2 wake path). */
+  wakeCalls: string[];
   /** Sessions created by `makeWorkspace`, by their exact workspace name. */
   sessionsByName: Map<string, string>;
   /** When set, `makeWorkspace` records the call then throws it (crash-before-create simulation). */
@@ -184,10 +186,12 @@ export function createFakeSessionHost(
     return control;
   };
   const sessionsByName = new Map<string, string>();
+  const wakeCalls: string[] = [];
   const fake: FakeSessionHost = {
     agents,
     controls,
     makeWorkspaceCalls,
+    wakeCalls,
     sessionsByName,
     makeWorkspaceError: null,
     agentFor,
@@ -211,6 +215,9 @@ export function createFakeSessionHost(
       },
       primaryConversationKey(sessionId: string): ConversationKey {
         return `primary-of-${sessionId}`;
+      },
+      wakeSession(sessionId: string): void {
+        wakeCalls.push(sessionId);
       },
     },
   };

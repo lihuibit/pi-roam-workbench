@@ -391,6 +391,14 @@ export interface BotWorkerOptions {
   /** Ambient context token for idle-boundary calls made outside a hook. */
   context?: Context | undefined;
   /**
+   * Supplier for a genuine Chord context when no hook context is
+   * live (QA Round 2): the production facet passes the same
+   * resolver the bridge client uses (hook context → explicit dep →
+   * peer `BACKGROUND_CONTEXT`), so Durable calls made from timers
+   * never see a bare `{}` that real Chord rejects.
+   */
+  contextSupplier?: (() => Context) | undefined;
+  /**
    * Shared holder for the active hook/tool chord context: hooks and tool
    * executions record their `context` here so bridge remote calls forward
    * it (falling back to the peer's `BACKGROUND_CONTEXT` — real chord
@@ -741,6 +749,9 @@ export class BotWorker {
    */
   private runEndedCleanly = false;
   private pendingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly contextSupplier: (() => Context) | undefined;
+  /** Last surfaced worker/poll error (QA Round 2: never silent). */
+  private lastPollError: string | null = null;
 
   constructor(options: BotWorkerOptions) {
     if (!options.bridge) throw new TypeError("bridge is required");
@@ -756,6 +767,7 @@ export class BotWorker {
     this.handoffInput = options.handoffInput;
     this.clock = options.clock;
     this.ambientContext = options.context ?? {};
+    this.contextSupplier = options.contextSupplier;
     this.bridgeContextHolder = options.bridgeContextHolder;
     this.ownerToken = options.ownerToken ?? randomUUID();
     this.operationLeaseMs = options.operationLeaseMs;
@@ -787,6 +799,42 @@ export class BotWorker {
   /** Whether a turn is currently believed in progress (QA Round 1 P1-2). */
   get inActiveTurn(): boolean {
     return this.activeTurn;
+  }
+
+  /** Last surfaced poll/pickup error, or null after a clean poll (QA Round 2). */
+  get pollError(): string | null {
+    return this.lastPollError;
+  }
+
+  /**
+   * Record a worker error LOUDLY (QA Round 2): real Chord rejects a
+   * bare `{}` context, and a poll that silently swallows that every
+   * 2s hides a permanently stuck rollover. Warns once per distinct
+   * message (no timer spam); cleared by the next clean poll.
+   */
+  private noteWorkerError(where: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const text = `${where}: ${message}`;
+    if (text !== this.lastPollError) {
+      this.lastPollError = text;
+      console.warn(`[lihui.workbench] ${text}`);
+    }
+  }
+
+  /**
+   * A genuine Chord `Context` for Durable calls made outside hooks
+   * (QA Round 2 root cause): live hook context → explicit ambient
+   * context → supplier → peer `BACKGROUND_CONTEXT`. A plain `{}`
+   * is only ever returned standalone (no peer), never mistaken for
+   * a real context when the peer is present.
+   */
+  private ambientChordContext(): Context {
+    const held = this.bridgeContextHolder?.current;
+    if (isChordContext(held)) return held as Context;
+    if (isChordContext(this.ambientContext)) return this.ambientContext;
+    const supplied = this.contextSupplier?.();
+    if (isChordContext(supplied)) return supplied as Context;
+    return resolveBridgeContext(supplied);
   }
 
   /** Resolves when every queued steward operation has settled. */
@@ -1127,22 +1175,25 @@ export class BotWorker {
     const continuesToolLoop = requestContinuesToolLoop(request.messages);
     this.activeTurn = true;
     this.runEndedCleanly = false;
-    // PR-13: report this request's context occupancy for the header
-    // snapshot, and pick up steward work recorded while idle (a
-    // manual rollover, an idle-sweep decision) so it executes at this
-    // boundary instead of waiting for a run-end that may not come.
-    // Fire-and-forget: never delays or breaks the request itself.
-    this.noteContextAndPending(request.messages, continuesToolLoop);
+    // PR-13/QA Round 2: report this request's context occupancy
+    // (fire-and-forget), and pick up steward work recorded while
+    // idle (a manual rollover, an idle-sweep decision) so it executes
+    // at this boundary instead of waiting for a run-end that may not
+    // come. The pickup is AWAITED at a brand-new user turn so the
+    // reset cannot race the current request; failures are surfaced
+    // via noteWorkerError, never silently swallowed, and never break
+    // the request itself.
+    await this.noteContextAndPending(request.messages, continuesToolLoop).catch(() => undefined);
     return { messages: out };
   }
 
   /**
-   * Best-effort occupancy report + pending-steward pickup (see
-   * `beforeRequest`). Pickup is refused inside a tool loop
-   * (`continuesToolLoop`): queued work waits for `onRunEnd` or the
-   * next brand-new user turn (QA Round 1 P1-2).
+   * Occupancy report + pending-steward pickup (see `beforeRequest`).
+   * Pickup is refused inside a tool loop (`continuesToolLoop`):
+   * queued work waits for `onRunEnd` or the next brand-new user turn
+   * (QA Round 1 P1-2).
    */
-  private noteContextAndPending(messages: readonly Message[], continuesToolLoop: boolean): void {
+  private async noteContextAndPending(messages: readonly Message[], continuesToolLoop: boolean): Promise<void> {
     const bridge = this.bridge as Partial<WorkbenchBridge>;
     if (typeof bridge.reportContextUsage === "function") {
       const tokens = estimateContextTokens(messages);
@@ -1151,15 +1202,18 @@ export class BotWorker {
         .catch(() => undefined);
     }
     if (continuesToolLoop) return;
-    if (typeof bridge.botSession === "function") {
-      void bridge
-        .botSession(this.sessionId)
-        .then((session) => {
-          if (session.pending_rollover != null || session.pending_compaction != null) {
-            void this.runIdleBoundary().catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
+    if (typeof bridge.botSession !== "function") return;
+    let session: BotSessionRecord;
+    try {
+      session = await bridge.botSession(this.sessionId);
+    } catch {
+      return; // non-Bot session or bridge hiccup: pickup is best-effort here
+    }
+    if (session.pending_rollover == null && session.pending_compaction == null) return;
+    try {
+      await this.runIdleBoundary();
+    } catch (error) {
+      this.noteWorkerError("beforeRequest pending pickup failed", error);
     }
   }
 
@@ -1172,32 +1226,50 @@ export class BotWorker {
    * claiming keeps concurrent pollers exactly-once.
    */
   async pollPendingRollover(): Promise<boolean> {
-    if (this.activeTurn) return false;
-    const bridge = this.bridge as Partial<WorkbenchBridge>;
-    if (typeof bridge.botSession !== "function") return false;
-    let session: BotSessionRecord;
     try {
-      session = await bridge.botSession(this.sessionId);
-    } catch {
-      return false; // not a Bot session (or bridge down): nothing to do
-    }
-    if (session.pending_rollover == null && session.pending_compaction == null) return false;
-    try {
-      const conversation = await this.primaryConversation(this.ambientContext);
-      const view = await conversation.context?.(this.ambientContext);
-      if (view && requestContinuesToolLoop(view.messages) && !this.runEndedCleanly) {
-        // Context mid-tool-loop with no run-end observed in this
-        // instance: a run may still be in flight (e.g. this worker
-        // instance just started). Refuse and treat as active; the
-        // run's own beforeRequest/onRunEnd cycle will clear the way.
-        this.activeTurn = true;
+      if (this.activeTurn) return false;
+      const bridge = this.bridge as Partial<WorkbenchBridge>;
+      if (typeof bridge.botSession !== "function") return false;
+      let session: BotSessionRecord;
+      try {
+        session = await bridge.botSession(this.sessionId);
+      } catch (error) {
+        // Non-Bot sessions poll forever by design: expected and quiet.
+        // Anything else (a rejected real Chord context!) is surfaced.
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/^Unknown bot session\b/.test(message)) {
+          this.noteWorkerError("pending-rollover poll failed", error);
+        }
         return false;
       }
-    } catch {
-      // Context unreadable: the activeTurn flag already said idle.
+      if (session.pending_rollover == null && session.pending_compaction == null) {
+        this.lastPollError = null;
+        return false;
+      }
+      try {
+        const chordContext = this.ambientChordContext();
+        const conversation = await this.primaryConversation(chordContext);
+        const view = await conversation.context?.(chordContext);
+        if (view && requestContinuesToolLoop(view.messages) && !this.runEndedCleanly) {
+          // Context mid-tool-loop with no run-end observed in this
+          // instance: a run may still be in flight (e.g. this worker
+          // instance just started). Refuse and treat as active; the
+          // run's own beforeRequest/onRunEnd cycle will clear the way.
+          this.activeTurn = true;
+          return false;
+        }
+      } catch {
+        // Context unreadable: the activeTurn flag already said idle.
+      }
+      await this.runIdleBoundary();
+      this.lastPollError = null;
+      return true;
+    } catch (error) {
+      // QA Round 2: surface, never silently swallow (a rejected bare
+      // `{}` context here previously hid a permanently stuck rollover).
+      this.noteWorkerError("pending-rollover poll failed", error);
+      return false;
     }
-    await this.runIdleBoundary();
-    return true;
   }
 
   /**
@@ -1315,14 +1387,15 @@ export class BotWorker {
     options: { turnInProgress?: boolean | undefined } = {},
   ): Promise<StewardDecision | null> {
     return this.enqueue(async () => {
+      const chordContext = this.ambientChordContext();
       const resolved = await this.resolveMetrics(
         { conversationId: this.sessionId, now: () => this.clock?.() ?? Date.now() },
-        this.ambientContext,
+        chordContext,
         metrics.contextTokens,
         metrics,
       );
       if (!resolved) return null;
-      return this.evaluateAndExecute(resolved, this.ambientContext, options.turnInProgress ?? false);
+      return this.evaluateAndExecute(resolved, chordContext, options.turnInProgress ?? false);
     });
   }
 
@@ -1336,7 +1409,7 @@ export class BotWorker {
     options: { tokensAfterCompaction?: number | null | undefined } = {},
   ): Promise<BotSessionRecord | null> {
     return this.enqueue(() =>
-      this.executeClaimed(decision, this.ambientContext, options.tokensAfterCompaction ?? null),
+      this.executeClaimed(decision, this.ambientChordContext(), options.tokensAfterCompaction ?? null),
     );
   }
 
@@ -1758,21 +1831,27 @@ export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): v
     // a valid chord context, else the explicit supplier's, else the
     // peer's BACKGROUND_CONTEXT — real chord rejects a plain `{}`.
     const bridgeContextHolder: { current: unknown } = { current: undefined };
+    // One resolver for bridge RPCs AND Durable calls made outside
+    // hooks (QA Round 2): live hook context when there is one, else
+    // the explicit dep, else the peer's genuine BACKGROUND_CONTEXT —
+    // never a bare `{}` real Chord would reject.
+    const chordContext = (): Context =>
+      resolveBridgeContext(
+        isChordContext(bridgeContextHolder.current)
+          ? bridgeContextHolder.current
+          : deps.context?.(),
+      );
     const bridge =
       deps.bridge ??
       createWorkbenchBridgeClient(
         self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
-        () =>
-          resolveBridgeContext(
-            isChordContext(bridgeContextHolder.current)
-              ? bridgeContextHolder.current
-              : deps.context?.(),
-          ),
+        chordContext,
       );
     const worker = new BotWorker({
       sessionId,
       bridge,
       bridgeContextHolder,
+      contextSupplier: chordContext,
       harness: open.durable,
       ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
     });

@@ -72,6 +72,8 @@ export interface PiRoamSessionsPeerModules {
   SessionWorkspace: unknown;
   AgentKind?: unknown;
   ROOT_MAIN?: unknown;
+  /** `SessionStart` (sessions plugin): holding it starts the session's worker. */
+  SessionStart?: unknown;
 }
 
 function loadPeerModule(
@@ -224,6 +226,7 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
   };
   const sessionControlContract =
     deps.sessionControlContract ?? piRoamSessionsPeer?.SessionControl;
+  const sessionStartContract = piRoamSessionsPeer?.SessionStart;
   const sessionWorkspaceKind =
     deps.sessionWorkspaceKind ?? piRoamSessionsPeer?.SessionWorkspace;
   const sessionKindName =
@@ -573,6 +576,18 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
 
     primaryConversationKey() {
       return rootMain;
+    },
+
+    /**
+     * Wake a stopped session worker (QA Round 2): the same start
+     * pass Pi Roam itself runs — `root.get(SessionStart, {session})`
+     * held until the worker serves it, then released. Resolves once
+     * the worker host is up; a no-op when the peer has no
+     * `SessionStart` contract.
+     */
+    async wakeSession(sessionId: string) {
+      if (sessionStartContract === undefined) return;
+      await rootFn(async (root) => void (await root.get(sessionStartContract, { session: sessionId })));
     },
 
     /**

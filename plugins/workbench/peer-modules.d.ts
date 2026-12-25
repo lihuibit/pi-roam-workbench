@@ -32,6 +32,7 @@ declare module "@earendil-works/pi-roam/v1/server" {
 
 declare module "@earendil-works/pi-roam/v1/sessions" {
   export const SessionControl: any;
+  export const SessionStart: any;
   export const SessionWorkspace: any;
   export const AgentKind: any;
   export const ROOT_MAIN: any;
