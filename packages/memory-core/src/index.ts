@@ -19,9 +19,35 @@ import {
   validateAnchors,
   type AnchorValidation,
   type CognitionRewriteResult,
+  type PendingCheck,
 } from "./files.ts";
+import {
+  ReflectionEngine,
+  getReflectionState,
+  type ReflectionModelCaller,
+  type ReflectionResult,
+  type ReflectionState,
+  type RunReflectionOptions,
+} from "./reflect.ts";
 import { ContextRenderer, type RenderedContext } from "./render.ts";
-import { openDatabase } from "./schema.ts";
+import {
+  advancePart,
+  ensureBotSession,
+  getBotSession,
+  getPart,
+  listParts,
+  openDatabase,
+  type AdvancePartInput,
+  type AdvancePartResult,
+  type BotSessionRecord,
+  type PartRecord,
+} from "./schema.ts";
+import {
+  SessionSteward,
+  type SessionStewardOptions,
+  type StewardDecision,
+  type StewardInput,
+} from "./steward.ts";
 import {
   memoryEpisodes,
   memoryQuery,
@@ -51,25 +77,110 @@ export { redactSecrets } from "./events.ts";
 export {
   defaultBotDataDir,
   defaultWorkbenchRoot,
+  estimateTokens,
   extractAnchors,
   truncateToBudget,
   validateAnchors,
   DEFAULT_COGNITION_TOKEN_BUDGET,
   MAX_COGNITION_HISTORY,
 } from "./files.ts";
-export type { AnchorValidation, CognitionRewriteResult } from "./files.ts";
+export type { AnchorValidation, AnchorVisibility, CognitionRewriteResult } from "./files.ts";
+export type { PendingCheck, PendingChecksFile, PendingCheckStatus } from "./files.ts";
 export type { RenderedContext } from "./render.ts";
-export { assertReadOnlySql } from "./tools.ts";
+export {
+  assertReadOnlySql,
+  memoryEpisodes,
+  memoryQuery,
+  memoryRead,
+  memorySearch,
+  visibilityClause,
+} from "./tools.ts";
+export {
+  ReflectionEngine,
+  runReflection,
+  getReflectionState,
+  advanceReflectionWatermark,
+  REFLECTION_EPISODE_SOURCE,
+} from "./reflect.ts";
+export type {
+  AdvanceReflectionWatermarkInput,
+  ReflectionEngineOptions,
+  ReflectionEpisodeInput,
+  ReflectionModelCaller,
+  ReflectionModelInput,
+  ReflectionModelOutput,
+  ReflectionModelResult,
+  ReflectionPendingCheckInput,
+  ReflectionResult,
+  ReflectionState,
+  RunReflectionOptions,
+} from "./reflect.ts";
+export {
+  SessionSteward,
+  decideSteward,
+  buildHandoffPack,
+  formatHandoffPack,
+  buildCheckpointGuidance,
+  computeStewardThresholds,
+  normalizeStewardModelAction,
+  usableTokensFromWindow,
+  STEWARD_DEFAULTS,
+} from "./steward.ts";
+export type {
+  ApplyStewardDecisionOptions,
+  HandoffDecision,
+  HandoffDecisionInput,
+  HandoffInput,
+  HandoffItemInput,
+  HandoffPack,
+  RunningAgent,
+  RunningAgentInput,
+  SessionStewardOptions,
+  StewardAction,
+  StewardCompactionGuidance,
+  StewardConfig,
+  StewardDecision,
+  StewardDecisionSource,
+  StewardInput,
+  StewardModelAction,
+  StewardModelCallback,
+  StewardModelInput,
+  StewardModelResult,
+  StewardThresholds,
+} from "./steward.ts";
 export type {
   EpisodeCard,
   EventWindow,
   MemoryQueryInput,
   MemoryReadInput,
   MemorySearchInput,
+  MemoryToolContext,
   QueryResult,
   SearchHit,
 } from "./tools.ts";
-export { openDatabase, openReadOnlyDatabase, SCHEMA_SQL } from "./schema.ts";
+export {
+  openDatabase,
+  openReadOnlyDatabase,
+  SCHEMA_SQL,
+  ensureBotSession,
+  getBotSession,
+  getPart,
+  listParts,
+  advancePart,
+  incrementBotSessionEpoch,
+  recordCompaction,
+  setBotSessionState,
+  setPendingRollover,
+  updateBotSessionBaseTokens,
+} from "./schema.ts";
+export type {
+  AdvancePartInput,
+  AdvancePartResult,
+  BotSessionRecord,
+  BotSessionState,
+  EnsureBotSessionInput,
+  PartRecord,
+} from "./schema.ts";
 
 export interface OpenMemoryOptions {
   botId: string;
@@ -98,7 +209,11 @@ export class Memory {
     this.db = openDatabase(this.dbPath);
     this.files = new MemoryFiles({
       dataDir: this.dataDir,
-      anchorValidator: (text) => validateAnchors(this.db, text),
+      anchorValidator: (text) =>
+        validateAnchors(this.db, text, {
+          botId: this.botId,
+          ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+        }),
     });
     this.renderer = new ContextRenderer({
       files: this.files,
@@ -140,6 +255,7 @@ export class Memory {
       startEventId: input.startEventId,
       endEventId: input.endEventId,
       ...(input.ts ? { ts: input.ts } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
     });
   }
 
@@ -178,7 +294,82 @@ export class Memory {
   }
 
   validateCognitionAnchors(text = this.readCognition()): AnchorValidation {
-    return validateAnchors(this.db, text);
+    return validateAnchors(this.db, text, {
+      botId: this.botId,
+      ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+    });
+  }
+
+  readPendingChecks(): PendingCheck[] {
+    return this.files.readPendingChecks();
+  }
+
+  getReflectionState(): ReflectionState {
+    return getReflectionState(this.db, this.botId);
+  }
+
+  /**
+   * Run one idle reflection pass over events/episodes newer than the
+   * persisted watermark. The model caller is injected; memory-core ships
+   * no model SDK.
+   */
+  async reflect(
+    modelCaller?: ReflectionModelCaller,
+    options: RunReflectionOptions = {},
+  ): Promise<ReflectionResult> {
+    const engine = new ReflectionEngine({
+      db: this.db,
+      files: this.files,
+      botId: this.botId,
+      ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+      ...(modelCaller ? { modelCaller } : {}),
+    });
+    return engine.reflect(options);
+  }
+
+  ensureBotSession(
+    input: string | { sessionId?: string | undefined; now?: number | undefined; startEntry?: string | null | undefined } = {},
+  ): BotSessionRecord {
+    const parsed = typeof input === "string" ? { sessionId: input } : input;
+    return ensureBotSession(this.db, {
+      botId: this.botId,
+      sessionId: parsed.sessionId ?? this.botId,
+      ...(parsed.now != null ? { now: parsed.now } : {}),
+      ...(parsed.startEntry !== undefined ? { startEntry: parsed.startEntry } : {}),
+    });
+  }
+
+  getBotSession(): BotSessionRecord | undefined {
+    return getBotSession(this.db, this.botId);
+  }
+
+  getPart(part: number): PartRecord | undefined {
+    return getPart(this.db, this.botId, part);
+  }
+
+  listParts(limit?: number): PartRecord[] {
+    return listParts(this.db, this.botId, limit);
+  }
+
+  advanceBotSessionPart(input: AdvancePartInput = {}): AdvancePartResult {
+    return advancePart(this.db, this.botId, input);
+  }
+
+  /** A SessionSteward bound to this memory's database and bot identity. */
+  createSteward(options: SessionStewardOptions = {}): SessionSteward {
+    return new SessionSteward({
+      ...options,
+      db: options.db ?? this.db,
+      botId: options.botId ?? this.botId,
+      sessionId: options.sessionId ?? this.botId,
+    });
+  }
+
+  async decideSteward(
+    input: StewardInput,
+    options: SessionStewardOptions = {},
+  ): Promise<StewardDecision> {
+    return this.createSteward(options).decide(input);
   }
 
   render(epoch: number): RenderedContext {

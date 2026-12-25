@@ -121,20 +121,24 @@ export function memorySearch(ctx: MemoryToolContext, input: MemorySearchInput): 
 export function memoryRead(ctx: MemoryToolContext, input: MemoryReadInput): EventWindow {
   const before = clampWindow(input.before, 5, 50);
   const after = clampWindow(input.after, 5, 50);
+  // Visibility enforcement (PR-2 QA hardening): a caller may only ever read
+  // events visible to its bound bot/workspace. Guessing a foreign event id
+  // or widening the id window must not leak another bot's private events.
+  const vis = visibilityClause(ctx, undefined);
 
   if (input.event_id != null) {
-    const target = ctx.db.prepare("SELECT * FROM events WHERE id = ?").get(input.event_id) as
-      | Record<string, unknown>
-      | undefined;
+    const target = ctx.db
+      .prepare(`SELECT * FROM events WHERE id = ? AND (${vis.sql})`)
+      .get(input.event_id, ...vis.params) as Record<string, unknown> | undefined;
     if (!target) return { events: [] };
     const event = mapEvent(target);
     const rows = ctx.db
       .prepare(
         `SELECT * FROM events
-         WHERE id BETWEEN ? AND ?
+         WHERE id BETWEEN ? AND ? AND (${vis.sql})
          ORDER BY id ASC`,
       )
-      .all(event.id - before, event.id + after) as Array<Record<string, unknown>>;
+      .all(event.id - before, event.id + after, ...vis.params) as Array<Record<string, unknown>>;
     return { events: rows.map(mapEvent) };
   }
 
@@ -142,11 +146,11 @@ export function memoryRead(ctx: MemoryToolContext, input: MemoryReadInput): Even
     const rows = ctx.db
       .prepare(
         `SELECT * FROM events
-         WHERE session_id = ?
+         WHERE session_id = ? AND (${vis.sql})
          ORDER BY id DESC
          LIMIT ?`,
       )
-      .all(input.session_id, before + after + 1) as Array<Record<string, unknown>>;
+      .all(input.session_id, ...vis.params, before + after + 1) as Array<Record<string, unknown>>;
     return { events: rows.map(mapEvent).reverse() };
   }
 
@@ -166,6 +170,7 @@ export function assertReadOnlySql(sql: string): string {
       throw new Error("SELECT INTO is rejected");
     }
   }
+  assertNoRawTableReferences(sql);
   return neutralizeSql(sql).trim().replace(/;+\s*$/g, "");
 }
 
@@ -174,6 +179,7 @@ export function memoryQuery(ctx: MemoryToolContext, input: MemoryQueryInput): Qu
   const bounded = `SELECT * FROM (${sql}\n) LIMIT ${QUERY_ROW_LIMIT + 1}`;
   const readDb = openReadOnlyDatabase(ctx.dbPath);
   try {
+    createScopedViews(readDb, ctx);
     const stmt = readDb.prepare(bounded);
     const rawRows = stmt.all() as Array<Record<string, unknown>>;
     const truncated = rawRows.length > QUERY_ROW_LIMIT;
@@ -183,6 +189,101 @@ export function memoryQuery(ctx: MemoryToolContext, input: MemoryQueryInput): Qu
   } finally {
     readDb.close();
   }
+}
+
+/**
+ * Scope isolation at the SQLite layer for memory_query (QA2): unqualified
+ * `events`/`episodes` on the read-only connection resolve to TEMP VIEWs
+ * filtered by this context's visibilityClause, so raw-table queries can
+ * never return another bot's or workspace's rows. TEMP VIEW creation is a
+ * temp-schema write, so query_only is briefly relaxed (the connection is
+ * opened read-only, so main.* stays unwritable regardless) and restored
+ * before the caller's statement runs. Visibility values are host-supplied
+ * context identifiers, inlined as escaped SQL literals because SQLite
+ * views cannot bind parameters.
+ */
+function createScopedViews(readDb: ReturnType<typeof openReadOnlyDatabase>, ctx: MemoryToolContext): void {
+  const vis = visibilityClause(ctx, undefined);
+  let index = 0;
+  const where = vis.sql.replaceAll("?", () => `'${(vis.params[index++] ?? "").replaceAll("'", "''")}'`);
+  readDb.exec("PRAGMA query_only = OFF");
+  try {
+    readDb.exec(`CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE ${where}`);
+    readDb.exec(`CREATE TEMP VIEW episodes AS SELECT * FROM main.episodes WHERE ${where}`);
+  } finally {
+    readDb.exec("PRAGMA query_only = ON");
+  }
+}
+
+/**
+ * Reject references that would bypass the scoped TEMP VIEWs: schema-
+ * qualified names (main.events, "main"."events", [main].[events], …), the
+ * FTS shadow tables, the SQLite catalog, and the other raw base tables.
+ * Scanning preserves quoted-identifier contents but blanks out string
+ * literals and comments, so these words inside a literal do not trigger.
+ */
+function assertNoRawTableReferences(sql: string): void {
+  const scanned = sqlForGuardScan(sql);
+  if (/\b(?:main|temp)\s*\./i.test(scanned)) {
+    throw new Error(
+      "Schema-qualified table references (main.…/temp.…) are rejected; query the scoped events/episodes views directly",
+    );
+  }
+  if (/\bsqlite_\w*/i.test(scanned)) {
+    throw new Error("SQLite catalog tables are rejected");
+  }
+  if (/\b(?:events_fts|episodes_fts)\w*/i.test(scanned)) {
+    throw new Error("FTS shadow tables are rejected; use memory_search for full-text search");
+  }
+  if (/\b(?:reflection_state|bot_sessions|parts|delegations)\b/i.test(scanned)) {
+    throw new Error("Raw base tables other than events/episodes are rejected in memory_query");
+  }
+}
+
+function sqlForGuardScan(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+    } else if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+    } else if (ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      i += 1;
+      while (i < sql.length && sql[i] !== close) {
+        out += sql[i];
+        i += 1;
+      }
+      i += 1;
+      out += " ";
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 function clampWindow(value: number | undefined, fallback: number, max: number): number {
@@ -313,7 +414,16 @@ function searchEpisodesLike(
   });
 }
 
-function visibilityClause(
+/**
+ * Scope filter for every read tool. Caller filters can only narrow the
+ * visible scope, never widen it:
+ * - an explicit `workspace` scope with an unbound (undefined/empty)
+ *   ctx.workspaceId matches nothing — never every workspace's rows;
+ * - an explicit `bot` scope with an unbound ctx.botId matches nothing;
+ * - with no explicit scope, the caller sees global rows plus its own
+ *   bound workspace / bot rows (global only when neither is bound).
+ */
+export function visibilityClause(
   ctx: MemoryToolContext,
   scope: MemoryScope | undefined,
   alias?: string,
@@ -324,13 +434,13 @@ function visibilityClause(
     if (ctx.workspaceId) {
       return { sql: `${col("scope")} = 'workspace' AND ${col("workspace_id")} = ?`, params: [ctx.workspaceId] };
     }
-    return { sql: `${col("scope")} = 'workspace'`, params: [] };
+    return { sql: "1 = 0", params: [] };
   }
   if (scope === "bot") {
     if (ctx.botId) {
       return { sql: `${col("scope")} = 'bot' AND ${col("bot_id")} = ?`, params: [ctx.botId] };
     }
-    return { sql: `${col("scope")} = 'bot'`, params: [] };
+    return { sql: "1 = 0", params: [] };
   }
 
   const parts = [`${col("scope")} = 'global'`];
@@ -342,9 +452,6 @@ function visibilityClause(
   if (ctx.botId) {
     parts.push(`(${col("scope")} = 'bot' AND ${col("bot_id")} = ?)`);
     params.push(ctx.botId);
-  }
-  if (!ctx.workspaceId && !ctx.botId) {
-    return { sql: "1 = 1", params: [] };
   }
   return { sql: `(${parts.join(" OR ")})`, params };
 }
