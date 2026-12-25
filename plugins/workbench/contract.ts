@@ -2,6 +2,7 @@
 // One canonical record per registry row; `agentsMdPath` is the single
 // AGENTS.md field (null = absent), never a parallel boolean.
 
+import * as piRoamV1 from "@earendil-works/pi-roam/v1";
 import { markDeclaredContract } from "./host.ts";
 import type {
   PendingCheck,
@@ -304,13 +305,30 @@ export interface WorkbenchBridge {
 // ---------------------------------------------------------------------------
 
 /**
+ * A statically imported peer module namespace when it is the REAL
+ * `@earendil-works/pi-roam` module, else `null`. Static imports are
+ * what Pi Roam 1.11.0's `buildFacet` requires — host packages stay
+ * external and are answered synchronously at facet evaluation, and a
+ * facet declares synchronously (no top-level await, no dynamic
+ * import). Standalone tests (peer not installed) resolve the same
+ * specifiers to a marked stub (see `test-support/peer-stub/`), and
+ * the marker makes this return `null` so the structural fallbacks
+ * below apply exactly as when the peer is absent.
+ */
+export function realPeerModule(namespace: unknown): Record<string, unknown> | null {
+  if (namespace === null || typeof namespace !== "object") return null;
+  if ((namespace as { __peerStub?: unknown }).__peerStub === true) return null;
+  return namespace as Record<string, unknown>;
+}
+
+/**
  * The optional `@earendil-works/pi-roam` peer surface used to declare
- * contracts through the REAL chord APIs at module evaluation time
- * (top-level await, so declarations resolve synchronously before any
- * facet `setup` runs when the peer is installed in the host). Loaded
- * by variable-specifier dynamic import: the peer is never a runtime
- * dependency, and standalone headless tests (peer absent) fall back
- * to the marked structural contract shape below.
+ * contracts through the REAL chord APIs at module evaluation time, so
+ * declarations resolve synchronously before any facet `setup` runs
+ * when the peer is installed in the host. The peer is never a runtime
+ * dependency: in production it is the host's own module, and
+ * standalone headless tests (peer absent, stub marker present) fall
+ * back to the marked structural contract shapes declared below.
  */
 export interface PiRoamPeerModules {
   plugin(name: string): {
@@ -329,27 +347,23 @@ export interface PiRoamPeerModules {
   unknown(): unknown;
 }
 
-async function loadPiRoamPeer(): Promise<PiRoamPeerModules | null> {
-  try {
-    const specifier = "@earendil-works/pi-roam/v1";
-    const loaded = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
-    if (
-      typeof loaded.plugin !== "function" ||
-      typeof loaded.Server !== "function" ||
-      typeof loaded.method !== "function" ||
-      typeof loaded.obj !== "function" ||
-      typeof loaded.str !== "function"
-    ) {
-      return null;
-    }
-    return loaded as unknown as PiRoamPeerModules;
-  } catch {
+function loadPiRoamPeer(): PiRoamPeerModules | null {
+  const loaded = realPeerModule(piRoamV1);
+  if (loaded === null) return null;
+  if (
+    typeof loaded.plugin !== "function" ||
+    typeof loaded.Server !== "function" ||
+    typeof loaded.method !== "function" ||
+    typeof loaded.obj !== "function" ||
+    typeof loaded.str !== "function"
+  ) {
     return null;
   }
+  return loaded as unknown as PiRoamPeerModules;
 }
 
 /** The peer modules when `@earendil-works/pi-roam` is installed; `null` headlessly. */
-export const piRoamPeer: PiRoamPeerModules | null = await loadPiRoamPeer();
+export const piRoamPeer: PiRoamPeerModules | null = loadPiRoamPeer();
 
 /**
  * True for a real chord context: peer contexts (`BaseContext` subclasses,
@@ -656,7 +670,21 @@ export interface WorkbenchUiContractShape {
 function declareUiContract(): WorkbenchUiContractShape {
   if (piRoamPeer) {
     const { method, obj, opt, str, unknown } = piRoamPeer;
-    const args = (): unknown => obj({ botId: opt(str()), sessionId: opt(str()), content: opt(str()), input: opt(unknown()) });
+    // Every argument key any UI method sends must be admitted here, or
+    // real chord rejects the call (`args/<key>: unknown field`):
+    // workbenchSnapshot {}, botHeader {sessionId}, requestBotRollover
+    // {sessionId, reason}, readConventions {botId}, saveConventions
+    // {botId, content}, cognitionPanel {botId}, rollbackCognition
+    // {botId, historyName}, createWorkspaceBot {input}.
+    const args = (): unknown =>
+      obj({
+        botId: opt(str()),
+        sessionId: opt(str()),
+        reason: opt(str()),
+        content: opt(str()),
+        historyName: opt(str()),
+        input: opt(unknown()),
+      });
     const methods = {
       workbenchSnapshot: method(args()),
       botHeader: method(args()),

@@ -7,12 +7,15 @@
 // `/v1/web/transcript`, declared commands via `command()` from
 // `/v1/web`), or real chord `setUp`/`contractData` refuse it. The
 // established pattern of this plugin (see `contract.ts` /
-// `piroam-host.ts`) is followed exactly: at module load, dynamically
-// import the peer modules by variable specifier (TypeScript never
-// resolves them statically, so standalone `tsc` needs no peer types)
-// and keep whatever real tokens/helpers loaded; anything missing
-// falls back to a marked structural token shared by name+version
-// (the same fallback `host.ts` uses for `SessionHarness` & friends).
+// `piroam-host.ts`) is followed exactly: statically import the peer
+// modules (the only shape Pi Roam 1.11.0's `buildFacet` admits —
+// host packages externalized, published API files inlined, facets
+// declaring synchronously with no top-level await) and keep whatever
+// real tokens/helpers loaded; standalone tests resolve the same
+// specifiers to a marked stub (see `test-support/peer-stub/`), which
+// `realPeerModule` reports as absent, so anything missing falls back
+// to a marked structural token shared by name+version (the same
+// fallback `host.ts` uses for `SessionHarness` & friends).
 //
 // Element creation follows the same rule: the host's React
 // `createElement` when `react` resolves, else a plain descriptor
@@ -20,9 +23,13 @@
 // against the factory, never JSX, so headless tests can assert the
 // exact tree a browser would draw.
 
+import * as codingModule from "@earendil-works/pi-roam/v1/web/coding";
+import * as transcriptModule from "@earendil-works/pi-roam/v1/web/transcript";
+import * as webModule from "@earendil-works/pi-roam/v1/web";
+import * as reactModule from "react";
 import { createRegistryToken } from "./host.ts";
 import { messages, type MessageKey } from "./messages.ts";
-import { piRoamPeer } from "./contract.ts";
+import { piRoamPeer, realPeerModule } from "./contract.ts";
 import { workbenchPlugin } from "./plugin.ts";
 
 /** Creates one element: React's `createElement` in a page, a descriptor headlessly. */
@@ -39,19 +46,10 @@ export const descriptorElementFactory: ElementFactory = (type, props, ...childre
   children,
 });
 
-async function loadPeerModule(specifier: string): Promise<Record<string, unknown> | null> {
-  try {
-    const loaded = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
-    return loaded !== null && typeof loaded === "object" ? loaded : null;
-  } catch {
-    return null;
-  }
-}
-
-const codingPeer = await loadPeerModule("@earendil-works/pi-roam/v1/web/coding");
-const transcriptPeer = await loadPeerModule("@earendil-works/pi-roam/v1/web/transcript");
-const webPeerModule = await loadPeerModule("@earendil-works/pi-roam/v1/web");
-const reactPeer = await loadPeerModule("react");
+const codingPeer = realPeerModule(codingModule);
+const transcriptPeer = realPeerModule(transcriptModule);
+const webPeerModule = realPeerModule(webModule);
+const reactPeer = realPeerModule(reactModule);
 
 /** The real `CodingRailSections` registry, when the peer web modules loaded. */
 export const realCodingRailSections: unknown = codingPeer?.["CodingRailSections"];

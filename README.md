@@ -96,7 +96,8 @@ plugins/workbench/      Pi Roam plugin `lihui.workbench` (one folder per facet, 
   server.ts             Server facet: sole writer; registries, memory/steward/delegation/UI bridges, reconciler
   worker.ts             Worker facet (per Bot session): beforeRequest injection, 8 tools, steward execution
   web.tsx / ui.ts       Web facet (per tab): sidebar group, Bot header + panels, palette commands
-  web-host.ts           Real-peer resolution for the web facet (tokens/registrars), structural fallback headlessly
+  web-wrappers.ts       React host wrappers (hooks at top level: useHeld first, held.plain into effects/handlers)
+  web-host.ts           Static peer resolution for the web facet (tokens/registrars), structural fallback headlessly
   piroam-host.ts        Real Pi Roam 1.11.0 SessionHost adapter (makeWorkspace, SessionControl, placed folders)
   contract.ts           Shared shapes + the two declared remote bridge contracts (worker bridge, UI bridge)
   host.ts / store.ts    Structural host types; the registry store (registry.sqlite, WAL)
@@ -104,12 +105,16 @@ plugins/workbench/      Pi Roam plugin `lihui.workbench` (one folder per facet, 
 ```
 
 Dependency discipline: **zero external runtime `dependencies`** in both
-packages. `@earendil-works/pi-roam` is a peer dependency (`^1.11.0`, optional)
-and is loaded dynamically (variable-specifier `import()`) when present — in a
-real Pi the running instance's contracts/registries are used; headlessly,
-marked structural fallbacks with the same names+versions stand in, so the
-whole repo type-checks and tests with no peer installed. Pure ESM
-TypeScript, Node ≥ 24 (`node:sqlite`, `node:test`).
+packages. `@earendil-works/pi-roam` is a peer dependency (`^1.11.0`, optional),
+statically imported — the only shape Pi Roam's `buildFacet` admits (host
+packages are externalized and answered synchronously at facet evaluation;
+a facet declares synchronously, with no top-level await) — so in a real Pi
+the running instance's contracts/registries are used. Headlessly (no peer
+installed), a dev-only resolution stub (`test-support/peer-stub/`, loaded by
+the test script) marks the imports absent and marked structural fallbacks
+with the same names+versions stand in, so the whole repo type-checks and
+tests with no peer installed. Pure ESM TypeScript, Node ≥ 24
+(`node:sqlite`, `node:test`).
 
 ## Data directory
 
@@ -154,6 +159,16 @@ Notes:
 
 - Folder sources don't run `npm install` for you; this plugin needs none
   (zero runtime dependencies — the running Pi provides the peer APIs).
+- The symlink above works because Pi Roam's discovery and the facet
+  bundler resolve symlinks to their real path: the plugin's relative
+  import of the sibling `../../packages/memory-core` lands back inside
+  this intact clone (verified against real `buildFacet` builds). Two
+  limits follow: keep the repository cloned intact — copying
+  `plugins/workbench` out on its own breaks the build (`packages/memory-core`
+  would be outside the plugin's root) — and register the repository root
+  (its `package.json` `chord.plugins` discovers `plugins/*`) or a root
+  containing the `plugins/` folder, not the `plugins/` folder itself as
+  the discovery root. Symlinking the whole repository works the same way.
 - `pi-roam plugin check plugins/workbench` validates the manifest/facets
   (exit 0). Three warnings are expected and intentional: the peer is not a
   devDependency and `tsconfig.json` does not extend the peer's plugin config,
@@ -175,12 +190,15 @@ expect 0 skipped / 0 fail):
 
 ```bash
 mkdir -p /tmp/pi-roam-probe && cd /tmp/pi-roam-probe
-npm init -y && npm install @earendil-works/pi-roam@1.11.0
+npm init -y && npm install @earendil-works/pi-roam@1.11.0 jsdom
 cd <this repo>
 ln -s /tmp/pi-roam-probe/node_modules/@earendil-works node_modules/@earendil-works
 ln -s /tmp/pi-roam-probe/node_modules/react node_modules/react
+ln -s /tmp/pi-roam-probe/node_modules/react-dom node_modules/react-dom
+ln -s /tmp/pi-roam-probe/node_modules/scheduler node_modules/scheduler
+ln -s /tmp/pi-roam-probe/node_modules/jsdom node_modules/jsdom
 npm test          # peer tests un-skip; run with Node ≥ 26 for the CLI checks
-rm /tmp/pi-roam-probe/node_modules/@earendil-works node_modules/react ...
+rm node_modules/@earendil-works node_modules/react node_modules/react-dom node_modules/scheduler node_modules/jsdom
 rm -rf /tmp/pi-roam-probe
 npm ci            # restore a clean standalone node_modules
 ```

@@ -8,14 +8,15 @@ The Pi Roam workbench plugin (`lihui.workbench`): a local-first place to registe
 | --- | --- |
 | `plugin.json` | Manifest: name, version, title, description, icon, requires. No entrypoint fields. |
 | `plugin.ts` | `workbenchPlugin`, the maker of every name the plugin declares (`lihui.workbench.<short>`). |
-| `contract.ts` | Shared data shapes only: `WorkspaceRecord`, `BotRecord`, register/update inputs, the typed worker↔server `WorkbenchBridge`, and (PR-6) the browser UI shapes + `WorkbenchUiBridge`. |
+| `contract.ts` | Shared data shapes only: `WorkspaceRecord`, `BotRecord`, register/update inputs, the typed worker↔server `WorkbenchBridge`, and (PR-6) the browser UI shapes + `WorkbenchUiBridge`. Statically imports the peer `/v1` surface for real contract declarations. |
 | `messages.ts` | The texts people read (en/zh), including the memory tool descriptions and the PR-6 UI strings. |
 | `host.ts` | Structural host types: `defineFacet` facets (`{ setup }`), the `SessionHost`/`SessionAgent`/`SessionControl` adapters (`makeWorkspace`, `setCompaction`, `send`/`answer`/`stop`), the harness's durable conversation, tool registration, and worker hooks. |
 | `server.ts` | Server facet + `WorkbenchServer`: sole writer of `registry.sqlite` and `events.sqlite`; creates/binds Bot sessions idempotently, disables their automatic compaction, renders memory context, evaluates steward decisions, runs the idle fallback sweep, and owns delegation dispatch/reconciliation/delivery. |
 | `worker.ts` | Worker facet + `BotWorker`: `beforeRequest` memory injection, the 4 read-only tools + `memory_bookmark` + the 3 delegation tools, and steward execution (`conversation.compact` / `conversation.reset`) at run-end/idle boundaries. |
-| `web.tsx` | Web facet (per tab): host wrappers (held UI data, links, `useCommand`) over `ui.ts`; registers via `registerWorkbenchWeb`. No JSX, no static host imports (see `web-host.ts`). |
+| `web.tsx` | Web facet (per tab): thin wiring over `web-wrappers.ts` + `ui.ts`; registers via `registerWorkbenchWeb`. No JSX in this file. |
+| `web-wrappers.ts` | React host wrappers: every hook at component top level (`useHeld(contract, {}, [])` first), `held.plain` passed into effects/handlers, RPC errors surfaced in state, refresh after successful mutations. |
 | `ui.ts` | Presentational core: view-models (`groupWorkbenchSnapshot`, `botHeaderModel`, `diffLines`), descriptor components (sidebar group, Bot header, conventions/cognition panels), palette definitions/handlers, and additive registration. |
-| `web-host.ts` | Real-peer resolution for the web facet: `CodingRailSections`/`SessionParts`/`command`/`pageHold`/hooks/elements loaded by variable-specifier `import()` when the peer is present; marked same-name+version fallback tokens headlessly. |
+| `web-host.ts` | Static peer imports for the web facet (`CodingRailSections`/`SessionParts`/`command`/`pageHold`/hooks/elements — the only shape `buildFacet` admits, no top-level await); the standalone stub marker selects marked same-name+version fallback tokens headlessly. |
 | `store.ts` | `WorkbenchStore`: the M1/M2 registries in SQLite (WAL). |
 
 ## Registries

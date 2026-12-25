@@ -1,0 +1,493 @@
+// Host wrappers for the workbench UI (PR-6, QA round-2 hooks fix):
+// the React components `web.tsx` registers. Every wrapper calls its
+// hooks at the TOP LEVEL of the component body — `useHeld` first
+// (unconditionally, with `[]` subscribed members), then state and
+// effects — and passes the resulting `held.plain` reference INTO
+// effects and event handlers as a plain value. No hook is ever called
+// inside an effect, a callback, or a helper invoked from one, so
+// React 19 never sees an invalid hook call. RPC failures are surfaced
+// in component state (an error line is rendered) instead of being
+// swallowed, and every successful mutation (`saveConventions`,
+// `rollbackCognition`, `requestBotRollover`, `createWorkspaceBot`)
+// triggers a data refresh.
+//
+// Hooks default to the host-resolved ones in `web-host.ts`; tests
+// inject hook-enforcing fakes through `WebWrapperDeps` (the deps are
+// captured by a thin `(props) => Wrapper(props, deps)` component).
+
+import {
+  WorkbenchUiContract,
+  resolveBridgeContext,
+  type BotHeaderView,
+  type CognitionPanelView,
+  type ConventionsView,
+  type WorkbenchSnapshot,
+} from "./contract.ts";
+import { messages } from "./messages.ts";
+import {
+  BotSessionHeader,
+  CognitionPanel,
+  ConventionsPanel,
+  WorkbenchRailSection,
+  workbenchCommandHandlers,
+  workbenchCommandObjects,
+  type UiEnv,
+} from "./ui.ts";
+import {
+  elementFactory,
+  reactHooks,
+  realUseCommand,
+  realUseHeld,
+  realUseLinks,
+  webMessageTitle,
+  type ElementFactory,
+} from "./web-host.ts";
+
+/** The callable snapshot of a held UI-bridge reference (`held.plain`). */
+export interface HeldUiPlain {
+  [method: string]: (args: Record<string, unknown>, ctx: object) => Promise<unknown>;
+}
+
+/** Hook overrides for tests; production components use the host-resolved hooks. */
+export interface WebWrapperDeps {
+  useHeld?: ((contract: unknown, params: unknown, read: readonly string[]) => unknown) | undefined;
+  useCommand?: ((cmd: unknown, handler: unknown) => void) | undefined;
+  useLinks?: (() => { open?: (target: unknown) => void } | undefined) | undefined;
+  useState?: (<T>(initial: T) => [T, (next: T) => void]) | undefined;
+  useEffect?: ((run: () => void | (() => void), deps?: readonly unknown[]) => void) | undefined;
+  createElement?: ElementFactory | undefined;
+}
+
+type UseStateHook = <T>(initial: T) => [T, (next: T) => void];
+type UseEffectHook = (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+
+interface WrapperHooks {
+  h: ElementFactory;
+  useStateHook: UseStateHook;
+  useEffectHook: UseEffectHook;
+}
+
+/** The `held.plain` snapshot of a ready hold; `null` while loading/unavailable/failed. */
+function plainOf(hold: unknown): HeldUiPlain | null {
+  const candidate = hold as { kind?: unknown; held?: { plain?: unknown } } | undefined;
+  if (candidate?.kind !== "ready") return null;
+  const plain = candidate.held?.plain;
+  return plain !== null && typeof plain === "object" ? (plain as HeldUiPlain) : null;
+}
+
+/** A failed hold's host-refusal text, for display; `null` otherwise. */
+function holdErrorText(hold: unknown): string | null {
+  const candidate = hold as { kind?: unknown; error?: unknown } | undefined;
+  if (candidate?.kind !== "failed") return null;
+  return typeof candidate.error === "string" && candidate.error.length > 0
+    ? candidate.error
+    : "workbench UI bridge hold failed";
+}
+
+/**
+ * One UI-bridge RPC through a captured `held.plain` snapshot. Throws
+ * when no snapshot/method is available and propagates RPC errors to
+ * the caller (effects/handlers surface them in state) — never swallows.
+ */
+async function callUi<T>(plain: HeldUiPlain | null, method: string, args: Record<string, unknown>): Promise<T> {
+  const fn = plain?.[method];
+  if (typeof fn !== "function") {
+    throw new Error(`workbench UI bridge unavailable (${method})`);
+  }
+  return (await fn(args, resolveBridgeContext(undefined))) as T;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error && error.message.length > 0 ? error.message : String(error);
+}
+
+/** The server's "this session is no Bot's" refusal (`botHeader` on a non-Bot session). */
+function isUnknownBotSession(error: unknown): boolean {
+  return errorText(error).startsWith("Unknown bot session:");
+}
+
+/**
+ * Resolve this render's state/effect hooks and element factory;
+ * `null` when no React hooks exist (headless, never mounted — callers
+ * use `ui.ts` directly there). `useHeld` is deliberately NOT resolved
+ * here: each wrapper calls it literally at its own top level below.
+ */
+function resolveWrapperHooks(deps: WebWrapperDeps): WrapperHooks | null {
+  const useStateHook = (deps.useState ?? reactHooks.useState) as UseStateHook | undefined;
+  const useEffectHook = (deps.useEffect ?? reactHooks.useEffect) as UseEffectHook | undefined;
+  if (useStateHook === undefined || useEffectHook === undefined) return null;
+  return {
+    h: deps.createElement ?? elementFactory,
+    useStateHook,
+    useEffectHook,
+  };
+}
+
+/** The visible error line: the latest action/fetch failure, else a failed hold's refusal. */
+function visibleError(error: string | null, holdError: string | null): string | null {
+  return error ?? holdError;
+}
+
+function errorNode(h: ElementFactory, error: string | null): unknown {
+  return error === null ? null : h("span", { "data-workbench-error": "" }, error);
+}
+
+/** The sidebar body group: snapshot in, grouped workspaces out. */
+export function WorkbenchRailSectionWrapper(
+  _props: Record<string, never> | undefined,
+  deps: WebWrapperDeps = {},
+): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  const { h, useStateHook, useEffectHook } = hooks;
+  // Top-level `useHeld` (host hook presence is a module constant in a
+  // real page, so this runs unconditionally in the same order on every
+  // render): `[]` subscribes no state members up front; the ready hold's
+  // `held.plain` snapshot is passed into effects/handlers below.
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const useLinksHook = deps.useLinks ?? realUseLinks;
+  const links: { open?: (target: unknown) => void } | undefined =
+    useLinksHook === undefined ? undefined : (useLinksHook() as { open?: (target: unknown) => void } | undefined);
+  const openLinks = links?.open;
+  const openSession =
+    typeof openLinks === "function"
+      ? (sessionId: string): void => {
+          openLinks({ kind: "workspace", workspace: sessionId });
+        }
+      : undefined;
+  const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
+  const [error, setError] = useStateHook<string | null>(null);
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null) return;
+      try {
+        const next = await callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {});
+        if (live) {
+          setSnapshot(next);
+          setError(null);
+        }
+      } catch (caught) {
+        if (live) setError(errorText(caught));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain]);
+  const shownError = visibleError(error, holdErrorText(hold));
+  const section = WorkbenchRailSection(
+    { snapshot },
+    { h, ...(openSession ? { onOpenSession: openSession } : {}) },
+  );
+  if (section === null && shownError === null) return null;
+  return h(
+    "span",
+    { "data-workbench-rail": "" },
+    ...(section === null ? [] : [section]),
+    ...(shownError === null ? [] : [errorNode(h, shownError)]),
+  );
+}
+
+/** The Bot session header item's props (host-drawn `SessionParts` header slot). */
+export interface BotSessionHeaderWrapperProps {
+  readonly session: string;
+  readonly conversation?: string | undefined;
+}
+
+/**
+ * The Bot session header item: part/epoch/usage + "换新段", with the
+ * conventions editor and cognition panel below it. `botHeader`
+ * resolves only for registered Bot sessions — the server's
+ * `Unknown bot session` refusal renders nothing (every non-Bot
+ * session), while any other failure is shown as an error line.
+ */
+export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, deps: WebWrapperDeps = {}): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  const { h, useStateHook, useEffectHook } = hooks;
+  // Top-level `useHeld` (host hook presence is a module constant in a
+  // real page, so this runs unconditionally in the same order on every
+  // render): `[]` subscribes no state members up front; the ready hold's
+  // `held.plain` snapshot is passed into effects/handlers below.
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
+  const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
+  const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
+  const [draft, setDraft] = useStateHook<string | null>(null);
+  const [selectedHistory, setSelectedHistory] = useStateHook("");
+  const [error, setError] = useStateHook<string | null>(null);
+  const [refreshTick, setRefreshTick] = useStateHook(0);
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null) return;
+      try {
+        const nextHeader = await callUi<BotHeaderView>(plain, "botHeader", { sessionId: props.session });
+        if (!live) return;
+        setHeader(nextHeader);
+        setError(null);
+        const botId = nextHeader?.botId;
+        if (botId) {
+          const [nextConventions, nextCognition] = await Promise.all([
+            callUi<ConventionsView>(plain, "readConventions", { botId }),
+            callUi<CognitionPanelView>(plain, "cognitionPanel", { botId }),
+          ]);
+          if (!live) return;
+          setConventions(nextConventions);
+          setCognition(nextCognition);
+        }
+      } catch (caught) {
+        if (!live) return;
+        if (isUnknownBotSession(caught)) {
+          setHeader(null);
+          setConventions(null);
+          setCognition(null);
+        } else {
+          setError(errorText(caught));
+        }
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain, props.session, refreshTick]);
+
+  // Run one bridge mutation through the captured plain snapshot:
+  // success clears the error and refreshes the fetched data; failure
+  // is surfaced in state (never swallowed).
+  const runAction = (action: () => Promise<unknown>): void => {
+    void (async () => {
+      try {
+        await action();
+        setError(null);
+        setRefreshTick(refreshTick + 1);
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    })();
+  };
+  const rollover = (sessionId: string): void => {
+    runAction(() => callUi(plain, "requestBotRollover", { sessionId, reason: "manual" }));
+  };
+  // The palette's rollover command, mounted here where the session is
+  // known — a top-level hook call like every other hook in this file.
+  const useCommandHook = deps.useCommand ?? realUseCommand;
+  const rolloverCmd = workbenchCommandObjects(webMessageTitle).find(
+    (entry) => (entry as { id?: string }).id === "lihui.workbench.rollover",
+  );
+  if (useCommandHook !== undefined) {
+    useCommandHook(rolloverCmd, () => rollover(props.session));
+  }
+
+  const shownError = visibleError(error, holdErrorText(hold));
+  if (header === null && shownError === null) return null;
+  const env: UiEnv = {
+    h,
+    onRollover: rollover,
+    onConventionsDraft: (_botId, content) => setDraft(content),
+    onSaveConventions: (saveBotId, content) =>
+      runAction(async () => {
+        await callUi(plain, "saveConventions", { botId: saveBotId, content });
+        setDraft(null);
+      }),
+    onSelectHistory: (_botId, name) => setSelectedHistory(name),
+    onRollbackCognition: (rollbackBotId, name) =>
+      runAction(async () => {
+        await callUi(plain, "rollbackCognition", { botId: rollbackBotId, historyName: name });
+        setSelectedHistory("");
+      }),
+    onCommandRollover: rollover,
+  };
+  const parts: unknown[] = [];
+  if (header !== null) {
+    parts.push(BotSessionHeader({ session: props.session, header }, env));
+  }
+  if (conventions) {
+    parts.push(
+      ConventionsPanel(
+        {
+          botId: conventions.botId,
+          content: conventions.content,
+          ...(draft === null ? {} : { draft }),
+        },
+        env,
+      ),
+    );
+  }
+  if (cognition) {
+    parts.push(
+      CognitionPanel(
+        { panel: cognition, ...(selectedHistory ? { selectedHistoryName: selectedHistory } : {}) },
+        env,
+      ),
+    );
+  }
+  if (shownError !== null) {
+    parts.push(errorNode(h, shownError));
+  }
+  return h("span", { "data-bot-session-parts": props.session }, ...parts);
+}
+
+/**
+ * Page-life command handlers: "新建工作区 / 新建 Bot" opens the
+ * create form, "编辑约定" opens the conventions editor (for the
+ * snapshot's first Bot — per-session editing lives in the header
+ * item). The rollover command is session-scoped and mounted by the
+ * header wrapper instead.
+ */
+export function WorkbenchCommandHoldWrapper(
+  _props: Record<string, never> | undefined,
+  deps: WebWrapperDeps = {},
+): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  const { h, useStateHook, useEffectHook } = hooks;
+  // Top-level `useHeld` (host hook presence is a module constant in a
+  // real page, so this runs unconditionally in the same order on every
+  // render): `[]` subscribes no state members up front; the ready hold's
+  // `held.plain` snapshot is passed into effects/handlers below.
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
+  const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
+  const [panel, setPanel] = useStateHook<"create" | "conventions" | "">("");
+  const [error, setError] = useStateHook<string | null>(null);
+  const [refreshTick, setRefreshTick] = useStateHook(0);
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null) return;
+      try {
+        const next = await callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {});
+        if (live) {
+          setSnapshot(next);
+          setError(null);
+        }
+      } catch (caught) {
+        if (live) setError(errorText(caught));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain, refreshTick]);
+  const firstBotId = snapshot?.workspaces.flatMap((group) => group.bots)[0]?.bot.botId;
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null || !firstBotId) return;
+      try {
+        const next = await callUi<ConventionsView>(plain, "readConventions", { botId: firstBotId });
+        if (live) setConventions(next);
+      } catch (caught) {
+        if (live) setError(errorText(caught));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain, firstBotId, refreshTick]);
+
+  const runAction = (action: () => Promise<unknown>): void => {
+    void (async () => {
+      try {
+        await action();
+        setError(null);
+        setRefreshTick(refreshTick + 1);
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    })();
+  };
+  const handlers = workbenchCommandHandlers({
+    h,
+    onCommandNewWorkspaceBot: () => setPanel("create"),
+    onCommandEditConventions: () => setPanel("conventions"),
+  });
+  // Page-level palette handlers — top-level hook calls, matched by id.
+  const useCommandHook = deps.useCommand ?? realUseCommand;
+  const cmds = workbenchCommandObjects(webMessageTitle) as Array<{ id: string }>;
+  const byId = new Map(cmds.map((cmd) => [cmd.id, cmd]));
+  if (useCommandHook !== undefined) {
+    useCommandHook(byId.get("lihui.workbench.new-workspace-bot"), handlers.newWorkspaceBot);
+    useCommandHook(byId.get("lihui.workbench.edit-conventions"), handlers.editConventions);
+  }
+
+  const shownError = visibleError(error, holdErrorText(hold));
+  if (panel === "") {
+    return shownError === null ? null : errorNode(h, shownError);
+  }
+  const env: UiEnv = {
+    h,
+    onSaveConventions: (botId, content) =>
+      runAction(() => callUi(plain, "saveConventions", { botId, content })),
+  };
+  if (panel === "conventions" && conventions) {
+    return h(
+      "span",
+      { "data-workbench-command-hold": "" },
+      ConventionsPanel({ botId: conventions.botId, content: conventions.content }, env),
+      ...(shownError === null ? [] : [errorNode(h, shownError)]),
+    );
+  }
+  if (panel === "create") {
+    const readField = (
+      event: { currentTarget?: { form?: { querySelector?: (sel: string) => { value?: unknown } | null } | null } },
+      selector: string,
+    ): string => {
+      const value = event?.currentTarget?.form?.querySelector?.(selector)?.value;
+      return typeof value === "string" ? value : "";
+    };
+    return h(
+      "span",
+      { "data-workbench-command-hold": "" },
+      h(
+        "form",
+        { "data-workbench-create": "" },
+        h("span", null, messages.zh.newWorkspaceBot),
+        h("input", { "data-create-workspace-id": "", name: "workspaceId", placeholder: "workspaceId" }),
+        h("input", { "data-create-workspace-name": "", name: "workspaceName", placeholder: "workspace name" }),
+        h("input", { "data-create-workspace-dir": "", name: "workspaceDir", placeholder: "/path/to/project" }),
+        h("input", { "data-create-bot-id": "", name: "botId", placeholder: "botId" }),
+        h("input", { "data-create-bot-name": "", name: "botName", placeholder: "bot name" }),
+        h(
+          "button",
+          {
+            type: "button",
+            "data-create-submit": "",
+            onClick: (event: Parameters<typeof readField>[0]) => {
+              const workspaceId = readField(event, "[data-create-workspace-id]");
+              const botId = readField(event, "[data-create-bot-id]");
+              runAction(async () => {
+                await callUi(plain, "createWorkspaceBot", {
+                  input: {
+                    workspace: {
+                      workspaceId,
+                      name: readField(event, "[data-create-workspace-name]") || workspaceId,
+                      dir: readField(event, "[data-create-workspace-dir]"),
+                    },
+                    bot: {
+                      botId,
+                      name: readField(event, "[data-create-bot-name]") || botId,
+                      workspaceId,
+                    },
+                  },
+                });
+                setPanel("");
+              });
+            },
+          },
+          messages.zh.save,
+        ),
+      ),
+      ...(shownError === null ? [] : [errorNode(h, shownError)]),
+    );
+  }
+  return shownError === null ? null : errorNode(h, shownError);
+}
