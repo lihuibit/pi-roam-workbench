@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DELEGATION_TOOL_NAMES, MEMORY_TOOL_NAMES, WorkbenchBridgeContract } from "../contract.ts";
+import {
+  BOT_PROFILE_TOOL_NAMES,
+  DELEGATION_TOOL_NAMES,
+  MEMORY_TOOL_NAMES,
+  WorkbenchBridgeContract,
+} from "../contract.ts";
 import {
   HarnessPlugins,
   SessionHarness,
@@ -163,6 +168,7 @@ describe("beforeRequest memory injection", () => {
           delegateToAgent: () => Promise.reject(new Error("unused")),
           checkDelegation: () => Promise.reject(new Error("unused")),
           cancelDelegation: () => Promise.reject(new Error("unused")),
+          updateBotProfile: () => Promise.reject(new Error("unused")),
         },
         harness: new FakeHarness(new FakeConversation(sessionId, [SYSTEM, USER])),
       });
@@ -241,7 +247,7 @@ describe("beforeRequest memory injection", () => {
       assert.equal(outBlocks.length, 2);
       assert.deepEqual(outBlocks[0], { type: "text", text: "SYS" });
       assert.equal(outBlocks[1]?.type, "text");
-      assert.match(outBlocks[1]?.text ?? "", /# Memory/);
+      assert.match(outBlocks[1]?.text ?? "", /## Identity/);
       assert.ok(!joined(result.messages).includes("[object Object]"));
       assert.equal(blocks.length, 1, "caller's array must not be mutated");
       assert.deepEqual(blocks[0], { type: "text", text: "SYS" });
@@ -258,7 +264,11 @@ describe("memory tool registration and scoping", () => {
     try {
       const { worker, sessionId, eventId } = await setupPlanner(tmp);
       const tools = worker.extension().tools ?? [];
-      assert.deepEqual(tools.map((tool) => tool.name), [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES]);
+      assert.deepEqual(tools.map((tool) => tool.name), [
+        ...MEMORY_TOOL_NAMES,
+        ...DELEGATION_TOOL_NAMES,
+        ...BOT_PROFILE_TOOL_NAMES,
+      ]);
       assert.deepEqual(tools.map((tool) => tool.name), [
         "memory_search",
         "memory_read",
@@ -268,11 +278,35 @@ describe("memory tool registration and scoping", () => {
         "delegate_to_agent",
         "check_delegation",
         "cancel_delegation",
+        "update_bot_profile",
       ]);
       for (const tool of tools) {
         assert.equal(tool.parameters.type, "object");
         assert.ok(tool.description.length > 0);
+        // Explicit schemas: declared properties with types/descriptions
+        // and a required list, never an arbitrary open object.
+        const properties = tool.parameters.properties ?? {};
+        assert.ok(Object.keys(properties).length > 0, `${tool.name} must declare properties`);
+        for (const [prop, schema] of Object.entries(properties)) {
+          assert.equal(typeof (schema as { type?: unknown }).type, "string", `${tool.name}.${prop} needs a type`);
+          assert.equal(
+            typeof (schema as { description?: unknown }).description,
+            "string",
+            `${tool.name}.${prop} needs a description`,
+          );
+        }
+        assert.ok(Array.isArray(tool.parameters.required), `${tool.name} must declare required`);
       }
+      const byName = new Map(tools.map((tool) => [tool.name, tool]));
+      assert.deepEqual(byName.get("memory_search")?.parameters.required, ["query"]);
+      assert.deepEqual(byName.get("memory_query")?.parameters.required, ["sql"]);
+      assert.deepEqual(byName.get("memory_bookmark")?.parameters.required, ["note"]);
+      assert.deepEqual(byName.get("delegate_to_agent")?.parameters.required, ["role", "brief"]);
+      assert.deepEqual(byName.get("cancel_delegation")?.parameters.required, ["execId"]);
+      assert.deepEqual(
+        Object.keys(byName.get("update_bot_profile")?.parameters.properties ?? {}).sort(),
+        ["name", "profile"],
+      );
 
       const hits = (await callTool(worker, "memory_search", { query: "端口镜像验收" }, sessionId)) as Array<{
         snippet: string;
@@ -450,7 +484,7 @@ describe("worker facet wiring (real chord shape)", () => {
       );
       assert.deepEqual(
         extensions[0]?.tools?.map((tool) => tool.name),
-        [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES],
+        [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES, ...BOT_PROFILE_TOOL_NAMES],
       );
 
       // End-to-end across the contract boundary: beforeRequest injects via

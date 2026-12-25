@@ -96,6 +96,8 @@ function stubBridge(): WorkbenchBridge {
       part: 1,
       epoch: 1,
       staticPrefix: "# Memory\n\nprefix",
+      conventionsBlock: "## Conventions\n\n- rule\n",
+      hasConventions: true,
       epochSnapshot: "snapshot",
       deltaTail: "",
     }),
@@ -109,6 +111,7 @@ function stubBridge(): WorkbenchBridge {
     delegateToAgent: reject,
     checkDelegation: reject,
     cancelDelegation: reject,
+    updateBotProfile: reject,
   };
 }
 
@@ -178,6 +181,7 @@ describe("pi-durable contract alignment", () => {
       "delegateToAgent",
       "checkDelegation",
       "cancelDelegation",
+      "updateBotProfile",
     ]);
   });
 
@@ -187,7 +191,7 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(input, { conversation: SESSION, compaction: { enabled: false } });
   });
 
-  it("worker extension registers generation + compaction hooks and the five memory + three delegation tools", () => {
+  it("worker extension registers generation + compaction hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -214,7 +218,12 @@ describe("pi-durable contract alignment", () => {
         "delegate_to_agent",
         "check_delegation",
         "cancel_delegation",
+        "update_bot_profile",
       ],
+    );
+    assert.deepEqual(
+      ext.sections?.map((section) => section.key),
+      ["workbench-identity"],
     );
   });
 
@@ -299,10 +308,10 @@ describe("pi-durable contract alignment", () => {
 });
 
 describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
-  it("bridge contract declares a function hostAddress and all 13 remote methods", () => {
+  it("bridge contract declares a function hostAddress and all 14 remote methods", () => {
     if (piRoamPeer === null) {
       // Fallback declaration carries the shape locally: function
-      // hostAddress + all 13 methods declared.
+      // hostAddress + all 14 methods declared.
       assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
       assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
       assert.deepEqual(
@@ -315,7 +324,7 @@ describe("declared contracts (real chord declaration, fallback when peer absent)
       // Real declaration: chord's runtime object hides hostAddress/methods
       // in its WeakMap; contractData acceptance (peer test below) proves
       // the declaration — made with hostAddress: () => Server() and all
-      // 10 methods — was registered.
+      // 14 methods — was registered.
       assert.equal(typeof (WorkbenchBridgeContract as { fingerprint?: unknown }).fingerprint, "string");
     }
   });

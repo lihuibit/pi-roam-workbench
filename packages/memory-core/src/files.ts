@@ -19,6 +19,19 @@ export const ANCHOR_RE = /\[#e(\d+)\]/g;
 export interface MemoryFilesOptions {
   dataDir: string;
   anchorValidator?: ((text: string) => AnchorValidation) | undefined;
+  /** User-level layer directory (`<root>/global`); its `conventions.md` is layer 1. */
+  globalDir?: string | undefined;
+  /** Project layer directory (`<root>/workspaces/<workspaceId>`); undefined when no workspace is bound. */
+  workspaceDir?: string | undefined;
+}
+
+/** The three user-authored convention layers, most general first. */
+export type ConventionLayer = "global" | "workspace" | "bot";
+
+export interface LayeredConventions {
+  global: string;
+  workspace: string;
+  bot: string;
 }
 
 export interface AnchorValidation {
@@ -188,6 +201,10 @@ export function validateAnchors(
 export class MemoryFiles {
   readonly dataDir: string;
   readonly conventionsPath: string;
+  /** Layer 1 path (`<root>/global/conventions.md`), or null when unconfigured. */
+  readonly globalConventionsPath: string | null;
+  /** Layer 2 path (`<root>/workspaces/<workspaceId>/conventions.md`), or null when no workspace is bound. */
+  readonly workspaceConventionsPath: string | null;
   readonly cognitionPath: string;
   readonly historyDir: string;
   readonly pendingChecksPath: string;
@@ -197,20 +214,74 @@ export class MemoryFiles {
     this.anchorValidator = options.anchorValidator;
     this.dataDir = expandHome(options.dataDir);
     this.conventionsPath = join(this.dataDir, "conventions.md");
+    this.globalConventionsPath = options.globalDir
+      ? join(expandHome(options.globalDir), "conventions.md")
+      : null;
+    this.workspaceConventionsPath = options.workspaceDir
+      ? join(expandHome(options.workspaceDir), "conventions.md")
+      : null;
     this.cognitionPath = join(this.dataDir, "cognition.md");
     this.historyDir = join(this.dataDir, "cognition.history");
     this.pendingChecksPath = join(this.dataDir, "pending_checks.json");
     mkdirSync(this.dataDir, { recursive: true });
   }
 
-  /** Verbatim conventions text. Safe for model and reflection read paths. */
+  /** Verbatim Bot-layer conventions text. Safe for model and reflection read paths. */
   readConventions(): string {
     return readUtf8(this.conventionsPath);
   }
 
-  /** User-only: replace conventions.md with the exact provided text. */
+  /** User-only: replace the Bot layer's conventions.md with the exact provided text. */
   saveConventions(content: string): void {
     atomicWrite(this.conventionsPath, content);
+  }
+
+  /** Verbatim global-layer text; "" when the layer is unconfigured or has no file yet. */
+  readGlobalConventions(): string {
+    return this.globalConventionsPath ? readUtf8(this.globalConventionsPath) : "";
+  }
+
+  /** User-only: replace the global layer verbatim. Throws when unconfigured. */
+  saveGlobalConventions(content: string): void {
+    if (!this.globalConventionsPath) {
+      throw new Error("Global conventions layer is not configured (no globalDir)");
+    }
+    atomicWrite(this.globalConventionsPath, content);
+  }
+
+  /** Verbatim workspace-layer text; "" when no workspace is bound or the file is missing. */
+  readWorkspaceConventions(): string {
+    return this.workspaceConventionsPath ? readUtf8(this.workspaceConventionsPath) : "";
+  }
+
+  /** User-only: replace the workspace layer verbatim. Throws when no workspace is bound. */
+  saveWorkspaceConventions(content: string): void {
+    if (!this.workspaceConventionsPath) {
+      throw new Error("Workspace conventions layer is not configured (no workspace bound)");
+    }
+    atomicWrite(this.workspaceConventionsPath, content);
+  }
+
+  /** All three layers' verbatim text, most general first. */
+  readLayeredConventions(): LayeredConventions {
+    return {
+      global: this.readGlobalConventions(),
+      workspace: this.readWorkspaceConventions(),
+      bot: this.readConventions(),
+    };
+  }
+
+  /** User-only: replace one layer's conventions with the exact provided text. */
+  saveLayerConventions(layer: ConventionLayer, content: string): void {
+    if (layer === "global") {
+      this.saveGlobalConventions(content);
+    } else if (layer === "workspace") {
+      this.saveWorkspaceConventions(content);
+    } else if (layer === "bot") {
+      this.saveConventions(content);
+    } else {
+      throw new RangeError(`Unknown conventions layer: ${String(layer)} (expected global, workspace, or bot)`);
+    }
   }
 
   /** User-only: append one convention line, preserving the user's wording. */

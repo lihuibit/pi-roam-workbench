@@ -17,6 +17,7 @@ describe("idle reflection", () => {
     try {
       const conventions = "# 约定 · bot:planner\n\n- 方案没经我确认之前，不要派 Agent 去改代码。\n";
       tmp.memory.saveConventions(conventions);
+      tmp.memory.saveGlobalConventions("- 全局红线：不直推 master。\n");
       const e1 = tmp.memory.append({ actor: "user", kind: "message", content: "先看方案对比再决定" });
       const e2 = tmp.memory.append({ actor: "user", kind: "message", content: "验收口径以三条检查为准" });
       tmp.memory.rewriteCognition(`# 认知\n\n- 旧版判断 [#e${e1.id}]\n`);
@@ -32,7 +33,9 @@ describe("idle reflection", () => {
       assert.equal(result.changed, true);
       assert.equal(result.modelCalled, true);
       assert.deepEqual(seen?.events.map((e) => e.id), [e1.id, e2.id]);
-      assert.equal(seen?.conventions, conventions);
+      assert.match(seen?.conventions ?? "", /### Bot conventions/);
+      assert.ok((seen?.conventions ?? "").includes(conventions), "reflection receives the bot layer verbatim");
+      assert.match(seen?.conventions ?? "", /全局红线：不直推 master。/, "reflection receives the global layer verbatim too");
       assert.match(seen?.currentCognition ?? "", /旧版判断/);
       assert.equal(seen?.lastEventId, 0);
 
@@ -204,7 +207,7 @@ describe("idle reflection", () => {
       source,
       /saveConventions|addConvention|removeConvention|rewriteConventions|writeConventions|updateConvention|patchConvention/,
     );
-    assert.match(source, /readConventions\(\)/);
+    assert.match(source, /readLayeredConventions\(\)/);
     assert.match(source, /pendingChecksPath|appendPendingChecks/);
   });
 

@@ -19,6 +19,7 @@ import {
   type PendingCheck,
   type PendingCheckStatus,
 } from "./files.ts";
+import { buildConventionsBlock } from "./render.ts";
 
 /**
  * Idle reflection engine (Memory RFC section 6).
@@ -342,7 +343,7 @@ export class ReflectionEngine {
     const raw = await modelCaller({
       botId: this.botId,
       workspaceId: this.workspaceId,
-      conventions: this.files.readConventions(),
+      conventions: buildConventionsBlock(this.files.readLayeredConventions()),
       currentCognition,
       events: deltaEvents,
       episodes: deltaEpisodes,

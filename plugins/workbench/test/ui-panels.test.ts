@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  BOT_PROFILE_TOOL_NAMES,
   MEMORY_TOOL_NAMES,
   DELEGATION_TOOL_NAMES,
   WORKBENCH_BRIDGE_METHODS,
@@ -95,8 +96,11 @@ describe("conventions panel: UI writes, model side cannot", () => {
       ]);
       const worker = new BotWorker({ sessionId, bridge: tmp.server, harness: new FakeHarness(conversation) });
       const toolNames = worker.extension().tools?.map((tool) => tool.name) ?? [];
-      assert.deepEqual(toolNames, [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES]);
+      assert.deepEqual(toolNames, [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES, ...BOT_PROFILE_TOOL_NAMES]);
       assert.ok(!toolNames.some((name) => name.toLowerCase().includes("convention")));
+      // The profile tool can rename/re-profile the Bot but must not touch conventions.md.
+      await callTool(worker, "update_bot_profile", { name: "Planner Renamed", profile: "负责方案与派活" }, sessionId);
+      assert.equal(readFileSync(path, "utf8"), text, "update_bot_profile must not touch conventions.md");
 
       // memory_query is read-only: a write statement is refused.
       await assert.rejects(() =>

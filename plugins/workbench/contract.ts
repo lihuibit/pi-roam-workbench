@@ -5,6 +5,7 @@
 import * as piRoamV1 from "@earendil-works/pi-roam/v1";
 import { markDeclaredContract } from "./host.ts";
 import type {
+  ConventionLayer,
   PendingCheck,
   BotSessionRecord,
   DelegationRecord,
@@ -25,7 +26,7 @@ import type {
   StewardOperationState,
 } from "../../packages/memory-core/src/index.ts";
 
-export type { DelegationRecord, DelegationRole, DelegationStatus };
+export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus };
 
 /** A registered project workspace (M1), as stored. */
 export interface WorkspaceRecord {
@@ -189,10 +190,36 @@ export type MemoryToolResult =
   | MemoryBookmarkResult;
 
 /**
+ * `update_bot_profile` input: the Bot may change only its own name
+ * and/or profile (the registry `role` text) — never conventions.
+ * `null`/`undefined` leaves a field unchanged; an empty patch is refused.
+ */
+export interface BotProfileInput {
+  name?: string | null | undefined;
+  profile?: string | null | undefined;
+}
+
+/** The Bot's identity after a profile update (session-scoped view). */
+export interface BotProfileView {
+  botId: string;
+  name: string;
+  /** The stored profile text (registry `role`), verbatim. */
+  profile: string;
+  workspaceId: string;
+}
+
+/** The profile tool registered alongside the memory tools. */
+export const BOT_PROFILE_TOOL_NAMES = ["update_bot_profile"] as const;
+
+export type BotProfileToolName = (typeof BOT_PROFILE_TOOL_NAMES)[number];
+
+/**
  * One rendered memory context for a Bot request: the memory-core context
- * triple plus the steward coordinates it was rendered at. Within one
- * `epoch`, `staticPrefix` and `epochSnapshot` are byte-for-byte stable;
- * only `deltaTail` moves until `epoch` increments.
+ * plus the steward coordinates it was rendered at. `staticPrefix`
+ * (identity + three-layer conventions) is recomputed on every render,
+ * so profile/convention saves apply on the next request; within one
+ * `epoch`, `epochSnapshot` is byte-for-byte stable and only
+ * `deltaTail` moves until `epoch` increments.
  */
 export interface RenderedBotContext extends RenderedContext {
   botId: string;
@@ -344,6 +371,8 @@ export interface WorkbenchBridge {
   delegateToAgent(sessionId: string, input: DelegateToAgentInput): Promise<DelegationResult>;
   checkDelegation(sessionId: string, input: CheckDelegationInput): Promise<CheckDelegationResult>;
   cancelDelegation(sessionId: string, input: CancelDelegationInput): Promise<DelegationResult>;
+  /** `update_bot_profile`: name/profile only, scoped by the calling Bot's session. */
+  updateBotProfile(sessionId: string, input: BotProfileInput): Promise<BotProfileView>;
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +506,7 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "delegateToAgent",
   "checkDelegation",
   "cancelDelegation",
+  "updateBotProfile",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -484,11 +514,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 13 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 14 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 13 methods are declared, so
+ * `hostAddress` is a function and all 14 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -499,7 +529,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 13 bridge methods, declared. */
+  /** All 14 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -527,6 +557,7 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       delegateToAgent: piRoamPeer.method(args()),
       checkDelegation: piRoamPeer.method(args()),
       cancelDelegation: piRoamPeer.method(args()),
+      updateBotProfile: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -588,6 +619,7 @@ export function createWorkbenchBridgeClient(
     delegateToAgent: (sessionId, input) => call("delegateToAgent", { sessionId, input }),
     checkDelegation: (sessionId, input) => call("checkDelegation", { sessionId, input }),
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
+    updateBotProfile: (sessionId, input) => call("updateBotProfile", { sessionId, input }),
   };
 }
 
@@ -694,6 +726,24 @@ export interface SaveConventionsResult extends ConventionsView {
   eventId: number;
 }
 
+/** All three convention layers for one Bot (user-authored verbatim texts). */
+export interface LayeredConventionsView {
+  botId: string;
+  workspaceId: string;
+  global: string;
+  workspace: string;
+  bot: string;
+}
+
+/** The result of a UI layer save: the layer's verbatim text now stored, plus its audit event. */
+export interface SaveLayerConventionsResult {
+  botId: string;
+  workspaceId: string;
+  layer: ConventionLayer;
+  content: string;
+  eventId: number;
+}
+
 /** One historical cognition version (newest first in the panel, at most 5). */
 export interface CognitionHistoryView {
   name: string;
@@ -730,6 +780,16 @@ export interface WorkbenchUiBridge {
   requestBotRollover(sessionId: string, reason?: string | null | undefined): Promise<BotSessionRecord>;
   readConventions(botId: string): Promise<ConventionsView>;
   saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
+  /** All three convention layers (global / bound workspace / this Bot), verbatim. */
+  readLayeredConventions(botId: string): Promise<LayeredConventionsView>;
+  /** Save one convention layer verbatim (user UI only; there is no model-side equivalent). */
+  saveLayerConventions(
+    botId: string,
+    layer: ConventionLayer,
+    content: string,
+  ): Promise<SaveLayerConventionsResult>;
+  /** UI profile edit: name and/or profile (registry `role`) only — never conventions. */
+  updateBotProfile(botId: string, input: BotProfileInput): Promise<BotRecord>;
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
@@ -792,6 +852,9 @@ export const WORKBENCH_UI_METHODS = [
   "archiveWorkspaceAgentSession",
   "handOffAgentSessionToBot",
   "cancelDelegation",
+  "readLayeredConventions",
+  "saveLayerConventions",
+  "updateBotProfile",
 ] as const;
 
 export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
@@ -800,9 +863,9 @@ export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
  * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
  * the server host). Declared through the real peer when present —
  * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
- * hostAddress: () => Server(), methods: { …all 16 } })` — so real chord
+ * hostAddress: () => Server(), methods: { …all 19 } })` — so real chord
  * `setUp`/`contractData` accept it; headlessly the marked structural
- * fallback below (function `hostAddress`, all 16 methods) is used.
+ * fallback below (function `hostAddress`, all 19 methods) is used.
  */
 export interface WorkbenchUiContractShape {
   readonly kind: "remote";
@@ -810,6 +873,7 @@ export interface WorkbenchUiContractShape {
   readonly version: 1;
   readonly params: Record<string, never>;
   readonly hostAddress: (params: Record<string, never>) => unknown;
+  /** All 19 UI methods, declared. */
   readonly methods: Readonly<Record<WorkbenchUiMethodName, unknown>>;
 }
 
@@ -820,8 +884,10 @@ function declareUiContract(): WorkbenchUiContractShape {
     // real chord rejects the call (`args/<key>: unknown field`):
     // workbenchSnapshot {}, botHeader {sessionId}, requestBotRollover
     // {sessionId, reason}, readConventions {botId}, saveConventions
-    // {botId, content}, cognitionPanel {botId}, rollbackCognition
-    // {botId, historyName}, createWorkspaceBot {input},
+    // {botId, content}, readLayeredConventions {botId},
+    // saveLayerConventions {botId, layer, content},
+    // updateBotProfile {botId, name, profile}, cognitionPanel {botId},
+    // rollbackCognition {botId, historyName}, createWorkspaceBot {input},
     // ensureBotSession {botId}, createWorkspace {input},
     // createBot {input}, createWorkspaceAgentSession {input},
     // listWorkspaceSessions {workspaceId, showBotSessions},
@@ -838,6 +904,9 @@ function declareUiContract(): WorkbenchUiContractShape {
         workspaceId: piRoamPeer.opt(piRoamPeer.str()),
         sessionRecordId: piRoamPeer.opt(piRoamPeer.str()),
         execId: piRoamPeer.opt(piRoamPeer.str()),
+        layer: piRoamPeer.opt(piRoamPeer.str()),
+        name: piRoamPeer.opt(piRoamPeer.str()),
+        profile: piRoamPeer.opt(piRoamPeer.str()),
         showBotSessions: piRoamPeer.opt(
           typeof piRoamPeer.bool === "function" ? piRoamPeer.bool() : piRoamPeer.unknown(),
         ),
@@ -859,6 +928,9 @@ function declareUiContract(): WorkbenchUiContractShape {
       archiveWorkspaceAgentSession: piRoamPeer.method(args()),
       handOffAgentSessionToBot: piRoamPeer.method(args()),
       cancelDelegation: piRoamPeer.method(args()),
+      readLayeredConventions: piRoamPeer.method(args()),
+      saveLayerConventions: piRoamPeer.method(args()),
+      updateBotProfile: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,
@@ -920,5 +992,9 @@ export function createWorkbenchUiClient(
       call("archiveWorkspaceAgentSession", { sessionRecordId }),
     handOffAgentSessionToBot: (input) => call("handOffAgentSessionToBot", { input }),
     cancelDelegation: (botId, execId) => call("cancelDelegation", { botId, execId }),
+    readLayeredConventions: (botId) => call("readLayeredConventions", { botId }),
+    saveLayerConventions: (botId, layer, content) =>
+      call("saveLayerConventions", { botId, layer, content }),
+    updateBotProfile: (botId, input) => call("updateBotProfile", { botId, name: input.name ?? undefined, profile: input.profile ?? undefined }),
   };
 }

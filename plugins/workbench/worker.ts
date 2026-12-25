@@ -9,6 +9,15 @@
 //   `hook(CompactionTask, { beforeCompact })`, with the memory tools as
 //   extension tools. The durable conversation comes from
 //   `SessionHarness`'s `OpenHarness.durable`.
+// - Identity + the three convention layers ride Pi Roam's native
+//   prompt section (`workbench-identity`): the host re-renders it
+//   before every request and appends a patch only when the text
+//   changed, so profile/convention saves apply on the next request.
+//   `beforeRequest` appends the same text only when no host-rendered
+//   section is present (headless/legacy hosts) and otherwise leaves
+//   host system entries — section patches and tool declarations,
+//   including MCP arrivals — byte-for-byte alone: it rewrites only
+//   `messages` for this one request, never the offered tool list.
 // - A worker never opens `events.sqlite` or `registry.sqlite`; every
 //   read/write crosses the typed `WorkbenchBridge` to the server facet
 //   (the sole writer), scoped by this worker's bound Pi Roam
@@ -30,7 +39,10 @@
 import {
   buildCheckpointGuidance,
   buildHandoffPack,
+  CONVENTION_REPASTE_CONTEXT_TOKENS,
+  CONVENTION_REPASTE_TOOL_STEPS,
   estimateTokens,
+  truncateConventionsForRepaste,
   STEWARD_OPERATION_LEASE_MS,
   type BotSessionRecord,
   type HandoffInput,
@@ -40,6 +52,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
+  BOT_PROFILE_TOOL_NAMES,
   createWorkbenchBridgeClient,
   DELEGATION_TOOL_NAMES,
   isChordContext,
@@ -47,6 +60,7 @@ import {
   piRoamPeer,
   resolveBridgeContext,
   WorkbenchBridgeContract,
+  type BotProfileToolName,
   type DelegationToolName,
   type MemoryToolInput,
   type MemoryToolName,
@@ -75,6 +89,8 @@ import {
   type Message,
   type OpenHarness,
   type PartSelf,
+  type PromptInput,
+  type PromptSection,
   type RunEnd,
   type RunEndApi,
   type RunEndMetrics,
@@ -96,6 +112,156 @@ const DELEGATION_TOOL_DESCRIPTIONS: Record<DelegationToolName, string> = {
   delegate_to_agent: messages.en.delegateToAgent,
   check_delegation: messages.en.checkDelegation,
   cancel_delegation: messages.en.cancelDelegation,
+};
+
+const PROFILE_TOOL_DESCRIPTIONS: Record<BotProfileToolName, string> = {
+  update_bot_profile: messages.en.updateBotProfile,
+};
+
+/** Section key carrying identity + conventions in the system prompt (tagged: `<workbench-identity>…`). */
+export const BOT_IDENTITY_SECTION_KEY = "workbench-identity";
+
+type ToolParameters = ToolRegistration["parameters"];
+
+const scopeProperty = {
+  type: "string",
+  enum: ["global", "workspace", "bot"],
+  description:
+    "Restrict to one memory scope. Omit to search everything visible to this Bot (its bound workspace plus its own private memory).",
+};
+
+/**
+ * Explicit parameter schemas for every Bot-facing tool: names, types,
+ * required fields and descriptions, instead of an arbitrary object.
+ * Objects stay open (no `additionalProperties: false`), matching the
+ * host's own coding-tool schemas, so a harmless extra field a model
+ * adds cannot fail the call.
+ */
+export const MEMORY_TOOL_PARAMETER_SCHEMAS: Record<MemoryToolName, ToolParameters> = {
+  memory_search: {
+    type: "object",
+    properties: {
+      query: {
+        type: "string",
+        description:
+          "Full-text query over events and episode summaries. Three or more characters use FTS; shorter queries fall back to substring match.",
+      },
+      scope: scopeProperty,
+      kind: {
+        type: "string",
+        enum: ["event", "episode"],
+        description: "Restrict hits to raw events or to episode summaries.",
+      },
+      limit: { type: "integer", description: "Maximum hits (default 10, max 50)." },
+    },
+    required: ["query"],
+  },
+  memory_read: {
+    type: "object",
+    properties: {
+      event_id: {
+        type: "integer",
+        description: "Anchor event id; reads the window of events around it.",
+      },
+      session_id: {
+        type: "string",
+        description: "Session id; reads that session's most recent visible events (used when event_id is omitted).",
+      },
+      before: { type: "integer", description: "Events to include before the anchor (default 5, max 50)." },
+      after: { type: "integer", description: "Events to include after the anchor (default 5, max 50)." },
+    },
+    required: [],
+  },
+  memory_episodes: {
+    type: "object",
+    properties: {
+      scope: scopeProperty,
+      workspaceId: { type: "string", description: "Only episodes of this workspace (must be the bound workspace to return rows)." },
+      botId: { type: "string", description: "Only episodes of this Bot (must be this Bot to return rows)." },
+      since: { type: "string", description: "ISO-8601 timestamp; only episodes at or after it." },
+      limit: { type: "integer", description: "Maximum episodes, newest first (default 20, max 100)." },
+    },
+    required: [],
+  },
+  memory_query: {
+    type: "object",
+    properties: {
+      sql: {
+        type: "string",
+        description:
+          "One read-only SELECT (or WITH … SELECT) over the scoped `events` and `episodes` views. Max 50 rows returned.",
+      },
+    },
+    required: ["sql"],
+  },
+  memory_bookmark: {
+    type: "object",
+    properties: {
+      note: {
+        type: "string",
+        description:
+          "The note to bookmark. Call only when the user explicitly says to remember it; this does not change conventions or cognition.",
+      },
+      event_id: { type: "integer", description: "Optional id of the event this bookmark refers to." },
+    },
+    required: ["note"],
+  },
+};
+
+export const DELEGATION_TOOL_PARAMETER_SCHEMAS: Record<DelegationToolName, ToolParameters> = {
+  delegate_to_agent: {
+    type: "object",
+    properties: {
+      workspaceId: {
+        type: "string",
+        description: "Workspace to run the execution Agent in. Defaults to this Bot's bound workspace.",
+      },
+      role: {
+        type: "string",
+        enum: ["dev", "review", "research"],
+        description: "Execution role: dev (implement), review (verify), research (investigate).",
+      },
+      brief: { type: "string", description: "The task brief handed to the execution Agent, verbatim." },
+      model: {
+        type: "string",
+        description: "Optional explicit model. Defaults to the workspace role model, else this Bot's main model.",
+      },
+    },
+    required: ["role", "brief"],
+  },
+  check_delegation: {
+    type: "object",
+    properties: {
+      execId: { type: "string", description: "Delegation id to check. Omit to list this Bot's recent delegations." },
+      limit: { type: "integer", description: "How many recent delegations to list when execId is omitted (default 20, max 100)." },
+    },
+    required: [],
+  },
+  cancel_delegation: {
+    type: "object",
+    properties: {
+      execId: { type: "string", description: "Id of the in-flight delegation to cancel (stops its execution session)." },
+    },
+    required: ["execId"],
+  },
+};
+
+export const PROFILE_TOOL_PARAMETER_SCHEMAS: Record<BotProfileToolName, ToolParameters> = {
+  update_bot_profile: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description: "New display name for this Bot. Omit to keep the current name.",
+      },
+      profile: {
+        type: "string",
+        description:
+          "New profile text: who this Bot is and what it is responsible for. Omit to keep the current profile. Never changes conventions.",
+      },
+    },
+    required: [],
+  },
 };
 
 /**
@@ -177,6 +343,90 @@ function messageText(message: Message): string {
     .join("");
 }
 
+/** Text used only to estimate context size: visible text plus tool-call names/arguments. */
+function requestTextForEstimate(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content
+    .map((block) => {
+      if ("text" in block && typeof block.text === "string") return block.text;
+      if (block.type === "toolCall") {
+        const name = typeof block.name === "string" ? block.name : "";
+        const args = "arguments" in block ? JSON.stringify(block.arguments ?? "") : "";
+        return `${name} ${args}`;
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+/** Estimated token size of a whole request message list (same estimator memory-core uses). */
+export function estimateRequestTokens(messages: readonly Message[]): number {
+  return estimateTokens(messages.map(requestTextForEstimate).join("\n"));
+}
+
+/**
+ * Consecutive tool steps in the current turn: assistant tool-call
+ * messages after the latest user message (a continuation with no user
+ * message counts from the start of the visible tail).
+ */
+export function countTrailingToolSteps(messages: readonly Message[]): number {
+  let start = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      start = i + 1;
+      break;
+    }
+  }
+  let steps = 0;
+  for (let i = start; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (message?.role !== "assistant") continue;
+    const content = (message as { content?: unknown }).content;
+    if (Array.isArray(content) && content.some((block) => (block as { type?: unknown }).type === "toolCall")) {
+      steps += 1;
+    }
+  }
+  return steps;
+}
+
+/**
+ * Long-context re-paste trigger: the three-layer conventions are
+ * re-attached near the current step for THIS request only when the
+ * context is already long or this turn already ran several tool steps.
+ */
+export function shouldRepasteConventions(messages: readonly Message[]): boolean {
+  if (countTrailingToolSteps(messages) >= CONVENTION_REPASTE_TOOL_STEPS) return true;
+  return estimateRequestTokens(messages) >= CONVENTION_REPASTE_CONTEXT_TOKENS;
+}
+
+/**
+ * The re-paste block: three-layer convention originals (cut at a line
+ * boundary past the cap, stated in the block — never summarized).
+ */
+export function buildConventionRepaste(conventionsBlock: string): string {
+  const { text, truncated } = truncateConventionsForRepaste(conventionsBlock);
+  const note = truncated
+    ? "Conventions re-pasted verbatim below were truncated to fit; the full original text remains in the system prompt above."
+    : "Conventions re-pasted verbatim below (full original text also in the system prompt above):";
+  return `<conventions-repaste>\n${note}\n\n${text}</conventions-repaste>\n`;
+}
+
+/**
+ * Whether the host already rendered our identity section into this
+ * request: either a system entry carries the section value (pi-ai
+ * patch shape) or the expanded system text contains the tagged block.
+ * When present, `beforeRequest` must not append a second copy.
+ */
+function hostIdentitySectionPresent(messages: readonly Message[]): boolean {
+  for (const message of messages) {
+    if (message.role !== "system") continue;
+    const sections = (message as SystemMessage).sections;
+    if (sections && typeof sections[BOT_IDENTITY_SECTION_KEY] === "string") return true;
+    if (messageText(message).includes(`<${BOT_IDENTITY_SECTION_KEY}>`)) return true;
+  }
+  return false;
+}
+
 export class BotWorker {
   readonly sessionId: string;
   private readonly bridge: WorkbenchBridge;
@@ -247,8 +497,30 @@ export class BotWorker {
             this.beforeCompact(compaction, api, context),
         }),
       ],
-      tools: [...this.memoryTools(), ...this.delegationTools()],
+      sections: [this.identitySection()],
+      tools: [...this.memoryTools(), ...this.delegationTools(), ...this.profileTools()],
     });
+  }
+
+  /**
+   * Native prompt section carrying identity + the three convention
+   * layers. The host renders sections before each request and appends
+   * a patch only when the text changed, so a profile/convention save
+   * lands on the next request. Bridge failures PROPAGATE on purpose:
+   * the host then keeps the shown section text and reports the error,
+   * whereas returning `undefined` would make the host delete the
+   * section. Non-primary conversations render nothing.
+   */
+  identitySection(): PromptSection {
+    return {
+      key: BOT_IDENTITY_SECTION_KEY,
+      render: async (input: PromptInput, context: Context) => {
+        this.noteBridgeContext(context);
+        if (!(await this.isPrimaryConversation(input.conversationId, context))) return undefined;
+        const rendered = await this.bridge.renderContext(this.sessionId);
+        return rendered.staticPrefix;
+      },
+    };
   }
 
   /**
@@ -261,7 +533,7 @@ export class BotWorker {
       defineTool({
         name,
         description: TOOL_DESCRIPTIONS[name],
-        parameters: { type: "object", additionalProperties: true },
+        parameters: MEMORY_TOOL_PARAMETER_SCHEMAS[name],
         execute: async (args, api, context) => {
           this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
@@ -295,7 +567,7 @@ export class BotWorker {
       defineTool({
         name,
         description: DELEGATION_TOOL_DESCRIPTIONS[name],
-        parameters: { type: "object", additionalProperties: true },
+        parameters: DELEGATION_TOOL_PARAMETER_SCHEMAS[name],
         execute: async (args, api, context) => {
           this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
@@ -330,11 +602,50 @@ export class BotWorker {
   }
 
   /**
-   * Inject memory into this one request: static prefix onto (or after)
-   * the system message, epoch snapshot right after it, delta tail
-   * before the latest user message — or after trailing tool results,
-   * never between an assistant tool call and its results. Returns
-   * `undefined` (request unchanged) when the bridge fails.
+   * The profile tool (`update_bot_profile`): the Bot may change only
+   * its own name/profile when the user asks it to in conversation.
+   * There is deliberately NO conventions-writing tool — conventions
+   * are user-authored only. Execution crosses the server bridge
+   * scoped by the calling session, like every other Bot tool.
+   */
+  profileTools(): ToolRegistration[] {
+    return BOT_PROFILE_TOOL_NAMES.map((name) =>
+      defineTool({
+        name,
+        description: PROFILE_TOOL_DESCRIPTIONS[name],
+        parameters: PROFILE_TOOL_PARAMETER_SCHEMAS[name],
+        execute: async (args, api, context) => {
+          this.noteBridgeContext(context);
+          if (!(await this.isPrimaryConversation(api.conversationId, context))) {
+            return {
+              isError: true,
+              output: [{ type: "text", text: "Profile tools are available only in the Bot's primary conversation." }],
+            };
+          }
+          const result = await this.bridge.updateBotProfile(this.sessionId, {
+            name: (args.name as string | null | undefined) ?? undefined,
+            profile: (args.profile as string | null | undefined) ?? undefined,
+          });
+          return {
+            output: [{ type: "text", text: JSON.stringify(result) }],
+            structuredOutput: result,
+          };
+        },
+      }),
+    );
+  }
+
+  /**
+   * Inject memory into this one request: epoch snapshot right after
+   * the leading system messages, delta tail and (when triggered) the
+   * conventions re-paste before the latest user message — or after
+   * trailing tool results, never between an assistant tool call and
+   * its results. Identity + conventions normally arrive via the
+   * native `workbench-identity` section (host-rendered in prepare);
+   * they are appended here only when no host section is present.
+   * Host system entries (section/tool patches) are otherwise passed
+   * through untouched. Returns `undefined` (request unchanged) when
+   * the bridge fails.
    */
   async beforeRequest(
     request: { readonly messages: readonly Message[] },
@@ -351,29 +662,52 @@ export class BotWorker {
     }
     const timestamp = this.clock?.() ?? Date.now();
     const out: Message[] = request.messages.map((message) => ({ ...message }));
-    let systemIndex = out.findIndex((message) => message.role === "system");
-    if (systemIndex >= 0) {
-      const system = out[systemIndex] as SystemMessage;
-      out[systemIndex] = Array.isArray(system.content)
-        ? { ...system, content: [...system.content, { type: "text", text: rendered.staticPrefix }] }
-        : {
-            ...system,
-            content:
-              system.content.length > 0
-                ? `${system.content}\n\n${rendered.staticPrefix}`
-                : rendered.staticPrefix,
-          };
-    } else {
-      out.unshift({ role: "system", content: rendered.staticPrefix, timestamp });
-      systemIndex = 0;
+
+    // Identity + conventions: appended ONLY when the host did not
+    // already render the native section into this request. When the
+    // section is present, every host system entry (section values,
+    // toolsAdded/toolsRemoved patches) passes through untouched.
+    if (!hostIdentitySectionPresent(request.messages)) {
+      let systemIndex = -1;
+      for (let i = out.length - 1; i >= 0; i -= 1) {
+        if (out[i]?.role === "system") {
+          systemIndex = i;
+          break;
+        }
+      }
+      if (systemIndex >= 0) {
+        const system = out[systemIndex] as SystemMessage;
+        out[systemIndex] = Array.isArray(system.content)
+          ? { ...system, content: [...system.content, { type: "text", text: rendered.staticPrefix }] }
+          : {
+              ...system,
+              content:
+                system.content.length > 0
+                  ? `${system.content}\n\n${rendered.staticPrefix}`
+                  : rendered.staticPrefix,
+            };
+      } else {
+        out.unshift({ role: "system", content: rendered.staticPrefix, timestamp });
+      }
     }
-    // Delta placement is computed on the post-system array, before the
-    // snapshot insert shifts indices.
-    let deltaIndex: number | null = null;
-    if (rendered.deltaTail.length > 0 && out.length > 0) {
+
+    // Snapshot goes after the leading run of system messages (host
+    // patch entries included), so the fixed order holds: system
+    // (identity, conventions), then cognition snapshot + capabilities.
+    let snapshotIndex = 0;
+    while (snapshotIndex < out.length && out[snapshotIndex]?.role === "system") {
+      snapshotIndex += 1;
+    }
+
+    // Tail placement (delta + re-paste) is computed on the post-system
+    // array, before the snapshot insert shifts indices: after trailing
+    // tool results, else immediately before the latest user message —
+    // never between an assistant tool call and its results.
+    let tailIndex: number | null = null;
+    if (out.length > 0) {
       const last = out[out.length - 1];
       if (last?.role === "toolResult") {
-        deltaIndex = out.length;
+        tailIndex = out.length;
       } else {
         let lastUser = -1;
         for (let i = out.length - 1; i >= 0; i -= 1) {
@@ -382,18 +716,31 @@ export class BotWorker {
             break;
           }
         }
-        deltaIndex = lastUser >= 0 ? lastUser : out.length;
+        tailIndex = lastUser >= 0 ? lastUser : out.length;
       }
     }
+
     const snapshot: Message = {
       role: "user",
       content: `<memory-snapshot epoch="${rendered.epoch}">\n${rendered.epochSnapshot}</memory-snapshot>`,
       timestamp,
     };
-    out.splice(systemIndex + 1, 0, snapshot);
-    if (deltaIndex !== null) {
-      const adjusted = deltaIndex > systemIndex ? deltaIndex + 1 : deltaIndex;
-      out.splice(adjusted, 0, { role: "user", content: rendered.deltaTail, timestamp });
+    out.splice(snapshotIndex, 0, snapshot);
+
+    const tailMessages: Message[] = [];
+    if (rendered.deltaTail.length > 0) {
+      tailMessages.push({ role: "user", content: rendered.deltaTail, timestamp });
+    }
+    if (rendered.hasConventions && shouldRepasteConventions(request.messages)) {
+      tailMessages.push({
+        role: "user",
+        content: buildConventionRepaste(rendered.conventionsBlock),
+        timestamp,
+      });
+    }
+    if (tailIndex !== null && tailMessages.length > 0) {
+      const adjusted = tailIndex >= snapshotIndex ? tailIndex + 1 : tailIndex;
+      out.splice(adjusted, 0, ...tailMessages);
     }
     return { messages: out };
   }
