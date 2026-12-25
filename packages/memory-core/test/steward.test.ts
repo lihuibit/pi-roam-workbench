@@ -8,9 +8,9 @@ import {
   SessionSteward,
   buildHandoffPack,
   computeStewardThresholds,
-  createSessionSteward,
   decideSteward,
   ensureBotSession,
+  estimateTokens,
   formatHandoffPack,
   getBotSession,
   getPart,
@@ -28,10 +28,9 @@ const CONFIG = { usableTokens: 1000, cooldownMs: 60_000 };
 
 describe("steward thresholds", () => {
   it("derives soft 0.8*U and hard 0.95*U, with window-based U as fallback", () => {
-    const t = computeStewardThresholds(1000);
+    const t = computeStewardThresholds({ usableTokens: 1000 });
     assert.equal(t.usableTokens, 1000);
     assert.equal(t.softThresholdTokens, 800);
-    assert.equal(t.checkTokens, 800);
     assert.equal(t.hardCeilingTokens, 950);
 
     assert.equal(usableTokensFromWindow(128_000, 16_384), 111_616);
@@ -40,7 +39,7 @@ describe("steward thresholds", () => {
     assert.equal(fromWindow.softThresholdTokens, Math.floor(111_616 * 0.8));
     assert.equal(fromWindow.hardCeilingTokens, Math.floor(111_616 * 0.95));
 
-    assert.throws(() => computeStewardThresholds(0), /usableTokens/);
+    assert.throws(() => computeStewardThresholds({ usableTokens: 0 }), /usableTokens/);
     assert.throws(
       () => new SessionSteward({ config: { usableTokens: 1000, softThresholdRatio: 0.9, hardCeilingRatio: 0.8 } }),
       /hard ceiling/i,
@@ -60,7 +59,6 @@ describe("SessionSteward decisions", () => {
     });
     const decision = await steward.decide({ contextTokens: 799, now: 1000 });
     assert.equal(decision.action, "none");
-    assert.equal(decision.decision, "none");
     assert.equal(decision.source, "below-threshold");
     assert.equal(decision.deterministic, true);
     assert.equal(decision.usedModel, false);
@@ -70,7 +68,7 @@ describe("SessionSteward decisions", () => {
 
   it("honors an explicit user switch request even below the soft threshold", async () => {
     let calls = 0;
-    const steward = createSessionSteward({
+    const steward = new SessionSteward({
       config: CONFIG,
       modelCallback: async () => {
         calls += 1;
@@ -157,7 +155,7 @@ describe("SessionSteward decisions", () => {
     const midTurn = await make().decide({ contextTokens: 850, turnInProgress: true, now: 1 });
     assert.equal(midTurn.action, "compact");
 
-    const waiting = await make().decide({ contextTokens: 850, awaitingAgent: true, now: 1 });
+    const waiting = await make().decide({ contextTokens: 850, hasActiveWork: true, now: 1 });
     assert.equal(waiting.action, "compact");
 
     const open = await make().decide({ contextTokens: 850, openItems: ["等验收结果"], now: 1 });
@@ -295,14 +293,6 @@ describe("SessionSteward decisions", () => {
     assert.equal(seeded.action, "none");
     assert.equal(seeded.source, "cooldown");
 
-    // debounceMs is honored as a cooldown alias.
-    const debounced = new SessionSteward({ config: { usableTokens: 1000, debounceMs: 5000 } });
-    const d = await debounced.decide({ contextTokens: 900, completed: true, now: 0 });
-    debounced.applyDecision(d, { now: 0 });
-    const blocked = await debounced.decide({ contextTokens: 900, completed: true, now: 1000 });
-    assert.equal(blocked.action, "none");
-    assert.equal(blocked.source, "cooldown");
-
     // C/4 recheck gate: after handling at base 800, context must reach
     // 800 + 0.25*800 = 1000 before another gray-zone decision. The hard
     // ceiling (950) still bypasses the gate.
@@ -361,6 +351,109 @@ describe("SessionSteward decisions", () => {
     assert.match(pack.text, /\[Handoff · part 4 · epoch 7\]/);
     assert.match(pack.text, /关键决定/);
     assert.equal(formatHandoffPack(pack), pack.text);
+  });
+
+  it("QA4: defers a mid-turn manual switch via pending_rollover and executes it at the turn boundary", async () => {
+    const tmp = createTempMemory();
+    const db = openDatabase(tmp.memory.dbPath);
+    try {
+      const steward = new SessionSteward({ db, botId: "planner", sessionId: "sess-1", config: CONFIG });
+
+      const deferred = await steward.decide({
+        contextTokens: 900,
+        turnInProgress: true,
+        userRequestedSwitch: true,
+        now: 1000,
+        currentGoal: "进行中的目标",
+        nextStep: "回合结束后继续",
+      });
+      assert.equal(deferred.action, "none");
+      assert.equal(deferred.source, "pending-rollover");
+      let session = getBotSession(db, "planner");
+      assert.equal(session?.pending_rollover, "1");
+      assert.equal(session?.part, 1);
+      assert.equal(steward.getState().pendingRollover, true);
+
+      // At the hard ceiling mid-turn it compacts now, still deferring switch.
+      const hard = await steward.decide({
+        contextTokens: 960,
+        turnInProgress: true,
+        userRequestedSwitch: true,
+        now: 2000,
+      });
+      assert.equal(hard.action, "compact");
+      assert.equal(hard.source, "hard-ceiling");
+      assert.equal(getBotSession(db, "planner")?.pending_rollover, "1");
+
+      // Still mid-turn without a fresh request: no switch either.
+      const midTurn = await steward.decide({
+        contextTokens: 900,
+        turnInProgress: true,
+        completed: true,
+        now: 2500,
+      });
+      assert.equal(midTurn.action, "compact");
+
+      // Turn boundary: the deferred rollover fires with a Handoff Pack.
+      const boundary = await steward.decide({
+        contextTokens: 900,
+        turnInProgress: false,
+        now: 3000,
+        currentGoal: "新段目标",
+        nextStep: "继续推进",
+      });
+      assert.equal(boundary.action, "switch");
+      assert.equal(boundary.source, "pending-rollover");
+      assert.ok(boundary.handoffPack);
+      assert.equal(boundary.handoffPack?.part, 1);
+
+      const applied = steward.applyDecision(boundary, { now: 3000 });
+      assert.equal(applied.persisted, true);
+      session = getBotSession(db, "planner");
+      assert.equal(session?.part, 2);
+      assert.equal(session?.pending_rollover, null);
+      assert.equal(steward.getState().pendingRollover, false);
+      assert.match(getPart(db, "planner", 1)?.handoff ?? "", /\[Handoff/);
+    } finally {
+      db.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("QA6: caps Handoff Pack size at the configured token budget", async () => {
+    const big = {
+      part: 3,
+      epoch: 5,
+      currentGoal: `当前目标 ${"x".repeat(2000)}`,
+      keyDecisions: Array.from({ length: 60 }, (_, i) => ({
+        text: `决定 ${i} ${"细节".repeat(30)}`,
+        eventId: 1000 + i,
+      })),
+      constraints: Array.from({ length: 30 }, (_, i) => `约束 ${i} ${"条件".repeat(20)}`),
+      openItems: Array.from({ length: 40 }, (_, i) => `未完成 ${i} ${"事项".repeat(20)}`),
+      nextStep: `下一步 ${"y".repeat(1500)}`,
+      runningAgents: Array.from({ length: 20 }, (_, i) => ({
+        execId: `exec-${i}`,
+        status: "运行中",
+        briefEvent: 2000 + i,
+      })),
+    };
+
+    const capped = buildHandoffPack(big);
+    assert.ok(estimateTokens(capped.text) <= 1500, `tokens=${estimateTokens(capped.text)}`);
+    assert.ok(capped.keyDecisions.length < 60);
+
+    const small = buildHandoffPack(big, { maxTokens: 200 });
+    assert.ok(estimateTokens(small.text) <= 200, `tokens=${estimateTokens(small.text)}`);
+
+    // Steward config cap applies to switch decision packs too.
+    const steward = new SessionSteward({
+      config: { usableTokens: 1000, cooldownMs: 60_000, handoffMaxTokens: 300 },
+    });
+    const decision = await steward.decide({ contextTokens: 900, completed: true, now: 1, ...big, openItems: [] });
+    assert.equal(decision.action, "switch");
+    assert.ok(decision.handoffPack);
+    assert.ok(estimateTokens(decision.handoffPack.text) <= 300);
   });
 });
 

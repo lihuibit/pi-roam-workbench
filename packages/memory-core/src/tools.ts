@@ -170,6 +170,7 @@ export function assertReadOnlySql(sql: string): string {
       throw new Error("SELECT INTO is rejected");
     }
   }
+  assertNoRawTableReferences(sql);
   return neutralizeSql(sql).trim().replace(/;+\s*$/g, "");
 }
 
@@ -178,6 +179,7 @@ export function memoryQuery(ctx: MemoryToolContext, input: MemoryQueryInput): Qu
   const bounded = `SELECT * FROM (${sql}\n) LIMIT ${QUERY_ROW_LIMIT + 1}`;
   const readDb = openReadOnlyDatabase(ctx.dbPath);
   try {
+    createScopedViews(readDb, ctx);
     const stmt = readDb.prepare(bounded);
     const rawRows = stmt.all() as Array<Record<string, unknown>>;
     const truncated = rawRows.length > QUERY_ROW_LIMIT;
@@ -187,6 +189,101 @@ export function memoryQuery(ctx: MemoryToolContext, input: MemoryQueryInput): Qu
   } finally {
     readDb.close();
   }
+}
+
+/**
+ * Scope isolation at the SQLite layer for memory_query (QA2): unqualified
+ * `events`/`episodes` on the read-only connection resolve to TEMP VIEWs
+ * filtered by this context's visibilityClause, so raw-table queries can
+ * never return another bot's or workspace's rows. TEMP VIEW creation is a
+ * temp-schema write, so query_only is briefly relaxed (the connection is
+ * opened read-only, so main.* stays unwritable regardless) and restored
+ * before the caller's statement runs. Visibility values are host-supplied
+ * context identifiers, inlined as escaped SQL literals because SQLite
+ * views cannot bind parameters.
+ */
+function createScopedViews(readDb: ReturnType<typeof openReadOnlyDatabase>, ctx: MemoryToolContext): void {
+  const vis = visibilityClause(ctx, undefined);
+  let index = 0;
+  const where = vis.sql.replaceAll("?", () => `'${(vis.params[index++] ?? "").replaceAll("'", "''")}'`);
+  readDb.exec("PRAGMA query_only = OFF");
+  try {
+    readDb.exec(`CREATE TEMP VIEW events AS SELECT * FROM main.events WHERE ${where}`);
+    readDb.exec(`CREATE TEMP VIEW episodes AS SELECT * FROM main.episodes WHERE ${where}`);
+  } finally {
+    readDb.exec("PRAGMA query_only = ON");
+  }
+}
+
+/**
+ * Reject references that would bypass the scoped TEMP VIEWs: schema-
+ * qualified names (main.events, "main"."events", [main].[events], …), the
+ * FTS shadow tables, the SQLite catalog, and the other raw base tables.
+ * Scanning preserves quoted-identifier contents but blanks out string
+ * literals and comments, so these words inside a literal do not trigger.
+ */
+function assertNoRawTableReferences(sql: string): void {
+  const scanned = sqlForGuardScan(sql);
+  if (/\b(?:main|temp)\s*\./i.test(scanned)) {
+    throw new Error(
+      "Schema-qualified table references (main.…/temp.…) are rejected; query the scoped events/episodes views directly",
+    );
+  }
+  if (/\bsqlite_\w*/i.test(scanned)) {
+    throw new Error("SQLite catalog tables are rejected");
+  }
+  if (/\b(?:events_fts|episodes_fts)\w*/i.test(scanned)) {
+    throw new Error("FTS shadow tables are rejected; use memory_search for full-text search");
+  }
+  if (/\b(?:reflection_state|bot_sessions|parts|delegations)\b/i.test(scanned)) {
+    throw new Error("Raw base tables other than events/episodes are rejected in memory_query");
+  }
+}
+
+function sqlForGuardScan(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+    } else if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+    } else if (ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      i += 1;
+      while (i < sql.length && sql[i] !== close) {
+        out += sql[i];
+        i += 1;
+      }
+      i += 1;
+      out += " ";
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 function clampWindow(value: number | undefined, fallback: number, max: number): number {

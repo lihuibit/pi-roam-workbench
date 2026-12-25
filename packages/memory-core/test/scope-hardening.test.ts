@@ -177,4 +177,74 @@ describe("scope hardening (PR-2 QA)", () => {
       tmp.cleanup();
     }
   });
+
+  it("QA2: memory_query cannot bypass scope via raw tables, main.* qualification, FTS or catalog", () => {
+    const tmp = createTempMemory({ botId: "botA", workspaceId: "ws-a" });
+    const other = openMemory({ botId: "botB", workspaceId: "ws-b", root: tmp.root });
+    try {
+      const a1 = tmp.memory.append({ actor: "user", kind: "message", content: "alpha query secret" });
+      tmp.memory.append({
+        scope: "workspace",
+        actor: "user",
+        kind: "message",
+        content: "ws-a query secret",
+      });
+      tmp.memory.append({
+        scope: "global",
+        actor: "system",
+        kind: "message",
+        content: "shared global guidance",
+      });
+      const b1 = other.append({ actor: "user", kind: "message", content: "bravo query own" });
+      tmp.memory.createEpisode({
+        kind: "chat_segment",
+        title: "alpha episode secret",
+        summary: "alpha episode summary",
+        startEventId: a1.id,
+        endEventId: a1.id,
+      });
+      other.createEpisode({
+        kind: "chat_segment",
+        title: "bravo episode own",
+        summary: "bravo episode summary",
+        startEventId: b1.id,
+        endEventId: b1.id,
+      });
+
+      // Unqualified tables resolve to scoped views: own + global only.
+      const events = other.memory_query({ sql: "SELECT content FROM events ORDER BY id" });
+      const contents = events.rows.map((r) => String(r.content));
+      assert.deepEqual(contents, ["shared global guidance", "bravo query own"]);
+      const episodes = other.memory_query({ sql: "SELECT title FROM episodes ORDER BY id" });
+      assert.deepEqual(episodes.rows.map((r) => String(r.title)), ["bravo episode own"]);
+
+      // Schema-qualified, quoted, FTS, catalog, and other raw tables: rejected.
+      for (const sql of [
+        "SELECT * FROM main.events",
+        'SELECT * FROM "main"."events"',
+        "SELECT * FROM [main].[events]",
+        "SELECT * FROM main.episodes",
+        "SELECT * FROM events_fts",
+        "SELECT * FROM episodes_fts",
+        "SELECT * FROM sqlite_master",
+        "SELECT * FROM bot_sessions",
+        "SELECT * FROM parts",
+        "SELECT * FROM reflection_state",
+      ]) {
+        assert.throws(() => other.memory_query({ sql }), /rejected/i, sql);
+      }
+
+      // The owning bot still sees its own private + workspace + global rows,
+      // and none of botB's.
+      const own = tmp.memory.memory_query({ sql: "SELECT content FROM events ORDER BY id" });
+      const ownContents = own.rows.map((r) => String(r.content));
+      assert.ok(ownContents.includes("alpha query secret"));
+      assert.ok(ownContents.includes("ws-a query secret"));
+      assert.ok(ownContents.includes("shared global guidance"));
+      assert.equal(ownContents.includes("bravo query own"), false);
+    } finally {
+      other.close();
+      tmp.cleanup();
+    }
+  });
 });

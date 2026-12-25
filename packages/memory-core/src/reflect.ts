@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   createEpisode,
-  eventExists,
+  getEvent,
+  mapEpisode,
+  mapEvent,
   type EpisodeKind,
   type EpisodeRecord,
   type EventRecord,
-  type MemoryScope,
 } from "./events.ts";
 import {
   DEFAULT_COGNITION_TOKEN_BUDGET,
@@ -23,14 +24,18 @@ import {
  * Idle reflection engine (Memory RFC section 6).
  *
  * Reads only the incremental delta after the persisted reflection
- * watermark, passes the user-owned conventions text plus the current
- * cognition to an injected model caller, and commits a full cognition
- * rewrite through MemoryFiles (atomic rename, history capped at 5,
- * token budget enforced). Suspected conflicts are recorded as pending
- * checks; proposed episode summaries become L1 rows. The watermark only
- * advances after every write above has succeeded, and anchor validation
- * runs before any write, so a bad model response changes nothing.
+ * watermark, passes the user-owned conventions text (read-only) plus the
+ * current cognition to the injected model caller, and commits a full
+ * cognition rewrite through MemoryFiles (atomic rename, history capped
+ * at 5, token budget enforced). Suspected conflicts go only to
+ * pending_checks.json; proposed episode summaries become L1 rows marked
+ * source='reflection' so they never retrigger reflection, and the
+ * episode watermark only ever advances to episodes actually read.
+ * Anchor validation (existence + visibility to this bot) runs before any
+ * write, and a per-bot in-process lock serializes concurrent passes.
  */
+
+export const REFLECTION_EPISODE_SOURCE = "reflection";
 
 export interface ReflectionState {
   bot_id: string;
@@ -54,42 +59,27 @@ export interface ReflectionModelInput {
 
 export interface ReflectionPendingCheckInput {
   id?: string | undefined;
-  scope?: MemoryScope | string | undefined;
   conventionEventId?: number | null | undefined;
-  conventionExcerpt?: string | undefined;
-  excerpt?: string | undefined;
-  suspicion?: string | undefined;
-  reason?: string | undefined;
+  conventionExcerpt: string;
+  suspicion: string;
   evidenceEventIds?: number[] | undefined;
-  evidence?: number[] | undefined;
-  eventIds?: number[] | undefined;
   status?: string | undefined;
   createdAt?: string | undefined;
 }
 
 export interface ReflectionEpisodeInput {
   kind?: EpisodeKind | string | undefined;
-  title?: string | undefined;
-  summary?: string | undefined;
-  scope?: MemoryScope | string | undefined;
+  title: string;
+  summary: string;
   sessionId?: string | null | undefined;
   startEventId?: number | null | undefined;
   endEventId?: number | null | undefined;
-  start_event_id?: number | null | undefined;
-  end_event_id?: number | null | undefined;
 }
 
 export interface ReflectionModelOutput {
-  cognition?: string | undefined;
-  cognitionMarkdown?: string | undefined;
-  content?: string | undefined;
-  rewrittenCognition?: string | undefined;
+  cognition: string;
   pendingChecks?: ReflectionPendingCheckInput[] | undefined;
-  pending_checks?: ReflectionPendingCheckInput[] | undefined;
-  conflicts?: ReflectionPendingCheckInput[] | undefined;
-  uncertainties?: ReflectionPendingCheckInput[] | undefined;
   episodes?: ReflectionEpisodeInput[] | undefined;
-  newEpisodes?: ReflectionEpisodeInput[] | undefined;
 }
 
 export type ReflectionModelResult = string | ReflectionModelOutput;
@@ -98,44 +88,23 @@ export type ReflectionModelCaller = (
   input: ReflectionModelInput,
 ) => Promise<ReflectionModelResult> | ReflectionModelResult;
 
-/** Alias for ReflectionModelCaller. */
-export type ReflectModelCaller = ReflectionModelCaller;
-
-export interface ReflectionCallerObject {
-  reflect?: ReflectionModelCaller | undefined;
-  generate?: ReflectionModelCaller | undefined;
-  call?: ReflectionModelCaller | undefined;
-}
-
-export type ReflectionCallerValue = ReflectionModelCaller | ReflectionCallerObject;
-
 export interface RunReflectionOptions {
-  modelCaller?: ReflectionCallerValue | undefined;
-  reflectModel?: ReflectionCallerValue | undefined;
-  model?: ReflectionCallerValue | undefined;
+  modelCaller?: ReflectionModelCaller | undefined;
   maxEvents?: number | undefined;
-  maxEventsPerReflection?: number | undefined;
   maxEpisodes?: number | undefined;
   cognitionTokenBudget?: number | undefined;
-  maxTokens?: number | undefined;
   now?: (() => string) | string | undefined;
 }
-
-export type ReflectionOptions = RunReflectionOptions;
 
 export interface ReflectionEngineOptions {
   db: DatabaseSync;
   files: MemoryFiles;
   botId: string;
   workspaceId?: string | null | undefined;
-  modelCaller?: ReflectionCallerValue | undefined;
-  reflectModel?: ReflectionCallerValue | undefined;
-  model?: ReflectionCallerValue | undefined;
+  modelCaller?: ReflectionModelCaller | undefined;
   maxEvents?: number | undefined;
-  maxEventsPerReflection?: number | undefined;
   maxEpisodes?: number | undefined;
   cognitionTokenBudget?: number | undefined;
-  maxTokens?: number | undefined;
   now?: (() => string) | string | undefined;
 }
 
@@ -144,16 +113,12 @@ export interface ReflectionResult {
   reason: string;
   /** True when cognition.md was actually rewritten. */
   changed: boolean;
-  /** True when no cognition rewrite happened. */
-  skipped: boolean;
   modelCalled: boolean;
   eventsProcessed: number;
   episodesProcessed: number;
   fromEventId: number;
-  toEventId: number;
   lastEventId: number;
   fromEpisodeId: number;
-  toEpisodeId: number;
   lastEpisodeId: number;
   cognition: string;
   truncated: boolean;
@@ -163,40 +128,10 @@ export interface ReflectionResult {
   episodesCreated: EpisodeRecord[];
 }
 
-const DEFAULT_MAX_EVENTS = 500;
-const DEFAULT_MAX_EPISODES = 200;
-const SCOPES: ReadonlySet<string> = new Set(["global", "workspace", "bot"]);
-const EPISODE_KINDS: ReadonlySet<string> = new Set(["chat_segment", "agent_run"]);
-const PENDING_STATUSES: ReadonlySet<string> = new Set(["open", "confirmed", "dismissed"]);
-
-function requireBotId(botId: string): string {
-  if (typeof botId !== "string" || botId.trim().length === 0) {
-    throw new TypeError("botId must be a non-empty string");
-  }
-  return botId;
-}
-
-function resolvePositiveInt(
-  value: number | undefined,
-  fallback: number,
-  label: string,
-): number {
-  if (value == null) return fallback;
-  if (!Number.isFinite(value) || value < 1) {
-    throw new RangeError(`Invalid ${label}: ${value}`);
-  }
-  return Math.floor(value);
-}
-
-function mapReflectionState(row: Record<string, unknown>): ReflectionState {
-  const asNum = (v: unknown): number =>
-    typeof v === "bigint" ? Number(v) : Number(v ?? 0);
-  return {
-    bot_id: String(row.bot_id),
-    last_event_id: asNum(row.last_event_id),
-    last_episode_id: asNum(row.last_episode_id),
-    updated_at: typeof row.updated_at === "string" ? row.updated_at : "",
-  };
+export interface AdvanceReflectionWatermarkInput {
+  lastEventId?: number | undefined;
+  lastEpisodeId?: number | undefined;
+  updatedAt?: string | undefined;
 }
 
 /** Persisted reflection cursor for a bot (defaults to 0/0 when never run). */
@@ -205,17 +140,14 @@ export function getReflectionState(db: DatabaseSync, botId: string): ReflectionS
   const row = db.prepare("SELECT * FROM reflection_state WHERE bot_id = ?").get(botId) as
     | Record<string, unknown>
     | undefined;
-  if (!row) {
-    return { bot_id: botId, last_event_id: 0, last_episode_id: 0, updated_at: "" };
-  }
-  return mapReflectionState(row);
-}
-
-export interface AdvanceReflectionWatermarkInput {
-  lastEventId?: number | undefined;
-  lastEpisodeId?: number | undefined;
-  updatedAt?: string | undefined;
-  now?: string | undefined;
+  if (!row) return { bot_id: botId, last_event_id: 0, last_episode_id: 0, updated_at: "" };
+  const asNum = (v: unknown): number => (typeof v === "bigint" ? Number(v) : Number(v ?? 0));
+  return {
+    bot_id: String(row.bot_id),
+    last_event_id: asNum(row.last_event_id),
+    last_episode_id: asNum(row.last_episode_id),
+    updated_at: typeof row.updated_at === "string" ? row.updated_at : "",
+  };
 }
 
 /** Persist the reflection watermark; omitted ids keep their previous value. */
@@ -226,16 +158,14 @@ export function advanceReflectionWatermark(
 ): ReflectionState {
   requireBotId(botId);
   const current = getReflectionState(db, botId);
-  const lastEventId = input.lastEventId == null ? current.last_event_id : input.lastEventId;
-  const lastEpisodeId =
-    input.lastEpisodeId == null ? current.last_episode_id : input.lastEpisodeId;
+  const lastEventId = Math.floor(input.lastEventId ?? current.last_event_id);
+  const lastEpisodeId = Math.floor(input.lastEpisodeId ?? current.last_episode_id);
   if (!Number.isFinite(lastEventId) || lastEventId < 0) {
     throw new RangeError(`Invalid lastEventId: ${lastEventId}`);
   }
   if (!Number.isFinite(lastEpisodeId) || lastEpisodeId < 0) {
     throw new RangeError(`Invalid lastEpisodeId: ${lastEpisodeId}`);
   }
-  const updatedAt = input.updatedAt ?? input.now ?? new Date().toISOString();
   db.prepare(
     `INSERT INTO reflection_state (bot_id, last_event_id, last_episode_id, updated_at)
      VALUES (?, ?, ?, ?)
@@ -243,71 +173,42 @@ export function advanceReflectionWatermark(
        last_event_id = excluded.last_event_id,
        last_episode_id = excluded.last_episode_id,
        updated_at = excluded.updated_at`,
-  ).run(botId, Math.floor(lastEventId), Math.floor(lastEpisodeId), updatedAt);
+  ).run(botId, lastEventId, lastEpisodeId, input.updatedAt ?? new Date().toISOString());
   return getReflectionState(db, botId);
 }
 
-/** Alias for advanceReflectionWatermark. */
-export const setReflectionState = advanceReflectionWatermark;
-
-function visibleSql(botId: string, workspaceId: string | null): { sql: string; params: string[] } {
-  const parts = ["scope = 'global'"];
-  const params: string[] = [];
-  if (workspaceId) {
-    parts.push("(scope = 'workspace' AND workspace_id = ?)");
-    params.push(workspaceId);
+function requireBotId(botId: string): string {
+  if (typeof botId !== "string" || botId.trim().length === 0) {
+    throw new TypeError("botId must be a non-empty string");
   }
-  parts.push("(scope = 'bot' AND bot_id = ?)");
-  params.push(botId);
-  return { sql: `(${parts.join(" OR ")})`, params };
+  return botId;
 }
 
-function resolveCaller(value: ReflectionCallerValue | undefined): ReflectionModelCaller | undefined {
-  if (value == null) return undefined;
-  if (typeof value === "function") return value;
-  const method = value.reflect ?? value.generate ?? value.call;
-  if (typeof method === "function") {
-    return (input) => Reflect.apply(method, value, [input]) as Promise<ReflectionModelResult>;
+function resolvePositiveInt(value: number | undefined, fallback: number, label: string): number {
+  if (value == null) return fallback;
+  if (!Number.isFinite(value) || value < 1) throw new RangeError(`Invalid ${label}: ${value}`);
+  return Math.floor(value);
+}
+
+// Per-bot in-process mutex: concurrent reflect() calls for the same bot
+// run one at a time, so cognition.md and the watermark cannot race.
+const reflectionLocks = new Map<string, Promise<void>>();
+
+async function withReflectionLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = reflectionLocks.get(key) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => gate);
+  reflectionLocks.set(key, chained);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (reflectionLocks.get(key) === chained) reflectionLocks.delete(key);
   }
-  return undefined;
-}
-
-function cognitionTextFromOutput(result: ReflectionModelResult): string {
-  if (typeof result === "string") return result;
-  return result.cognition ?? result.cognitionMarkdown ?? result.content ?? result.rewrittenCognition ?? "";
-}
-
-function pendingInputsFromOutput(result: ReflectionModelResult): ReflectionPendingCheckInput[] {
-  if (typeof result === "string") return [];
-  return result.pendingChecks ?? result.pending_checks ?? result.conflicts ?? result.uncertainties ?? [];
-}
-
-function episodeInputsFromOutput(result: ReflectionModelResult): ReflectionEpisodeInput[] {
-  if (typeof result === "string") return [];
-  return result.episodes ?? result.newEpisodes ?? [];
-}
-
-function relevantEvidenceIds(
-  db: DatabaseSync,
-  candidates: Array<number | undefined>,
-): number[] {
-  const out: number[] = [];
-  const seen = new Set<number>();
-  for (const candidate of candidates) {
-    if (candidate == null || !Number.isFinite(candidate)) continue;
-    const id = Math.floor(candidate);
-    if (id <= 0 || seen.has(id) || !eventExists(db, id)) continue;
-    seen.add(id);
-    out.push(id);
-  }
-  return out;
-}
-
-function firstAnchorIn(text: string): number | null {
-  const match = text.match(/\[#e(\d+)\]/);
-  if (!match?.[1]) return null;
-  const id = Number(match[1]);
-  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 export class ReflectionEngine {
@@ -324,80 +225,90 @@ export class ReflectionEngine {
     this.workspaceId = options.workspaceId ?? null;
     this.defaults = {
       ...(options.modelCaller ? { modelCaller: options.modelCaller } : {}),
-      ...(options.reflectModel ? { reflectModel: options.reflectModel } : {}),
-      ...(options.model ? { model: options.model } : {}),
       ...(options.maxEvents != null ? { maxEvents: options.maxEvents } : {}),
-      ...(options.maxEventsPerReflection != null
-        ? { maxEventsPerReflection: options.maxEventsPerReflection }
-        : {}),
       ...(options.maxEpisodes != null ? { maxEpisodes: options.maxEpisodes } : {}),
       ...(options.cognitionTokenBudget != null
         ? { cognitionTokenBudget: options.cognitionTokenBudget }
         : {}),
-      ...(options.maxTokens != null ? { maxTokens: options.maxTokens } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
     };
   }
 
+  /** Run one reflection pass, serialized per bot (see withReflectionLock). */
   async reflect(options: RunReflectionOptions = {}): Promise<ReflectionResult> {
-    const merged: RunReflectionOptions = { ...this.defaults, ...options };
-    const budgetSource = merged.cognitionTokenBudget ?? merged.maxTokens;
-    const budget =
-      budgetSource == null ? undefined : resolvePositiveInt(budgetSource, 1, "cognitionTokenBudget");
-    const maxEvents = resolvePositiveInt(
-      merged.maxEventsPerReflection ?? merged.maxEvents,
-      DEFAULT_MAX_EVENTS,
-      "maxEventsPerReflection",
+    return withReflectionLock(this.botId, () => this.runOnce(options));
+  }
+
+  private visibleEvent(id: number): EventRecord | undefined {
+    const event = getEvent(this.db, id);
+    if (!event) return undefined;
+    if (event.scope === "global") return event;
+    if (event.scope === "workspace") {
+      return this.workspaceId != null && event.workspace_id === this.workspaceId ? event : undefined;
+    }
+    return event.bot_id === this.botId ? event : undefined;
+  }
+
+  private async runOnce(options: RunReflectionOptions): Promise<ReflectionResult> {
+    const modelCaller = options.modelCaller ?? this.defaults.modelCaller;
+    const budget = resolvePositiveInt(
+      options.cognitionTokenBudget ?? this.defaults.cognitionTokenBudget,
+      DEFAULT_COGNITION_TOKEN_BUDGET,
+      "cognitionTokenBudget",
     );
-    const maxEpisodes = resolvePositiveInt(merged.maxEpisodes, DEFAULT_MAX_EPISODES, "maxEpisodes");
-    const nowIso = (): string => {
-      if (typeof merged.now === "function") return merged.now();
-      if (typeof merged.now === "string") return merged.now;
-      return new Date().toISOString();
-    };
+    const maxEvents = resolvePositiveInt(
+      options.maxEvents ?? this.defaults.maxEvents,
+      500,
+      "maxEvents",
+    );
+    const maxEpisodes = resolvePositiveInt(
+      options.maxEpisodes ?? this.defaults.maxEpisodes,
+      200,
+      "maxEpisodes",
+    );
+    const nowOption = options.now ?? this.defaults.now;
+    const nowIso = (): string =>
+      typeof nowOption === "function"
+        ? nowOption()
+        : typeof nowOption === "string"
+          ? nowOption
+          : new Date().toISOString();
 
     const state = getReflectionState(this.db, this.botId);
     const currentCognition = this.files.readCognition();
-    const vis = visibleSql(this.botId, this.workspaceId);
+    const visParts = ["scope = 'global'"];
+    const visParams: string[] = [];
+    if (this.workspaceId) {
+      visParts.push("(scope = 'workspace' AND workspace_id = ?)");
+      visParams.push(this.workspaceId);
+    }
+    visParts.push("(scope = 'bot' AND bot_id = ?)");
+    visParams.push(this.botId);
+    const visSql = `(${visParts.join(" OR ")})`;
 
-    const eventRows = this.db
-      .prepare(
-        `SELECT * FROM events WHERE id > ? AND ${vis.sql} ORDER BY id ASC LIMIT ?`,
-      )
-      .all(state.last_event_id, ...vis.params, maxEvents) as Array<Record<string, unknown>>;
-    const deltaEvents: EventRecord[] = eventRows.map((row) => ({
-      id: Number(row.id),
-      ts: String(row.ts),
-      scope: row.scope as MemoryScope,
-      workspace_id: typeof row.workspace_id === "string" ? row.workspace_id : null,
-      bot_id: typeof row.bot_id === "string" ? row.bot_id : null,
-      session_id: typeof row.session_id === "string" ? row.session_id : null,
-      actor: row.actor as EventRecord["actor"],
-      kind: String(row.kind),
-      content: String(row.content),
-      meta_json: String(row.meta_json ?? "{}"),
-    }));
+    const deltaEvents = (
+      this.db
+        .prepare(`SELECT * FROM events WHERE id > ? AND ${visSql} ORDER BY id ASC LIMIT ?`)
+        .all(state.last_event_id, ...visParams, maxEvents) as Array<Record<string, unknown>>
+    ).map(mapEvent);
 
-    const episodeRows = this.db
-      .prepare(
-        `SELECT * FROM episodes WHERE id > ? AND ${vis.sql} ORDER BY id ASC LIMIT ?`,
-      )
-      .all(state.last_episode_id, ...vis.params, maxEpisodes) as Array<Record<string, unknown>>;
-    const deltaEpisodes: EpisodeRecord[] = episodeRows.map((row) => ({
-      id: Number(row.id),
-      scope: row.scope as MemoryScope,
-      workspace_id: typeof row.workspace_id === "string" ? row.workspace_id : null,
-      bot_id: typeof row.bot_id === "string" ? row.bot_id : null,
-      session_id: typeof row.session_id === "string" ? row.session_id : null,
-      kind: row.kind as EpisodeKind,
-      title: String(row.title),
-      summary: String(row.summary),
-      start_event_id: Number(row.start_event_id),
-      end_event_id: Number(row.end_event_id),
-      ts: String(row.ts),
-    }));
+    // Reflection-generated episodes are excluded from future deltas via
+    // their source marker; the watermark below only advances to the last
+    // episode actually read here, so a truncated read (LIMIT) can never
+    // skip unread episodes between the watermark and a newly inserted one.
+    const deltaEpisodes = (
+      this.db
+        .prepare(
+          `SELECT * FROM episodes
+           WHERE id > ? AND ${visSql} AND (source IS NULL OR source <> ?)
+           ORDER BY id ASC LIMIT ?`,
+        )
+        .all(state.last_episode_id, ...visParams, REFLECTION_EPISODE_SOURCE, maxEpisodes) as Array<
+        Record<string, unknown>
+      >
+    ).map(mapEpisode);
 
-    const baseResult = {
+    const base = {
       eventsProcessed: deltaEvents.length,
       episodesProcessed: deltaEpisodes.length,
       fromEventId: state.last_event_id,
@@ -406,15 +317,12 @@ export class ReflectionEngine {
 
     if (deltaEvents.length === 0 && deltaEpisodes.length === 0) {
       return {
-        ...baseResult,
+        ...base,
         status: "noop",
         reason: "No new events or episodes since the reflection watermark",
         changed: false,
-        skipped: true,
         modelCalled: false,
-        toEventId: state.last_event_id,
         lastEventId: state.last_event_id,
-        toEpisodeId: state.last_episode_id,
         lastEpisodeId: state.last_episode_id,
         cognition: currentCognition,
         truncated: false,
@@ -425,37 +333,38 @@ export class ReflectionEngine {
       };
     }
 
-    const caller = resolveCaller(merged.modelCaller ?? merged.reflectModel ?? merged.model);
-    if (!caller) {
+    if (!modelCaller) {
       throw new TypeError(
         "Reflection requires an injected model caller (modelCaller); memory-core ships no model SDK",
       );
     }
 
-    // Read-only inputs for the model. The conventions text is context only;
-    // nothing in this module writes that file.
-    const conventionsText = this.files.readConventions();
-    const raw = await caller({
+    const raw = await modelCaller({
       botId: this.botId,
       workspaceId: this.workspaceId,
-      conventions: conventionsText,
+      conventions: this.files.readConventions(),
       currentCognition,
       events: deltaEvents,
       episodes: deltaEpisodes,
       lastEventId: state.last_event_id,
       lastEpisodeId: state.last_episode_id,
-      cognitionTokenBudget: budget ?? DEFAULT_COGNITION_TOKEN_BUDGET,
+      cognitionTokenBudget: budget,
     });
 
-    const cognitionRaw = cognitionTextFromOutput(raw);
-    if (cognitionRaw.trim().length === 0) {
+    const cognitionRaw = typeof raw === "string" ? raw : raw.cognition;
+    if (typeof cognitionRaw !== "string" || cognitionRaw.trim().length === 0) {
       throw new Error("Reflection model returned empty cognition; refusing to commit");
     }
-    const budgeted =
-      budget == null
-        ? truncateToBudget(cognitionRaw)
-        : truncateToBudget(cognitionRaw, budget);
-    const anchorValidation = validateAnchors(this.db, budgeted.content);
+    if (cognitionRaw.trimStart().startsWith("{")) {
+      throw new Error(
+        "Reflection model returned a JSON payload instead of Markdown cognition; refusing to commit",
+      );
+    }
+    const budgeted = truncateToBudget(cognitionRaw, budget);
+    const anchorValidation = validateAnchors(this.db, budgeted.content, {
+      botId: this.botId,
+      ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+    });
     if (anchorValidation.dangling.length > 0) {
       throw new Error(
         `Reflection produced dangling anchors: ${anchorValidation.dangling
@@ -464,18 +373,13 @@ export class ReflectionEngine {
       );
     }
 
-    const pending = this.preparePendingChecks(
-      pendingInputsFromOutput(raw),
-      nowIso(),
-    );
-    const episodeSpecs = this.prepareEpisodeSpecs(
-      episodeInputsFromOutput(raw),
-      deltaEvents,
-    );
+    const pending = this.preparePendingChecks(typeof raw === "string" ? [] : (raw.pendingChecks ?? []), nowIso());
+    const episodeSpecs = this.prepareEpisodeSpecs(typeof raw === "string" ? [] : (raw.episodes ?? []), deltaEvents);
 
     // Commit phase: episodes, then pending checks, then the cognition
     // rewrite, and only then the watermark. Any earlier failure leaves
-    // the watermark untouched so the delta is reflected again.
+    // the watermark untouched so the delta is reflected again (episode
+    // and pending dedupe make that retry safe).
     const episodesCreated: EpisodeRecord[] = [];
     for (const spec of episodeSpecs) {
       episodesCreated.push(createEpisode(this.db, spec));
@@ -484,44 +388,31 @@ export class ReflectionEngine {
 
     let rewrite: CognitionRewriteResult | null = null;
     if (budgeted.content !== currentCognition) {
-      rewrite =
-        budget == null
-          ? this.files.rewriteCognition(budgeted.content)
-          : this.files.rewriteCognition(budgeted.content, budget);
+      rewrite = this.files.rewriteCognition(budgeted.content, budget);
     }
 
-    const stamp = nowIso();
-    // Episodes created by this very reflection summarize the processed
-    // delta, so the episode watermark must move past them too — otherwise
-    // the next idle pass would reflect on its own output forever.
-    let toEpisodeId =
-      deltaEpisodes.length > 0
-        ? (deltaEpisodes[deltaEpisodes.length - 1]?.id ?? state.last_episode_id)
-        : state.last_episode_id;
-    for (const episode of episodesCreated) {
-      if (episode.id > toEpisodeId) toEpisodeId = episode.id;
-    }
     const advanced = advanceReflectionWatermark(this.db, this.botId, {
       lastEventId:
-        deltaEvents.length > 0 ? (deltaEvents[deltaEvents.length - 1]?.id ?? state.last_event_id) : state.last_event_id,
-      lastEpisodeId: toEpisodeId,
-      updatedAt: stamp,
+        deltaEvents.length > 0
+          ? (deltaEvents[deltaEvents.length - 1]?.id ?? state.last_event_id)
+          : state.last_event_id,
+      lastEpisodeId:
+        deltaEpisodes.length > 0
+          ? (deltaEpisodes[deltaEpisodes.length - 1]?.id ?? state.last_episode_id)
+          : state.last_episode_id,
+      updatedAt: nowIso(),
     });
 
-    const changed = rewrite != null;
-    const updatedSomething = changed || addedPending.length > 0 || episodesCreated.length > 0;
+    const updatedSomething = rewrite != null || addedPending.length > 0 || episodesCreated.length > 0;
     return {
-      ...baseResult,
+      ...base,
       status: updatedSomething ? "updated" : "noop",
-      reason: changed
+      reason: rewrite
         ? "Rewrote cognition.md from the incremental delta"
         : "Model returned the current cognition unchanged",
-      changed,
-      skipped: !changed,
+      changed: rewrite != null,
       modelCalled: true,
-      toEventId: advanced.last_event_id,
       lastEventId: advanced.last_event_id,
-      toEpisodeId: advanced.last_episode_id,
       lastEpisodeId: advanced.last_episode_id,
       cognition: rewrite?.content ?? budgeted.content,
       truncated: budgeted.truncated,
@@ -532,36 +423,29 @@ export class ReflectionEngine {
     };
   }
 
-  /** Alias for reflect(), for callers that prefer run() wording. */
-  async run(options: RunReflectionOptions = {}): Promise<ReflectionResult> {
-    return this.reflect(options);
-  }
-
-  private preparePendingChecks(
-    inputs: ReflectionPendingCheckInput[],
-    stamp: string,
-  ): PendingCheck[] {
+  private preparePendingChecks(inputs: ReflectionPendingCheckInput[], stamp: string): PendingCheck[] {
     const existing = this.files.readPendingChecks();
     const usedIds = new Set(existing.map((check) => check.id));
     const prepared: PendingCheck[] = [];
     for (const item of inputs) {
-      const excerpt = (item.conventionExcerpt ?? item.excerpt ?? "").trim();
-      const suspicion = (item.suspicion ?? item.reason ?? "").trim();
+      const excerpt = (item.conventionExcerpt ?? "").trim();
+      const suspicion = (item.suspicion ?? "").trim();
       if (excerpt.length === 0 || suspicion.length === 0) continue;
-      const evidenceCandidates = [
-        ...(item.evidenceEventIds ?? []),
-        ...(item.evidence ?? []),
-        ...(item.eventIds ?? []),
-      ];
-      const evidenceEventIds = relevantEvidenceIds(this.db, evidenceCandidates);
-      const rawConventionId = item.conventionEventId ?? firstAnchorIn(excerpt);
-      const conventionEventId =
-        rawConventionId != null &&
-        Number.isFinite(rawConventionId) &&
-        rawConventionId > 0 &&
-        eventExists(this.db, Math.floor(rawConventionId))
-          ? Math.floor(rawConventionId)
-          : null;
+      // Evidence must exist and be visible to this bot.
+      const evidenceEventIds: number[] = [];
+      const seenEvidence = new Set<number>();
+      for (const candidate of item.evidenceEventIds ?? []) {
+        if (!Number.isFinite(candidate)) continue;
+        const id = Math.floor(candidate);
+        if (id <= 0 || seenEvidence.has(id) || !this.visibleEvent(id)) continue;
+        seenEvidence.add(id);
+        evidenceEventIds.push(id);
+      }
+      let conventionEventId: number | null = null;
+      if (item.conventionEventId != null && Number.isFinite(item.conventionEventId)) {
+        const id = Math.floor(item.conventionEventId);
+        if (id > 0 && this.visibleEvent(id)) conventionEventId = id;
+      }
       let id = (item.id ?? "").trim();
       if (id.length === 0 || usedIds.has(id)) {
         do {
@@ -569,15 +453,13 @@ export class ReflectionEngine {
         } while (usedIds.has(id));
       }
       usedIds.add(id);
-      const scope: MemoryScope =
-        item.scope != null && SCOPES.has(item.scope) ? (item.scope as MemoryScope) : "bot";
       const status: PendingCheckStatus =
-        item.status != null && PENDING_STATUSES.has(item.status)
-          ? (item.status as PendingCheckStatus)
-          : "open";
+        item.status === "confirmed" || item.status === "dismissed" ? item.status : "open";
       prepared.push({
         id,
-        scope,
+        // Scope is clamped to this bot (QA3): model-supplied scopes are
+        // never trusted, so a check can never become globally visible.
+        scope: "bot",
         conventionEventId,
         conventionExcerpt: excerpt,
         suspicion,
@@ -602,49 +484,47 @@ export class ReflectionEngine {
       if (title.length === 0 || summary.length === 0) {
         throw new Error("Reflection episode requires a non-empty title and summary");
       }
-      const startEventId = item.startEventId ?? item.start_event_id ?? defaultStart;
-      const endEventId = item.endEventId ?? item.end_event_id ?? defaultEnd;
+      const startEventId = item.startEventId ?? defaultStart;
+      const endEventId = item.endEventId ?? defaultEnd;
       if (
         startEventId == null ||
         endEventId == null ||
         !Number.isFinite(startEventId) ||
         !Number.isFinite(endEventId) ||
         startEventId > endEventId ||
-        !eventExists(this.db, Math.floor(startEventId)) ||
-        !eventExists(this.db, Math.floor(endEventId))
+        !this.visibleEvent(Math.floor(startEventId)) ||
+        !this.visibleEvent(Math.floor(endEventId))
       ) {
         throw new Error(
           `Reflection episode "${title}" has an invalid event range (${String(startEventId)}-${String(endEventId)})`,
         );
       }
       const kind: EpisodeKind =
-        item.kind != null && EPISODE_KINDS.has(item.kind) ? (item.kind as EpisodeKind) : "chat_segment";
-      const scope: MemoryScope =
-        item.scope != null && SCOPES.has(item.scope) ? (item.scope as MemoryScope) : "bot";
+        item.kind === "agent_run" || item.kind === "chat_segment" ? item.kind : "chat_segment";
       const start = Math.floor(startEventId);
       const end = Math.floor(endEventId);
-      const episodeWorkspaceId = scope === "global" ? null : this.workspaceId;
-      const episodeBotId = scope === "global" ? null : this.botId;
       const duplicate = this.db
         .prepare(
           `SELECT id FROM episodes
-           WHERE scope = ? AND workspace_id IS ? AND bot_id IS ?
+           WHERE scope = 'bot' AND workspace_id IS ? AND bot_id = ?
              AND kind = ? AND title = ? AND summary = ?
              AND start_event_id = ? AND end_event_id = ?
            LIMIT 1`,
         )
-        .get(scope, episodeWorkspaceId, episodeBotId, kind, title, summary, start, end);
+        .get(this.workspaceId, this.botId, kind, title, summary, start, end);
       if (duplicate) continue;
       specs.push({
-        scope,
-        workspaceId: episodeWorkspaceId,
-        botId: episodeBotId,
+        // Scope is clamped to this bot (QA3), never model-elevated.
+        scope: "bot",
+        workspaceId: this.workspaceId,
+        botId: this.botId,
         sessionId: item.sessionId ?? null,
         kind,
         title,
         summary,
         startEventId: start,
         endEventId: end,
+        source: REFLECTION_EPISODE_SOURCE,
       });
     }
     return specs;
@@ -658,9 +538,3 @@ export async function runReflection(
 ): Promise<ReflectionResult> {
   return new ReflectionEngine(deps).reflect(options);
 }
-
-/** Alias for runReflection. */
-export const reflectNow = runReflection;
-
-/** Alias for runReflection. */
-export const reflect = runReflection;

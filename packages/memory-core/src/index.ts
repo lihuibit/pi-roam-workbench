@@ -24,7 +24,7 @@ import {
 import {
   ReflectionEngine,
   getReflectionState,
-  type ReflectionCallerValue,
+  type ReflectionModelCaller,
   type ReflectionResult,
   type ReflectionState,
   type RunReflectionOptions,
@@ -77,13 +77,14 @@ export { redactSecrets } from "./events.ts";
 export {
   defaultBotDataDir,
   defaultWorkbenchRoot,
+  estimateTokens,
   extractAnchors,
   truncateToBudget,
   validateAnchors,
   DEFAULT_COGNITION_TOKEN_BUDGET,
   MAX_COGNITION_HISTORY,
 } from "./files.ts";
-export type { AnchorValidation, CognitionRewriteResult } from "./files.ts";
+export type { AnchorValidation, AnchorVisibility, CognitionRewriteResult } from "./files.ts";
 export type { PendingCheck, PendingChecksFile, PendingCheckStatus } from "./files.ts";
 export type { RenderedContext } from "./render.ts";
 export {
@@ -97,32 +98,25 @@ export {
 export {
   ReflectionEngine,
   runReflection,
-  reflectNow,
-  reflect,
   getReflectionState,
   advanceReflectionWatermark,
-  setReflectionState,
+  REFLECTION_EPISODE_SOURCE,
 } from "./reflect.ts";
 export type {
   AdvanceReflectionWatermarkInput,
-  ReflectionCallerObject,
-  ReflectionCallerValue,
   ReflectionEngineOptions,
   ReflectionEpisodeInput,
   ReflectionModelCaller,
   ReflectionModelInput,
   ReflectionModelOutput,
   ReflectionModelResult,
-  ReflectionOptions,
   ReflectionPendingCheckInput,
   ReflectionResult,
   ReflectionState,
-  ReflectModelCaller,
   RunReflectionOptions,
 } from "./reflect.ts";
 export {
   SessionSteward,
-  createSessionSteward,
   decideSteward,
   buildHandoffPack,
   formatHandoffPack,
@@ -145,9 +139,7 @@ export type {
   StewardAction,
   StewardCompactionGuidance,
   StewardConfig,
-  StewardContext,
   StewardDecision,
-  StewardDecisionInput,
   StewardDecisionSource,
   StewardInput,
   StewardModelAction,
@@ -176,7 +168,6 @@ export {
   listParts,
   advancePart,
   incrementBotSessionEpoch,
-  bumpBotSessionEpoch,
   recordCompaction,
   setBotSessionState,
   setPendingRollover,
@@ -218,7 +209,11 @@ export class Memory {
     this.db = openDatabase(this.dbPath);
     this.files = new MemoryFiles({
       dataDir: this.dataDir,
-      anchorValidator: (text) => validateAnchors(this.db, text),
+      anchorValidator: (text) =>
+        validateAnchors(this.db, text, {
+          botId: this.botId,
+          ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+        }),
     });
     this.renderer = new ContextRenderer({
       files: this.files,
@@ -260,6 +255,7 @@ export class Memory {
       startEventId: input.startEventId,
       endEventId: input.endEventId,
       ...(input.ts ? { ts: input.ts } : {}),
+      ...(input.source !== undefined ? { source: input.source } : {}),
     });
   }
 
@@ -298,7 +294,10 @@ export class Memory {
   }
 
   validateCognitionAnchors(text = this.readCognition()): AnchorValidation {
-    return validateAnchors(this.db, text);
+    return validateAnchors(this.db, text, {
+      botId: this.botId,
+      ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
+    });
   }
 
   readPendingChecks(): PendingCheck[] {
@@ -312,39 +311,20 @@ export class Memory {
   /**
    * Run one idle reflection pass over events/episodes newer than the
    * persisted watermark. The model caller is injected; memory-core ships
-   * no model SDK. Accepts reflect(modelCaller, options?) or
-   * reflect({ modelCaller, ...options }).
+   * no model SDK.
    */
   async reflect(
-    modelCaller?: ReflectionCallerValue,
+    modelCaller?: ReflectionModelCaller,
     options: RunReflectionOptions = {},
   ): Promise<ReflectionResult> {
-    let caller: ReflectionCallerValue | undefined = modelCaller;
-    let merged = options;
-    if (
-      caller != null &&
-      typeof caller === "object" &&
-      ("modelCaller" in caller || "reflectModel" in caller || "model" in caller)
-    ) {
-      merged = { ...(caller as RunReflectionOptions), ...options };
-      caller = undefined;
-    }
     const engine = new ReflectionEngine({
       db: this.db,
       files: this.files,
       botId: this.botId,
       ...(this.workspaceId ? { workspaceId: this.workspaceId } : {}),
-      ...(caller ? { modelCaller: caller } : {}),
+      ...(modelCaller ? { modelCaller } : {}),
     });
-    return engine.reflect(merged);
-  }
-
-  /** Alias for reflect(). */
-  async runReflection(
-    modelCaller?: ReflectionCallerValue,
-    options: RunReflectionOptions = {},
-  ): Promise<ReflectionResult> {
-    return this.reflect(modelCaller, options);
+    return engine.reflect(options);
   }
 
   ensureBotSession(

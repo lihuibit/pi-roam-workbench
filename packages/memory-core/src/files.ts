@@ -10,7 +10,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { eventExists, type MemoryScope } from "./events.ts";
+import { getEvent, type MemoryScope } from "./events.ts";
 
 export const DEFAULT_COGNITION_TOKEN_BUDGET = 1500;
 export const MAX_COGNITION_HISTORY = 5;
@@ -133,13 +133,54 @@ export function extractAnchors(text: string): number[] {
   return ids;
 }
 
-export function validateAnchors(db: DatabaseSync, text: string): AnchorValidation {
+/** Visibility context for anchor checks: which bot/workspace may cite an event. */
+export interface AnchorVisibility {
+  botId?: string | undefined;
+  workspaceId?: string | undefined;
+}
+
+function eventVisibleTo(
+  event: { scope: MemoryScope; workspace_id: string | null; bot_id: string | null },
+  visibility: AnchorVisibility,
+): boolean {
+  if (event.scope === "global") return true;
+  if (event.scope === "workspace") {
+    return (
+      visibility.workspaceId != null &&
+      visibility.workspaceId.length > 0 &&
+      event.workspace_id === visibility.workspaceId
+    );
+  }
+  return (
+    visibility.botId != null &&
+    visibility.botId.length > 0 &&
+    event.bot_id === visibility.botId
+  );
+}
+
+/**
+ * Validate [#e<id>] anchors. Without a visibility context this is a plain
+ * existence check (legacy behavior). With one, an anchor to an event the
+ * context cannot see — e.g. another bot's private event — counts as
+ * dangling, so a bot cannot cite rows outside its scope.
+ */
+export function validateAnchors(
+  db: DatabaseSync,
+  text: string,
+  visibility?: AnchorVisibility,
+): AnchorValidation {
   const anchors = extractAnchors(text);
   const valid: number[] = [];
   const dangling: number[] = [];
   for (const id of anchors) {
-    if (eventExists(db, id)) valid.push(id);
-    else dangling.push(id);
+    const event = getEvent(db, id);
+    if (!event) {
+      dangling.push(id);
+    } else if (visibility && !eventVisibleTo(event, visibility)) {
+      dangling.push(id);
+    } else {
+      valid.push(id);
+    }
   }
   return { anchors, valid, dangling };
 }

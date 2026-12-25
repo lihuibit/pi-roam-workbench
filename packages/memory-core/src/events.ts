@@ -29,6 +29,8 @@ export interface EpisodeRecord {
   start_event_id: number;
   end_event_id: number;
   ts: string;
+  /** Origin marker, e.g. 'reflection' for episodes written by idle reflection. */
+  source: string | null;
 }
 
 export interface AppendEventInput {
@@ -54,6 +56,7 @@ export interface CreateEpisodeInput {
   startEventId: number;
   endEventId: number;
   ts?: string;
+  source?: string | null;
 }
 
 export interface ListEpisodesInput {
@@ -142,6 +145,7 @@ export function mapEpisode(row: Record<string, unknown>): EpisodeRecord {
     start_event_id: asNumber(row.start_event_id),
     end_event_id: asNumber(row.end_event_id),
     ts: String(row.ts),
+    source: asString(row.source),
   };
 }
 
@@ -190,8 +194,8 @@ export function createEpisode(db: DatabaseSync, input: CreateEpisodeInput): Epis
     .prepare(
       `INSERT INTO episodes (
          scope, workspace_id, bot_id, session_id, kind, title, summary,
-         start_event_id, end_event_id, ts
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         start_event_id, end_event_id, ts, source
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       scope,
@@ -204,6 +208,7 @@ export function createEpisode(db: DatabaseSync, input: CreateEpisodeInput): Epis
       input.startEventId,
       input.endEventId,
       ts,
+      input.source ?? null,
     );
   const id = Number(result.lastInsertRowid);
   const row = db.prepare("SELECT * FROM episodes WHERE id = ?").get(id) as Record<string, unknown>;

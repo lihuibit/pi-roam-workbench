@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS episodes (
   summary         TEXT    NOT NULL,
   start_event_id  INTEGER NOT NULL REFERENCES events (id),
   end_event_id    INTEGER NOT NULL REFERENCES events (id),
-  ts              TEXT    NOT NULL
+  ts              TEXT    NOT NULL,
+  source          TEXT
 );
 CREATE INDEX IF NOT EXISTS episodes_recent ON episodes (scope, workspace_id, bot_id, ts);
 
@@ -97,11 +98,28 @@ export function applyPragmas(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout = 5000");
 }
 
+/**
+ * PR-2 QA: episodes.source marks rows written by idle reflection
+ * ('reflection') so reflection can exclude its own output from future
+ * deltas without advancing the episode watermark past unread episodes.
+ * Existing PR-1 databases gain the column via ALTER; fresh ones already
+ * have it from SCHEMA_SQL.
+ */
+function migrateEpisodesSourceColumn(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(episodes)").all() as Array<{
+    name: string;
+  }>;
+  if (!columns.some((column) => column.name === "source")) {
+    db.exec("ALTER TABLE episodes ADD COLUMN source TEXT");
+  }
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   applyPragmas(db);
   db.exec(SCHEMA_SQL);
+  migrateEpisodesSourceColumn(db);
   return db;
 }
 
@@ -388,8 +406,6 @@ export function incrementBotSessionEpoch(
   return requireBotSession(db, botId);
 }
 
-/** Alias for incrementBotSessionEpoch. */
-export const bumpBotSessionEpoch = incrementBotSessionEpoch;
 
 /**
  * Record an in-place compaction: compactions + 1 and epoch + 1, back to
