@@ -52,8 +52,26 @@ describe("pi-roam 1.11.0 plugin shell", () => {
     const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
     assert.equal(pkg.dependencies, undefined);
     assert.deepEqual(pkg.peerDependencies, { "@earendil-works/pi-roam": "^1.11.0" });
+    assert.deepEqual(pkg.peerDependenciesMeta, { "@earendil-works/pi-roam": { optional: true } });
     const dev = (pkg.devDependencies ?? {}) as Record<string, string>;
     assert.ok(!("react" in dev) && !("@earendil-works/pi-roam" in dev));
     assert.equal(pkg.type, "module");
+  });
+
+  it("package-lock.json is in sync with the peerDependencies (PR-3 QA follow-up)", () => {
+    const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
+    const lock = JSON.parse(readFileSync(`${pluginDir}../../package-lock.json`, "utf8")) as {
+      packages: Record<string, Record<string, unknown>>;
+    };
+    const pluginEntry = lock.packages["plugins/workbench"];
+    assert.ok(pluginEntry, "lockfile must carry the workbench workspace entry");
+    assert.deepEqual(pluginEntry.peerDependencies, pkg.peerDependencies);
+    assert.deepEqual(pluginEntry.peerDependenciesMeta, pkg.peerDependenciesMeta);
+    assert.deepEqual(lock.packages[""]?.peerDependencies, pkg.peerDependencies);
+    assert.equal(
+      lock.packages["node_modules/@earendil-works/pi-roam"],
+      undefined,
+      "optional peer must not be installed as an external dependency",
+    );
   });
 });

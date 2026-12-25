@@ -37,6 +37,7 @@ import {
   getPart,
   listParts,
   openDatabase,
+  setPendingRollover,
   type AdvancePartInput,
   type AdvancePartResult,
   type BotSessionRecord,
@@ -353,6 +354,11 @@ export class Memory {
 
   advanceBotSessionPart(input: AdvancePartInput = {}): AdvancePartResult {
     return advancePart(this.db, this.botId, input);
+  }
+
+  /** Record (or clear, with `null`) a rollover deferred to the next turn boundary. */
+  setPendingRollover(reason: string | null, now?: number): BotSessionRecord {
+    return setPendingRollover(this.db, this.botId, reason, now);
   }
 
   /** A SessionSteward bound to this memory's database and bot identity. */
