@@ -1,26 +1,52 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { HandoffInput } from "../../../packages/memory-core/src/index.ts";
+import type { CompactionHooks, HookApi, Message, RunEndApi } from "../host.ts";
 import { WorkbenchServer } from "../server.ts";
 import { BotWorker } from "../worker.ts";
 import {
   FakeConversation,
-  FakeToolRegistry,
+  FakeHarness,
   createTempWorkbench,
   openSeedMemory,
   writeBotFile,
   type TempWorkbench,
 } from "./helpers.ts";
 
-const TRANSCRIPT = [
-  { role: "system", content: "You are Planner." },
-  { role: "user", content: "继续做端口镜像方案" },
+const TRANSCRIPT: Message[] = [
+  { role: "system", content: "You are Planner.", timestamp: 1 },
+  { role: "user", content: "继续做端口镜像方案", timestamp: 2 },
 ];
 
-function snapshotOf(request: Array<{ content: string }>): string {
-  const found = request.find((message) => message.content.startsWith("<memory-snapshot"));
+function apiFor(sessionId: string): HookApi & RunEndApi {
+  return { conversationId: sessionId, now: () => 0 };
+}
+
+function compactionHook(worker: BotWorker): CompactionHooks {
+  const found = worker.extension().hooks?.find((entry) => entry.task === "pi.compaction")?.handlers;
+  assert.ok(found);
+  return found as CompactionHooks;
+}
+
+async function nextRequest(worker: BotWorker, conversation: FakeConversation, sessionId: string) {
+  const gen = worker.extension().hooks?.find((entry) => entry.task === "pi.generation")?.handlers as {
+    beforeRequest: (
+      request: { messages: readonly Message[] },
+      api: HookApi,
+      context: object,
+    ) => Promise<{ messages: readonly Message[] } | undefined>;
+  };
+  const result = await gen.beforeRequest({ messages: conversation.active }, apiFor(sessionId), {});
+  assert.ok(result);
+  return result.messages;
+}
+
+function snapshotText(request: readonly Message[]): string {
+  const found = request.find(
+    (message) => typeof message.content === "string" && message.content.startsWith("<memory-snapshot"),
+  );
   assert.ok(found, "request must carry a memory snapshot");
-  return found.content;
+  return String(found.content);
 }
 
 /** Register a Bot, bind its session, and seed one event/episode/cognition. */
@@ -49,10 +75,11 @@ async function setupBot(
 
 function makeWorker(
   tmp: TempWorkbench,
-  botId: string,
+  sessionId: string,
   conversation: FakeConversation,
   eventId: number,
-  server: WorkbenchServer = tmp.server,
+  bridge: BotWorkerOptionsBridge = tmp.server,
+  extra: Partial<ConstructorParameters<typeof BotWorker>[0]> = {},
 ): BotWorker {
   const handoffInput = (): HandoffInput => ({
     currentGoal: `完成端口镜像方案 [#e${eventId}]`,
@@ -61,72 +88,87 @@ function makeWorker(
     openItems: ["等验收结论"],
     nextStep: "exec 回报后重新派验收",
   });
-  const worker = new BotWorker({
-    botId,
-    workspaceId: "ws-a",
-    bridge: server,
-    conversation,
-    tools: new FakeToolRegistry(),
-    handoffInput,
-  });
-  conversation.hooks = worker.hooks();
-  return worker;
+  return new BotWorker({ sessionId, bridge, harness: new FakeHarness(conversation), handoffInput, ...extra });
 }
 
-async function botSession(serverBridge: WorkbenchServer, botId: string) {
-  const rendered = await serverBridge.renderContext(botId);
-  return rendered;
+type BotWorkerOptionsBridge = ConstructorParameters<typeof BotWorker>[0]["bridge"];
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-describe("steward compact flow (onRunEnd -> beforeCompact -> conversation.compact)", () => {
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(5);
+  }
+  assert.fail(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+describe("steward compact flow (boundary -> beforeCompact -> conversation.compact + waitForTask)", () => {
   it("compacts in place, records an episode, bumps epoch, and refreshes the snapshot", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "planner");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = makeWorker(tmp, "planner", conversation, eventId);
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const harness = new FakeHarness(conversation);
+      const worker = new BotWorker({
+        sessionId,
+        bridge: tmp.server,
+        harness,
+        handoffInput: () => ({
+          currentGoal: `完成端口镜像方案 [#e${eventId}]`,
+          openItems: ["等验收结论"],
+          nextStep: "exec 回报后重新派验收",
+        }),
+      });
 
-      const before = await botSession(tmp.server, "planner");
+      const before = await tmp.server.renderContext(sessionId);
       assert.equal(before.epoch, 1);
       assert.equal(before.part, 1);
-      const snapshotBefore = snapshotOf(await conversation.nextRequest());
+      const snapshotBefore = snapshotText(await nextRequest(worker, conversation, sessionId));
 
-      // Below the soft line: no action.
-      const none = await worker.onRunEnd({ contextTokens: 100, usableTokens: 1000 });
-      assert.equal(none.action, "none");
+      const none = await worker.runIdleBoundary({ contextTokens: 100, usableTokens: 1000 });
+      assert.equal(none?.action, "none");
       assert.equal(conversation.compactCalls.length, 0);
 
-      // Past the hard ceiling with work in flight: deterministic compact.
-      const decision = await worker.onRunEnd({
+      const decision = await worker.runIdleBoundary({
         contextTokens: 960,
         usableTokens: 1000,
         hasActiveWork: true,
         tokensAfterCompaction: 300,
       });
-      assert.equal(decision.action, "compact");
+      assert.equal(decision?.action, "compact");
       assert.equal(conversation.compactCalls.length, 1);
-      const instructions = conversation.compactCalls[0] ?? "";
+      assert.equal(harness.waitForTaskCalls.length, 1, "compact task must be awaited via waitForTask");
+      assert.equal(harness.waitForTaskCalls[0]?.taskId, "task-1");
+      const instructions = conversation.compactCalls[0]?.instructions ?? "";
       assert.match(instructions, /Current goal: 完成端口镜像方案/);
       assert.match(instructions, /Open items: 等验收结论/);
       assert.match(instructions, /Next step: exec 回报后重新派验收/);
-      assert.equal(instructions, decision.compaction?.instructions);
+      assert.equal(instructions, decision?.compaction?.instructions);
 
-      const after = await botSession(tmp.server, "planner");
+      const after = await tmp.server.botSession(sessionId);
       assert.equal(after.epoch, before.epoch + 1, "compact must increment epoch");
       assert.equal(after.part, 1, "compact stays in the same part");
+      assert.equal(after.compactions, 1);
+      assert.equal(after.pending_compaction, null);
 
-      const episodes = (await tmp.server.memoryTool("planner", "memory_episodes", {})) as Array<{
+      const episodes = (await tmp.server.memoryTool(sessionId, "memory_episodes", {})) as Array<{
         title: string;
       }>;
       assert.ok(episodes.some((episode) => episode.title === "Compaction checkpoint"), "episode must be recorded");
 
-      const snapshotAfter = snapshotOf(await conversation.nextRequest());
+      const snapshotAfter = snapshotText(await nextRequest(worker, conversation, sessionId));
       assert.match(snapshotAfter, /<memory-snapshot epoch="2">/);
       assert.notEqual(snapshotAfter, snapshotBefore, "next beforeRequest must refresh epochSnapshot");
       assert.match(snapshotAfter, /Compaction checkpoint/);
 
-      // beforeCompact supplies caller instructions verbatim.
-      assert.equal(await worker.beforeCompact({ instructions: "自定义检查点：保持目标" }), "自定义检查点：保持目标");
+      assert.deepEqual(await compactionHook(worker).beforeCompact({ instructions: "自定义检查点：保持目标" }, apiFor(sessionId), {}), {
+        kind: "summary",
+        summary: "自定义检查点：保持目标",
+      });
     } finally {
       tmp.cleanup();
     }
@@ -134,51 +176,47 @@ describe("steward compact flow (onRunEnd -> beforeCompact -> conversation.compac
 });
 
 describe("steward switch and pending_rollover flow", () => {
-  it("server records pending_rollover; worker resets at the idle boundary, never mid-turn from the server", async () => {
+  it("server records pending_rollover; worker resets at the idle boundary, never from the server", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "planner");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = makeWorker(tmp, "planner", conversation, eventId);
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, eventId);
 
-      const before = await botSession(tmp.server, "planner");
+      const before = await tmp.server.botSession(sessionId);
       const pending = tmp.server.requestBotRollover("planner", "manual");
       assert.equal(pending.pending_rollover, "manual");
       assert.equal(conversation.resetCalls.length, 0, "server must never reset directly");
 
       const decision = await worker.runIdleBoundary({ contextTokens: 10, usableTokens: 1000 });
-      assert.equal(decision.action, "switch");
-      assert.equal(decision.source, "pending-rollover");
+      assert.equal(decision?.action, "switch");
+      assert.equal(decision?.source, "pending-rollover");
       assert.equal(conversation.resetCalls.length, 1);
-      const handoff = conversation.resetCalls[0] ?? "";
+      const handoff = conversation.resetCalls[0]?.handoff ?? "";
       assert.match(handoff, /\[Handoff/);
       assert.match(handoff, /完成端口镜像方案/);
-      assert.equal(handoff, decision.handoff);
+      assert.equal(handoff, decision?.handoff);
 
-      const after = await botSession(tmp.server, "planner");
+      const after = await tmp.server.botSession(sessionId);
       assert.equal(after.part, before.part + 1, "switch must increment part");
       assert.equal(after.epoch, before.epoch + 1, "switch must increment epoch");
 
       const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
-      const session = seed.getBotSession();
-      assert.ok(session);
-      assert.equal(session.pending_rollover, null, "pending_rollover must be cleared");
       const parts = seed.listParts();
       seed.close();
+      assert.equal(after.pending_rollover, null, "pending_rollover must be cleared");
       const closed = parts.find((part) => part.part === 1);
       assert.ok(closed?.ended_at != null && closed.handoff?.includes("[Handoff"), "closed part must carry the handoff");
 
-      // Transcript continuity: original messages remain, handoff appended,
-      // and the new active context opens with the Handoff Pack.
       assert.deepEqual(conversation.transcript.slice(0, TRANSCRIPT.length), TRANSCRIPT);
       assert.equal(conversation.transcript.at(-1)?.content, handoff);
       assert.equal(conversation.active[0]?.content, handoff);
 
-      const request = await conversation.nextRequest();
-      assert.match(snapshotOf(request), /<memory-snapshot epoch="2">/);
+      const request = await nextRequest(worker, conversation, sessionId);
+      assert.match(snapshotText(request), /<memory-snapshot epoch="2">/);
       assert.ok(request.some((message) => message.content === handoff), "new context opens with the Handoff Pack");
 
-      const episodes = (await tmp.server.memoryTool("planner", "memory_episodes", {})) as Array<{ title: string }>;
+      const episodes = (await tmp.server.memoryTool(sessionId, "memory_episodes", {})) as Array<{ title: string }>;
       assert.ok(episodes.some((episode) => episode.title === "Part rollover"));
     } finally {
       tmp.cleanup();
@@ -188,27 +226,62 @@ describe("steward switch and pending_rollover flow", () => {
   it("defers a manual switch requested mid-turn to the turn boundary", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "reviewer");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = makeWorker(tmp, "reviewer", conversation, eventId);
+      const { sessionId, eventId } = await setupBot(tmp, "reviewer");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, eventId);
 
-      const midTurn = await tmp.server.evaluateSteward("reviewer", {
+      const midTurn = await tmp.server.evaluateSteward(sessionId, {
         contextTokens: 100,
         usableTokens: 1000,
         turnInProgress: true,
         userRequestedSwitch: true,
-        botId: "reviewer",
       });
       assert.equal(midTurn.action, "none");
       assert.equal(midTurn.source, "pending-rollover");
       assert.equal(conversation.resetCalls.length, 0, "never reset mid-turn");
 
-      const atBoundary = await worker.onRunEnd({ contextTokens: 100, usableTokens: 1000 });
-      assert.equal(atBoundary.action, "switch");
+      const atBoundary = await worker.runIdleBoundary({ contextTokens: 100, usableTokens: 1000 });
+      assert.equal(atBoundary?.action, "switch");
       assert.equal(conversation.resetCalls.length, 1);
 
-      const session = (await botSession(tmp.server, "reviewer"));
+      const session = await tmp.server.botSession(sessionId);
       assert.equal(session.part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("onRunEnd policy: aborted/reset/failed/cut ends skip evaluation; clean answered executes pending", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, eventId, tmp.server, {
+        getContextTokens: () => 960,
+      });
+      tmp.server.requestBotRollover("planner", "manual");
+
+      const gen = worker.extension().hooks?.find((entry) => entry.task === "pi.generation")?.handlers as {
+        onRunEnd: (end: never, api: RunEndApi, context: object) => void;
+      };
+      for (const [taskId, end] of [
+        ["run-aborted", { kind: "unanswered", reason: "aborted", taskId: "run-aborted" }],
+        ["run-reset", { kind: "unanswered", reason: "reset", taskId: "run-reset" }],
+        ["run-failed", { kind: "unanswered", reason: "model_error", taskId: "run-failed" }],
+        ["run-cut", { kind: "answered", taskId: "run-cut", cut: "aborted" }],
+      ] as const) {
+        void taskId;
+        gen.onRunEnd(end as never, apiFor(sessionId), {});
+      }
+      await worker.whenIdle();
+      assert.equal(conversation.compactCalls.length, 0, "skipped ends must not compact");
+      assert.equal(conversation.resetCalls.length, 0, "skipped ends must not execute pending rollover");
+      assert.ok((await tmp.server.botSession(sessionId)).pending_rollover != null, "pending must survive skipped ends");
+
+      gen.onRunEnd({ kind: "answered", taskId: "run-clean" } as never, apiFor(sessionId), {});
+      await worker.whenIdle();
+      assert.equal(conversation.resetCalls.length, 1, "clean answered end executes the pending rollover");
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
     } finally {
       tmp.cleanup();
     }
@@ -216,22 +289,23 @@ describe("steward switch and pending_rollover flow", () => {
 });
 
 describe("server idle fallback sweep", () => {
-  it("catches a missed onRunEnd: switch is recorded pending, worker executes it", async () => {
+  it("catches a missed onRunEnd switch: recorded pending, worker executes it", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "planner");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = makeWorker(tmp, "planner", conversation, eventId);
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, eventId);
 
       const results = await tmp.server.sweepIdleBotSessions({
         idleBotIds: ["planner"],
         metrics: {
-          planner: { contextTokens: 960, usableTokens: 1000, completed: true, botId: "planner" },
+          planner: { contextTokens: 960, usableTokens: 1000, completed: true },
         },
       });
       assert.equal(results.length, 1);
       assert.equal(results[0]?.action, "switch");
       assert.equal(results[0]?.pendingRollover, true);
+      assert.equal(results[0]?.contextTokens, 960);
       assert.equal(conversation.resetCalls.length, 0, "sweep must not reset; the worker does");
 
       const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
@@ -239,22 +313,20 @@ describe("server idle fallback sweep", () => {
       seed.close();
 
       const decision = await worker.runIdleBoundary({ contextTokens: 960, usableTokens: 1000 });
-      assert.equal(decision.action, "switch");
+      assert.equal(decision?.action, "switch");
       assert.equal(conversation.resetCalls.length, 1);
-
-      const after = await botSession(tmp.server, "planner");
-      assert.equal(after.part, 2);
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
     } finally {
       tmp.cleanup();
     }
   });
 
-  it("catches a missed compact and leaves it executable by the worker", async () => {
+  it("persists pending compact intent symmetrically; worker picks it up at the boundary", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "planner");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = makeWorker(tmp, "planner", conversation, eventId);
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      const worker = makeWorker(tmp, sessionId, conversation, eventId);
 
       const results = await tmp.server.sweepIdleBotSessions({
         idleBotIds: ["planner"],
@@ -263,22 +335,94 @@ describe("server idle fallback sweep", () => {
             contextTokens: 960,
             usableTokens: 1000,
             hasActiveWork: true,
-            botId: "planner",
             currentGoal: "完成端口镜像方案",
             openItems: ["等验收结论"],
           },
         },
       });
       assert.equal(results[0]?.action, "compact");
-      assert.equal(results[0]?.pendingRollover, false);
-      const decision = results[0]?.decision;
-      assert.ok(decision);
+      assert.equal(results[0]?.pendingCompaction, true);
+      assert.equal(conversation.compactCalls.length, 0, "sweep must not compact; the worker does");
 
-      await worker.executeDecision(decision);
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      const pendingRaw = seed.getBotSession()?.pending_compaction;
+      assert.ok(pendingRaw != null, "pending_compaction must be persisted");
+      const pending = JSON.parse(pendingRaw) as { operationId: string };
+      assert.ok(seed.getStewardOperation(pending.operationId)?.state === "pending");
+      seed.close();
+
+      const decision = await worker.runIdleBoundary({ contextTokens: 10, usableTokens: 1000 });
+      assert.equal(decision?.action, "compact");
+      assert.equal(decision?.source, "pending-compaction");
       assert.equal(conversation.compactCalls.length, 1);
-      const after = await botSession(tmp.server, "planner");
+      const after = await tmp.server.botSession(sessionId);
       assert.equal(after.epoch, 2);
+      assert.equal(after.pending_compaction, null);
     } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("uses host usage when metrics are absent; unavailable usage skips instead of judging at zero", async () => {
+    const unavailable = createTempWorkbench({ contextUsage: async () => undefined });
+    try {
+      await setupBot(unavailable, "planner");
+      const results = await unavailable.server.sweepIdleBotSessions({ idleBotIds: ["planner"] });
+      assert.equal(results[0]?.action, "none");
+      assert.equal(results[0]?.contextTokens, null);
+      assert.equal(results[0]?.decision, null);
+      assert.match(results[0]?.reason ?? "", /unavailable/);
+      const session = await unavailable.server.botSession("sess-1");
+      assert.equal(session.epoch, 1);
+      assert.equal(session.pending_rollover, null);
+    } finally {
+      unavailable.cleanup();
+    }
+
+    const withUsage = createTempWorkbench({ contextUsage: async () => 110_000 });
+    try {
+      await setupBot(withUsage, "planner");
+      const results = await withUsage.server.sweepIdleBotSessions({ idleBotIds: ["planner"] });
+      assert.equal(results[0]?.contextTokens, 110_000);
+      assert.equal(results[0]?.action, "switch", "usage over the hard line at a boundary rolls over");
+      assert.equal(results[0]?.pendingRollover, true);
+    } finally {
+      withUsage.cleanup();
+    }
+  });
+
+  it("timer sweep wakes the worker through onBotIdle; stop and dispose halt it", async () => {
+    let workerRef: BotWorker | null = null;
+    const wakeCalls: string[] = [];
+    const tmp = createTempWorkbench({
+      contextUsage: async () => 960,
+      listIdleBots: async () => ["planner"],
+      onBotIdle: async (botId) => {
+        wakeCalls.push(botId);
+        await workerRef?.runIdleBoundary({ contextTokens: 10, usableTokens: 1000 });
+      },
+    });
+    try {
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+      workerRef = makeWorker(tmp, sessionId, conversation, eventId);
+      tmp.server.requestBotRollover("planner", "manual");
+
+      tmp.server.startIdleSweep(5);
+      await waitFor(() => wakeCalls.length >= 1 && conversation.resetCalls.length === 1);
+      assert.equal((await tmp.server.botSession(sessionId)).part, 2);
+
+      tmp.server.stopIdleSweep();
+      const afterStop = wakeCalls.length;
+      await sleep(40);
+      assert.equal(wakeCalls.length, afterStop, "stopped sweep must not wake again");
+
+      tmp.server.startIdleSweep(5);
+      tmp.server.dispose();
+      await sleep(40);
+      assert.equal(wakeCalls.length, afterStop, "disposed sweep must not wake again");
+    } finally {
+      workerRef = null;
       tmp.cleanup();
     }
   });
@@ -286,7 +430,7 @@ describe("server idle fallback sweep", () => {
   it("recovers a persisted pending_rollover across a server restart", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { eventId } = await setupBot(tmp, "planner");
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
       tmp.server.requestBotRollover("planner", "manual");
       tmp.server.close();
 
@@ -296,17 +440,48 @@ describe("server idle fallback sweep", () => {
         const results = await restarted.sweepIdleBotSessions({ idleBotIds: ["planner"] });
         assert.equal(results[0]?.action, "switch");
         assert.equal(results[0]?.pendingRollover, true, "sweep must catch the persisted pending_rollover");
-        assert.ok(results[0]?.decision.handoff?.includes("[Handoff"));
+        assert.ok(results[0]?.decision?.handoff?.includes("[Handoff"));
 
-        const conversation = new FakeConversation(TRANSCRIPT);
-        const worker = makeWorker(tmp, "planner", conversation, eventId, restarted);
+        const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+        const worker = makeWorker(tmp, sessionId, conversation, eventId, restarted);
         const decision = await worker.runIdleBoundary({ contextTokens: 10, usableTokens: 1000 });
-        assert.equal(decision.action, "switch");
+        assert.equal(decision?.action, "switch");
         assert.equal(conversation.resetCalls.length, 1);
 
-        const after = await botSession(restarted, "planner");
+        const after = await restarted.botSession(sessionId);
         assert.equal(after.part, 2);
         assert.equal(after.epoch, 2);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("recovers a persisted pending_compaction across a server restart", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId, eventId } = await setupBot(tmp, "planner");
+      const swept = await tmp.server.sweepIdleBotSessions({
+        idleBotIds: ["planner"],
+        metrics: {
+          planner: { contextTokens: 960, usableTokens: 1000, hasActiveWork: true, currentGoal: "完成端口镜像方案" },
+        },
+      });
+      assert.equal(swept[0]?.pendingCompaction, true);
+      tmp.server.close();
+
+      const restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: tmp.fakeHost.host });
+      try {
+        await restarted.startupRecovery;
+        const conversation = new FakeConversation(sessionId, TRANSCRIPT);
+        const worker = makeWorker(tmp, sessionId, conversation, eventId, restarted);
+        const decision = await worker.runIdleBoundary({ contextTokens: 10, usableTokens: 1000 });
+        assert.equal(decision?.action, "compact");
+        assert.equal(decision?.source, "pending-compaction");
+        assert.equal(conversation.compactCalls.length, 1);
+        assert.equal((await restarted.botSession(sessionId)).epoch, 2);
       } finally {
         restarted.close();
       }

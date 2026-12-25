@@ -2,13 +2,24 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { MEMORY_TOOL_NAMES, type MemoryToolResult } from "../contract.ts";
-import type { FacetHost, RequestMessage } from "../host.ts";
+import { MEMORY_TOOL_NAMES } from "../contract.ts";
+import {
+  HarnessPlugins,
+  SessionHarness,
+  serverBridge,
+  type CompactionHooks,
+  type GenerationHooks,
+  type HookApi,
+  type Message,
+  type RunEndApi,
+} from "../host.ts";
 import { BotWorker } from "../worker.ts";
 import workerFacet from "../worker.ts";
 import {
   FakeConversation,
-  FakeToolRegistry,
+  FakeFacetSelf,
+  FakeHarness,
+  callTool,
   createTempWorkbench,
   openSeedMemory,
   writeBotFile,
@@ -17,25 +28,48 @@ import {
 
 const pluginDir = fileURLToPath(new URL("../", import.meta.url));
 
-const TRANSCRIPT: RequestMessage[] = [
-  { role: "system", content: "You are Planner." },
-  { role: "user", content: "先看方案对比，再决定端口镜像怎么做" },
-];
+const SYSTEM: Message = { role: "system", content: "You are Planner.", timestamp: 1 };
+const USER: Message = { role: "user", content: "先看方案对比，再决定端口镜像怎么做", timestamp: 2 };
 
-function snapshotOf(request: RequestMessage[]): RequestMessage {
-  const found = request.find((message) => message.content.startsWith("<memory-snapshot"));
+function handlersOf(worker: BotWorker) {
+  const ext = worker.extension();
+  const gen = ext.hooks?.find((entry) => entry.task === "pi.generation")?.handlers as GenerationHooks;
+  const comp = ext.hooks?.find((entry) => entry.task === "pi.compaction")?.handlers as CompactionHooks;
+  assert.ok(gen && comp, "extension must register generation and compaction hooks");
+  return { ext, gen, comp };
+}
+
+function apiFor(sessionId: string): HookApi & RunEndApi {
+  return { conversationId: sessionId, now: () => 0 };
+}
+
+async function requestWith(worker: BotWorker, conversation: FakeConversation, sessionId: string) {
+  const { gen } = handlersOf(worker);
+  const result = await gen.beforeRequest({ messages: conversation.active }, apiFor(sessionId), {});
+  assert.ok(result, "beforeRequest must return { messages }");
+  assert.deepEqual(Object.keys(result), ["messages"]);
+  return [...result.messages];
+}
+
+function snapshotOf(request: Message[]): Message {
+  const found = request.find(
+    (message) => typeof message.content === "string" && message.content.startsWith("<memory-snapshot"),
+  );
   assert.ok(found, "request must carry a memory snapshot message");
   return found;
 }
 
-function joined(request: RequestMessage[]): string {
-  return request.map((message) => message.content).join("\n");
+function joined(request: Message[]): string {
+  return request
+    .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+    .join("\n");
 }
 
 /** Seed conventions + one event/episode/cognition, then build a wired worker. */
 async function setupPlanner(tmp: TempWorkbench) {
   tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
   const bot = await tmp.server.ensureBotSession("planner");
+  assert.ok(bot.sessionId);
   writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 方案没经我确认之前，不要派 Agent 去改代码。\n");
 
   const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
@@ -54,37 +88,33 @@ async function setupPlanner(tmp: TempWorkbench) {
   seed.rewriteCognition(`# 认知\n\n- 用户倾向先看方案对比 [#e${event.id}]\n`);
   seed.close();
 
-  const conversation = new FakeConversation(TRANSCRIPT);
-  const tools = new FakeToolRegistry();
-  const worker = new BotWorker({
-    botId: "planner",
-    workspaceId: "ws-a",
-    bridge: tmp.server,
-    conversation,
-    tools,
-  });
-  worker.registerMemoryTools();
-  conversation.hooks = worker.hooks();
-  return { bot, conversation, tools, worker, eventId: event.id };
+  const conversation = new FakeConversation(bot.sessionId, [SYSTEM, USER]);
+  const harness = new FakeHarness(conversation);
+  const worker = new BotWorker({ sessionId: bot.sessionId, bridge: tmp.server, harness });
+  return { bot, sessionId: bot.sessionId, conversation, harness, worker, eventId: event.id };
 }
 
 describe("beforeRequest memory injection", () => {
   it("injects prefix + snapshot + delta into the request only, never the transcript", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { conversation, eventId } = await setupPlanner(tmp);
+      const { conversation, worker, sessionId, eventId } = await setupPlanner(tmp);
       const before = conversation.transcript.map((message) => ({ ...message }));
+      const startedAt = Date.now();
 
-      const first = await conversation.nextRequest();
+      const first = await requestWith(worker, conversation, sessionId);
       assert.match(joined(first), /方案没经我确认之前/);
-      assert.match(snapshotOf(first).content, /用户倾向先看方案对比/);
-      assert.match(snapshotOf(first).content, /方案讨论/);
+      const snapshot = snapshotOf(first);
+      assert.match(String(snapshot.content), /用户倾向先看方案对比/);
+      assert.match(String(snapshot.content), /方案讨论/);
+      assert.equal(typeof snapshot.timestamp, "number");
+      assert.ok(snapshot.timestamp >= startedAt - 1000, "injected snapshot carries a fresh timestamp");
       assert.deepEqual(conversation.transcript, before, "injection must not be written to the transcript");
       assert.ok(!joined(conversation.transcript).includes("<memory-snapshot"));
 
-      const second = await conversation.nextRequest();
-      assert.equal(second[0]?.content, first[0]?.content, "staticPrefix must be byte-identical within an epoch");
-      assert.equal(snapshotOf(second).content, snapshotOf(first).content, "epochSnapshot must be byte-identical");
+      const second = await requestWith(worker, conversation, sessionId);
+      assert.deepEqual(second[0]?.content, first[0]?.content, "staticPrefix must be byte-identical within an epoch");
+      assert.equal(snapshotOf(second).content, snapshot.content, "epochSnapshot must be byte-identical");
       assert.deepEqual(conversation.transcript, before);
 
       // Cognition rewritten mid-epoch: only the delta tail moves.
@@ -92,44 +122,122 @@ describe("beforeRequest memory injection", () => {
       seed.rewriteCognition(`# 认知\n\n- 用户已经确认方案 [#e${eventId}]\n`);
       seed.close();
 
-      const third = await conversation.nextRequest();
-      assert.equal(third[0]?.content, first[0]?.content);
-      assert.equal(snapshotOf(third).content, snapshotOf(first).content);
-      const delta = third.find((message) => message.content.includes("<memory-delta>"));
+      const third = await requestWith(worker, conversation, sessionId);
+      assert.deepEqual(third[0]?.content, first[0]?.content);
+      assert.equal(snapshotOf(third).content, snapshot.content);
+      const delta = third.find(
+        (message) => typeof message.content === "string" && message.content.includes("<memory-delta>"),
+      );
       assert.ok(delta, "mid-epoch cognition rewrite must surface as a delta tail");
-      assert.match(delta.content, /用户已经确认方案/);
-      const deltaIndex = third.indexOf(delta);
-      const lastIndex = third.length - 1;
-      assert.ok(deltaIndex < lastIndex, "delta tail must sit before the latest message");
+      assert.match(String(delta.content), /用户已经确认方案/);
+      assert.equal(typeof delta.timestamp, "number");
+      assert.ok(third.indexOf(delta) < third.length - 1, "delta tail must sit before the latest message");
       assert.deepEqual(conversation.transcript, before);
     } finally {
       tmp.cleanup();
     }
   });
 
-  it("returns the request uninjected when the bridge fails", async () => {
+  it("returns undefined (request unchanged) when the bridge fails", async () => {
     const tmp = createTempWorkbench();
     try {
-      tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
-      await tmp.server.ensureBotSession("planner");
-      const conversation = new FakeConversation(TRANSCRIPT);
-      const worker = new BotWorker({
-        botId: "planner",
-        workspaceId: "ws-a",
+      const { sessionId } = await setupPlanner(tmp);
+      const failing = new BotWorker({
+        sessionId,
         bridge: {
           async renderContext(): Promise<never> {
             throw new Error("bridge down");
           },
+          resolveBot: () => Promise.reject(new Error("unused")),
+          botSession: () => Promise.reject(new Error("unused")),
           memoryTool: () => Promise.reject(new Error("unused")),
           evaluateSteward: () => Promise.reject(new Error("unused")),
+          claimStewardOperation: () => Promise.reject(new Error("unused")),
           completeCompaction: () => Promise.reject(new Error("unused")),
           completeRollover: () => Promise.reject(new Error("unused")),
         },
-        conversation,
-        tools: new FakeToolRegistry(),
+        harness: new FakeHarness(new FakeConversation(sessionId, [SYSTEM, USER])),
       });
-      const out = await worker.beforeRequest({ messages: conversation.active });
-      assert.deepEqual(out, TRANSCRIPT);
+      const { gen } = handlersOf(failing);
+      const result = await gen.beforeRequest({ messages: [SYSTEM, USER] }, apiFor(sessionId), {});
+      assert.equal(result, undefined);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("never inserts <memory-delta> between an assistant tool call and its tool results", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { worker, sessionId, eventId } = await setupPlanner(tmp);
+      const assistantCall: Message = {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call-1", name: "memory_search", arguments: { query: "端口镜像" } }],
+        timestamp: 3,
+      };
+      const toolResult = (id: string, ts: number): Message => ({
+        role: "toolResult",
+        toolCallId: "call-1",
+        toolName: "memory_search",
+        content: [{ type: "text", text: `hit-${id}` }],
+        isError: false,
+        timestamp: ts,
+      });
+
+      // Warm the epoch cache, then rewrite cognition so a delta appears.
+      await worker.beforeRequest({ messages: [SYSTEM, USER] }, apiFor(sessionId), {});
+      const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+      seed.rewriteCognition(`# 认知\n\n- 用户已经确认方案 [#e${eventId}]\n`);
+      seed.close();
+
+      const single = [SYSTEM, USER, assistantCall, toolResult("a", 4)];
+      const out = await worker.beforeRequest({ messages: single }, apiFor(sessionId), {});
+      assert.ok(out);
+      const roles = out.messages.map((message) => message.role);
+      const deltaIndex = out.messages.findIndex(
+        (message) => typeof message.content === "string" && message.content.includes("<memory-delta>"),
+      );
+      assert.ok(deltaIndex >= 0, "delta must be present");
+      const assistantIndex = roles.indexOf("assistant");
+      const resultIndex = roles.indexOf("toolResult");
+      assert.ok(assistantIndex >= 0 && resultIndex === assistantIndex + 1, "tool call/result adjacency preserved");
+      assert.ok(deltaIndex > resultIndex, "delta must land after the trailing toolResult, not between call and result");
+
+      const multi = [SYSTEM, USER, assistantCall, toolResult("a", 4), toolResult("b", 5)];
+      const out2 = await worker.beforeRequest({ messages: multi }, apiFor(sessionId), {});
+      assert.ok(out2);
+      const roles2 = out2.messages.map((message) => message.role);
+      const delta2 = out2.messages.findIndex(
+        (message) => typeof message.content === "string" && message.content.includes("<memory-delta>"),
+      );
+      assert.ok(delta2 > roles2.lastIndexOf("toolResult"), "delta must follow every trailing toolResult");
+      assert.equal(roles2.filter((role) => role === "toolResult").length, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("handles array-shaped system.content without corrupting or mutating the caller's array", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { worker, sessionId } = await setupPlanner(tmp);
+      const blocks: Array<{ type: "text"; text: string }> = [{ type: "text", text: "SYS" }];
+      const system: Message = { role: "system", content: blocks, timestamp: 1 };
+      const result = await worker.beforeRequest({ messages: [system, USER] }, apiFor(sessionId), {});
+      assert.ok(result);
+      const outSystem = result.messages[0];
+      assert.ok(outSystem);
+      assert.equal(outSystem.role, "system");
+      assert.ok(Array.isArray(outSystem.content), "array system content must stay an array");
+      const outBlocks = outSystem.content as Array<{ type: string; text?: string }>;
+      assert.equal(outBlocks.length, 2);
+      assert.deepEqual(outBlocks[0], { type: "text", text: "SYS" });
+      assert.equal(outBlocks[1]?.type, "text");
+      assert.match(outBlocks[1]?.text ?? "", /# Memory/);
+      assert.ok(!joined(result.messages).includes("[object Object]"));
+      assert.equal(blocks.length, 1, "caller's array must not be mutated");
+      assert.deepEqual(blocks[0], { type: "text", text: "SYS" });
+      assert.notEqual(outBlocks, blocks, "returned content array must be a copy");
     } finally {
       tmp.cleanup();
     }
@@ -137,33 +245,43 @@ describe("beforeRequest memory injection", () => {
 });
 
 describe("memory tool registration and scoping", () => {
-  it("registers the 4 read-only tools + memory_bookmark bound to (botId, workspaceId)", async () => {
+  it("registers the 4 read-only tools + memory_bookmark as extension tools scoped by session", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { tools, eventId } = await setupPlanner(tmp);
-      assert.deepEqual(tools.names(), [...MEMORY_TOOL_NAMES]);
-      assert.deepEqual(tools.names(), [
+      const { worker, sessionId, eventId } = await setupPlanner(tmp);
+      const tools = worker.extension().tools ?? [];
+      assert.deepEqual(tools.map((tool) => tool.name), [...MEMORY_TOOL_NAMES]);
+      assert.deepEqual(tools.map((tool) => tool.name), [
         "memory_search",
         "memory_read",
         "memory_episodes",
         "memory_query",
         "memory_bookmark",
       ]);
+      for (const tool of tools) {
+        assert.equal(tool.parameters.type, "object");
+        assert.ok(tool.description.length > 0);
+      }
 
-      const hits = (await tools.execute("memory_search", { query: "端口镜像验收" })) as Array<{
+      const hits = (await callTool(worker, "memory_search", { query: "端口镜像验收" }, sessionId)) as Array<{
         snippet: string;
       }>;
       assert.ok(hits.some((hit) => hit.snippet.includes("端口镜像验收口径")));
 
-      const window = (await tools.execute("memory_read", { event_id: eventId })) as { events: Array<{ id: number }> };
+      const window = (await callTool(worker, "memory_read", { event_id: eventId }, sessionId)) as {
+        events: Array<{ id: number }>;
+      };
       assert.ok(window.events.some((event) => event.id === eventId));
 
-      const episodes = (await tools.execute("memory_episodes", {})) as Array<{ title: string }>;
+      const episodes = (await callTool(worker, "memory_episodes", {}, sessionId)) as Array<{ title: string }>;
       assert.ok(episodes.some((episode) => episode.title === "方案讨论"));
 
-      const queried = (await tools.execute("memory_query", {
-        sql: "SELECT content FROM events",
-      })) as { rows: Array<Record<string, unknown>> };
+      const queried = (await callTool(
+        worker,
+        "memory_query",
+        { sql: "SELECT content FROM events" },
+        sessionId,
+      )) as { rows: Array<Record<string, unknown>> };
       assert.ok(queried.rows.some((row) => String(row.content).includes("端口镜像验收口径")));
     } finally {
       tmp.cleanup();
@@ -173,30 +291,34 @@ describe("memory tool registration and scoping", () => {
   it("scopes reads to the Bot and its bound workspace; bookmark appends via the server only", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { tools } = await setupPlanner(tmp);
+      const { worker, sessionId } = await setupPlanner(tmp);
 
       tmp.server.store.registerBot({ botId: "reviewer", name: "Reviewer", workspaceId: "ws-a" });
-      await tmp.server.ensureBotSession("reviewer");
-      const reviewerTools = new FakeToolRegistry();
-      new BotWorker({
-        botId: "reviewer",
-        workspaceId: "ws-a",
+      const reviewerBot = await tmp.server.ensureBotSession("reviewer");
+      assert.ok(reviewerBot.sessionId);
+      const reviewerWorker = new BotWorker({
+        sessionId: reviewerBot.sessionId,
         bridge: tmp.server,
-        conversation: new FakeConversation(TRANSCRIPT),
-        tools: reviewerTools,
-      }).registerMemoryTools();
+        harness: new FakeHarness(new FakeConversation(reviewerBot.sessionId, [SYSTEM, USER])),
+      });
 
       tmp.server.store.registerWorkspace({ workspaceId: "ws-b", name: "B", dir: tmp.projectDir });
       tmp.server.store.registerBot({ botId: "outsider", name: "Outsider", workspaceId: "ws-b" });
-      await tmp.server.ensureBotSession("outsider");
-      const outsiderTools = new FakeToolRegistry();
-      new BotWorker({
-        botId: "outsider",
-        workspaceId: "ws-b",
+      const outsiderBot = await tmp.server.ensureBotSession("outsider");
+      assert.ok(outsiderBot.sessionId);
+      const outsiderWorker = new BotWorker({
+        sessionId: outsiderBot.sessionId,
         bridge: tmp.server,
-        conversation: new FakeConversation(TRANSCRIPT),
-        tools: outsiderTools,
-      }).registerMemoryTools();
+        harness: new FakeHarness(new FakeConversation(outsiderBot.sessionId, [SYSTEM, USER])),
+      });
+
+      // Server reverse-resolves ownership by session id.
+      assert.deepEqual(await tmp.server.resolveBot(sessionId), {
+        botId: "planner",
+        workspaceId: "ws-a",
+        sessionId,
+      });
+      await assert.rejects(() => tmp.server.resolveBot("sess-nope"), /Unknown bot session/);
 
       // A workspace-scoped event is visible to ws-a's Bot only.
       const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
@@ -208,37 +330,49 @@ describe("memory tool registration and scoping", () => {
         workspaceId: "ws-a",
       });
       seed.close();
-      const plannerHits = (await tools.execute("memory_search", { query: "蓝莓验收口径" })) as Array<{
+      const plannerHits = (await callTool(worker, "memory_search", { query: "蓝莓验收口径" }, sessionId)) as Array<{
         snippet: string;
       }>;
       assert.ok(plannerHits.some((hit) => hit.snippet.includes("蓝莓验收口径")));
-      const outsiderHits = (await outsiderTools.execute("memory_search", { query: "蓝莓验收口径" })) as Array<{
-        snippet: string;
-      }>;
+      const outsiderHits = (await callTool(
+        outsiderWorker,
+        "memory_search",
+        { query: "蓝莓验收口径" },
+        outsiderBot.sessionId,
+      )) as Array<{ snippet: string }>;
       assert.ok(!outsiderHits.some((hit) => hit.snippet.includes("蓝莓验收口径")), "ws-b Bot must not see ws-a rows");
 
       // memory_bookmark appends through the server sole writer, scoped to planner.
-      const bookmark = (await tools.execute("memory_bookmark", {
-        note: "记住蓝莓松饼验收口径 zzbookmarkuniq",
-        event_id: wsEvent.id,
-      })) as { bookmarkEventId: number };
+      const bookmark = (await callTool(
+        worker,
+        "memory_bookmark",
+        { note: "记住蓝莓松饼验收口径 zzbookmarkuniq", event_id: wsEvent.id },
+        sessionId,
+      )) as { bookmarkEventId: number };
       assert.ok(Number.isInteger(bookmark.bookmarkEventId) && bookmark.bookmarkEventId > 0);
 
-      const readBack = (await tools.execute("memory_read", { event_id: bookmark.bookmarkEventId })) as {
-        events: Array<{ kind: string; content: string }>;
-      };
+      const readBack = (await callTool(
+        worker,
+        "memory_read",
+        { event_id: bookmark.bookmarkEventId },
+        sessionId,
+      )) as { events: Array<{ kind: string; content: string }> };
       assert.ok(
-        readBack.events.some(
-          (event) => event.kind === "bookmark" && event.content.includes("zzbookmarkuniq"),
-        ),
+        readBack.events.some((event) => event.kind === "bookmark" && event.content.includes("zzbookmarkuniq")),
       );
 
-      const reviewerHits = (await reviewerTools.execute("memory_search", { query: "蓝莓松饼验收" })) as Array<{
-        snippet: string;
-      }>;
+      const reviewerHits = (await callTool(
+        reviewerWorker,
+        "memory_search",
+        { query: "蓝莓松饼验收" },
+        reviewerBot.sessionId,
+      )) as Array<{ snippet: string }>;
       assert.ok(!reviewerHits.some((hit) => hit.snippet.includes("zzbookmarkuniq")), "bookmark must stay bot-private");
 
-      await assert.rejects(() => tools.execute("memory_bookmark", { note: "  " }), /non-empty note/);
+      await assert.rejects(
+        () => callTool(worker, "memory_bookmark", { note: "  " }, sessionId),
+        /non-empty note/,
+      );
     } finally {
       tmp.cleanup();
     }
@@ -252,44 +386,41 @@ describe("memory tool registration and scoping", () => {
     const serverSource = readFileSync(`${pluginDir}server.ts`, "utf8");
     assert.match(serverSource, /openMemory\(/);
   });
-
-  it("returns typed results through the bridge", async () => {
-    const tmp = createTempWorkbench();
-    try {
-      const { tools } = await setupPlanner(tmp);
-      const result = (await tools.execute("memory_episodes", { limit: 5 })) as MemoryToolResult;
-      assert.ok(Array.isArray(result));
-    } finally {
-      tmp.cleanup();
-    }
-  });
 });
 
 describe("worker facet wiring", () => {
-  it("registers tools and hooks when the host supplies the PR-4 adapters", async () => {
+  it("contributes the durable extension via HarnessPlugins when registries are populated", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { bot } = await setupPlanner(tmp);
-      const tools = new FakeToolRegistry();
-      const conversation = new FakeConversation(TRANSCRIPT);
-      let hookSet: typeof conversation.hooks = null;
-      const facetHost = {
-        serve: () => {},
-        botId: "planner",
-        workspaceId: "ws-a",
-        sessionId: bot.sessionId ?? "sess-1",
-        bridge: tmp.server,
-        sessionHarness: { conversation: () => conversation },
-        tools,
-        registerHooks: (hooks: NonNullable<typeof conversation.hooks>) => {
-          hookSet = hooks;
-          conversation.hooks = hooks;
-        },
-      } as unknown as FacetHost;
-      workerFacet.setup(facetHost, { contribute: () => {} });
-      assert.deepEqual(tools.names(), [...MEMORY_TOOL_NAMES]);
-      assert.ok(hookSet);
-      const request = await conversation.nextRequest();
+      const { sessionId, conversation, harness } = await setupPlanner(tmp);
+      SessionHarness.write({ durable: harness });
+      serverBridge.write(tmp.server);
+      const self = new FakeFacetSelf();
+      workerFacet.setup({ serve: () => {} }, self);
+
+      assert.equal(self.contributions.length, 1);
+      const contribution = self.contributions[0];
+      assert.equal(contribution?.registry, HarnessPlugins);
+      const extensions = contribution?.value as Array<{
+        name: string;
+        hooks?: Array<{ task: string }>;
+        tools?: Array<{ name: string }>;
+      }>;
+      assert.equal(extensions.length, 1);
+      assert.deepEqual(
+        extensions[0]?.hooks?.map((entry) => entry.task),
+        ["pi.generation", "pi.compaction"],
+      );
+      assert.deepEqual(
+        extensions[0]?.tools?.map((tool) => tool.name),
+        [...MEMORY_TOOL_NAMES],
+      );
+
+      const request = await requestWith(
+        new BotWorker({ sessionId, bridge: tmp.server, harness }),
+        conversation,
+        sessionId,
+      );
       assert.match(joined(request), /<memory-snapshot/);
     } finally {
       tmp.cleanup();

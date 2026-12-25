@@ -25,6 +25,7 @@ export type StewardModelAction = "compact" | "switch";
 export type StewardDecisionSource =
   | "manual"
   | "pending-rollover"
+  | "pending-compaction"
   | "below-threshold"
   | "hard-ceiling"
   | "deterministic"
@@ -605,6 +606,7 @@ export class SessionSteward {
       });
     }
     const persistedPending = persisted ? persisted.pending_rollover != null : this.pendingRolloverFlag;
+    const persistedPendingCompaction = persisted ? persisted.pending_compaction != null : false;
 
     const compactionsRaw = input.compactionsInCurrentPart ?? persisted?.compactions ?? 0;
     if (!Number.isFinite(compactionsRaw) || compactionsRaw < 0) {
@@ -689,6 +691,15 @@ export class SessionSteward {
         "switch",
         "Pending rollover from a mid-turn manual switch; executing at the turn boundary",
         "pending-rollover",
+        true,
+        false,
+      );
+    }
+    if (persistedPendingCompaction && !turnInProgress) {
+      return makeDecision(
+        "compact",
+        "Pending compaction recorded by the idle sweep; executing at the turn boundary",
+        "pending-compaction",
         true,
         false,
       );

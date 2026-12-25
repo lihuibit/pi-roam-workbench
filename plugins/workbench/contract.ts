@@ -15,6 +15,8 @@ import type {
   SearchHit,
   StewardDecision,
   StewardInput,
+  StewardOperationAction,
+  StewardOperationState,
 } from "../../packages/memory-core/src/index.ts";
 
 /** A registered project workspace (M1), as stored. */
@@ -81,9 +83,11 @@ export interface UpdateBotInput {
 // Worker <-> server bridge (PR-4). `events.sqlite` and `registry.sqlite`
 // are written exclusively by the server facet: a worker never opens either
 // database read-write. Every memory read/write, context render, and
-// steward persistence step crosses this typed bridge; the server scopes
-// each call by the Bot's registry record (`botId` -> bound `workspaceId`),
-// never by worker-supplied scope claims.
+// steward persistence step crosses this typed bridge. Ownership is
+// resolved by `sessionId` (reverse lookup in the registry): a worker
+// proves which Bot it is by the Pi Roam session it runs in, never by a
+// caller-supplied `botId` claim, and the server derives the bound
+// `workspaceId` from that record.
 // ---------------------------------------------------------------------------
 
 /** The read-only memory tools plus the one appending tool, in registration order. */
@@ -134,23 +138,54 @@ export interface RenderedBotContext extends RenderedContext {
   epoch: number;
 }
 
-/** Completion of an in-place compaction the worker executed locally. */
+/** A Bot resolved by its Pi Roam session id (registry reverse lookup). */
+export interface ResolvedBot {
+  botId: string;
+  workspaceId: string;
+  sessionId: string;
+}
+
+/** Claim (or adopt/resume) the Bot's single in-flight steward operation. */
+export interface StewardOperationClaimInput {
+  action: StewardOperationAction;
+  reason?: string | null | undefined;
+  /** Resume token of an operation this caller already claimed and executed locally. */
+  operationId?: string | null | undefined;
+}
+
+/** The outcome of a steward operation claim. */
+export interface StewardOperationClaim {
+  operationId: string;
+  action: StewardOperationAction;
+  state: StewardOperationState;
+  /** True when this caller owns execution of the operation. */
+  granted: boolean;
+  epoch: number;
+  part: number;
+}
+
+/** Completion of an in-place compaction the worker executed locally. Idempotent by `operationId`. */
 export interface CompleteCompactionInput {
+  operationId: string;
   decision: StewardDecision;
   /** Post-compaction context size; recorded as the steward recheck-gate base. */
   tokensAfter?: number | null | undefined;
 }
 
-/** Completion of a rollover the worker executed locally via `conversation.reset`. */
+/** Completion of a rollover the worker executed locally via `conversation.reset`. Idempotent by `operationId`. */
 export interface CompleteRolloverInput {
+  operationId: string;
   decision: StewardDecision;
 }
 
-/** The typed worker -> server bridge; implemented by `WorkbenchServer`. */
+/** The typed worker -> server bridge; implemented by `WorkbenchServer`. Every call is scoped by `sessionId`. */
 export interface WorkbenchBridge {
-  renderContext(botId: string): Promise<RenderedBotContext>;
-  memoryTool(botId: string, tool: MemoryToolName, input: MemoryToolInput): Promise<MemoryToolResult>;
-  evaluateSteward(botId: string, input: StewardInput): Promise<StewardDecision>;
-  completeCompaction(botId: string, input: CompleteCompactionInput): Promise<BotSessionRecord>;
-  completeRollover(botId: string, input: CompleteRolloverInput): Promise<BotSessionRecord>;
+  resolveBot(sessionId: string): Promise<ResolvedBot>;
+  botSession(sessionId: string): Promise<BotSessionRecord>;
+  renderContext(sessionId: string): Promise<RenderedBotContext>;
+  memoryTool(sessionId: string, tool: MemoryToolName, input: MemoryToolInput): Promise<MemoryToolResult>;
+  evaluateSteward(sessionId: string, input: StewardInput): Promise<StewardDecision>;
+  claimStewardOperation(sessionId: string, input: StewardOperationClaimInput): Promise<StewardOperationClaim>;
+  completeCompaction(sessionId: string, input: CompleteCompactionInput): Promise<BotSessionRecord>;
+  completeRollover(sessionId: string, input: CompleteRolloverInput): Promise<BotSessionRecord>;
 }

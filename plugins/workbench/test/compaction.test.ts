@@ -3,11 +3,15 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WorkbenchServer } from "../server.ts";
-import { createTempWorkbench } from "./helpers.ts";
+import {
+  FakeSessionAgent,
+  createFakeSessionHost,
+  createTempWorkbench,
+} from "./helpers.ts";
 
 const pluginDir = fileURLToPath(new URL("../", import.meta.url));
 
-describe("setCompaction({ enabled: false }) on the session agent", () => {
+describe("setCompaction({ conversation, compaction: { enabled: false } }) on the session agent", () => {
   it("disables automatic compaction immediately after Bot session creation", async () => {
     const tmp = createTempWorkbench();
     try {
@@ -17,14 +21,17 @@ describe("setCompaction({ enabled: false }) on the session agent", () => {
       assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1);
 
       const agent = tmp.fakeHost.agentFor("sess-1");
-      assert.deepEqual(agent.calls, [{ enabled: false }]);
+      assert.deepEqual(agent.calls, [{ conversation: "sess-1", compaction: { enabled: false } }]);
 
       // Re-ensuring a bound session does not recreate it, but re-applies
       // the setting idempotently through the agent.
       const again = await tmp.server.ensureBotSession("planner");
       assert.equal(again.sessionId, "sess-1");
       assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1);
-      assert.deepEqual(agent.calls, [{ enabled: false }, { enabled: false }]);
+      assert.deepEqual(agent.calls, [
+        { conversation: "sess-1", compaction: { enabled: false } },
+        { conversation: "sess-1", compaction: { enabled: false } },
+      ]);
     } finally {
       tmp.cleanup();
     }
@@ -42,12 +49,20 @@ describe("setCompaction({ enabled: false }) on the session agent", () => {
 
       const restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: tmp.fakeHost.host });
       try {
-        assert.deepEqual(await restarted.startupRecovery, ["sess-1"]);
+        assert.deepEqual(await restarted.startupRecovery, {
+          disabled: ["sess-1"],
+          failed: [],
+          missing: [],
+        });
         assert.equal(agent.calls.length, 2, "restart recovery must disable auto-compaction again");
-        assert.deepEqual(agent.calls[1], { enabled: false });
+        assert.deepEqual(agent.calls[1], { conversation: "sess-1", compaction: { enabled: false } });
         assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1, "recovery must not recreate sessions");
 
-        assert.deepEqual(await restarted.recoverBotSessionsOnStartup(), ["sess-1"]);
+        assert.deepEqual(await restarted.recoverBotSessionsOnStartup(), {
+          disabled: ["sess-1"],
+          failed: [],
+          missing: [],
+        });
         assert.equal(agent.calls.length, 3);
       } finally {
         restarted.close();
@@ -71,9 +86,63 @@ describe("setCompaction({ enabled: false }) on the session agent", () => {
 
       const restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: tmp.fakeHost.host });
       try {
-        assert.deepEqual(await restarted.startupRecovery, ["sess-prebound"]);
-        assert.deepEqual(tmp.fakeHost.agentFor("sess-prebound").calls, [{ enabled: false }]);
+        assert.deepEqual(await restarted.startupRecovery, {
+          disabled: ["sess-prebound"],
+          failed: [],
+          missing: [],
+        });
+        assert.deepEqual(tmp.fakeHost.agentFor("sess-prebound").calls, [
+          { conversation: "sess-prebound", compaction: { enabled: false } },
+        ]);
         assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 0);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("isolates per-Bot failures: throwing and missing agents never abort the rest", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      for (const [botId, sessionId] of [
+        ["alpha", "sess-alpha"],
+        ["beta", "sess-beta"],
+        ["gamma", "sess-gamma"],
+        ["delta", "sess-delta"],
+      ] as const) {
+        tmp.server.store.registerBot({
+          botId,
+          name: botId,
+          workspaceId: "ws-a",
+          sessionId,
+        });
+      }
+      tmp.server.close();
+
+      const good = new FakeSessionAgent();
+      const mixedHost = createFakeSessionHost((sessionId) => {
+        if (sessionId === "sess-beta") {
+          return {
+            async setCompaction(): Promise<void> {
+              throw new Error("agent exploded");
+            },
+          };
+        }
+        if (sessionId === "sess-gamma") return undefined;
+        return good;
+      });
+      const restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: mixedHost.host });
+      try {
+        const summary = await restarted.startupRecovery;
+        assert.deepEqual(summary.disabled, ["sess-alpha", "sess-delta"]);
+        assert.deepEqual(summary.failed, [{ botId: "beta", error: "agent exploded" }]);
+        assert.deepEqual(summary.missing, ["gamma"]);
+        assert.deepEqual(good.calls, [
+          { conversation: "sess-alpha", compaction: { enabled: false } },
+          { conversation: "sess-delta", compaction: { enabled: false } },
+        ]);
       } finally {
         restarted.close();
       }
@@ -89,6 +158,6 @@ describe("setCompaction({ enabled: false }) on the session agent", () => {
       assert.ok(!source.includes("Conversation.configure"), `${file} must not use Conversation.configure`);
     }
     const server = readFileSync(`${pluginDir}server.ts`, "utf8");
-    assert.match(server, /setCompaction\(\{ enabled: false \}\)/);
+    assert.match(server, /setCompaction\(\{\s*conversation:/);
   });
 });

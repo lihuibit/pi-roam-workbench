@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -74,8 +75,26 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
   compactions      INTEGER NOT NULL DEFAULT 0,
   base_tokens      INTEGER NOT NULL DEFAULT 0,
   pending_rollover TEXT,
+  pending_compaction TEXT,
   updated_at       INTEGER NOT NULL
 );
+
+-- PR-4 QA: one claimed steward operation per Bot at a time. 'pending'
+-- is sweep-recorded intent no executor has adopted yet; 'claimed' is
+-- owned by the executing worker; 'completed' is terminal, so duplicate
+-- completion calls by operationId never re-advance part/epoch.
+CREATE TABLE IF NOT EXISTS steward_operations (
+  operation_id    TEXT PRIMARY KEY,
+  bot_id          TEXT NOT NULL,
+  action          TEXT NOT NULL CHECK (action IN ('compact', 'switch')),
+  state           TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'completed')),
+  reason          TEXT,
+  expected_epoch  INTEGER NOT NULL,
+  expected_part   INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  completed_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS steward_operations_bot ON steward_operations (bot_id, created_at);
 
 CREATE TABLE IF NOT EXISTS parts (
   bot_id     TEXT NOT NULL,
@@ -114,12 +133,23 @@ function migrateEpisodesSourceColumn(db: DatabaseSync): void {
   }
 }
 
+/** PR-4 QA: existing databases gain `bot_sessions.pending_compaction` via ALTER. */
+function migrateBotSessionsColumns(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(bot_sessions)").all() as Array<{
+    name: string;
+  }>;
+  if (!columns.some((column) => column.name === "pending_compaction")) {
+    db.exec("ALTER TABLE bot_sessions ADD COLUMN pending_compaction TEXT");
+  }
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   applyPragmas(db);
   db.exec(SCHEMA_SQL);
   migrateEpisodesSourceColumn(db);
+  migrateBotSessionsColumns(db);
   return db;
 }
 
@@ -150,7 +180,41 @@ export interface BotSessionRecord {
   compactions: number;
   base_tokens: number;
   pending_rollover: string | null;
+  /** JSON `{operationId, reason}` for a sweep-recorded compaction awaiting execution, else null. */
+  pending_compaction: string | null;
   updated_at: number;
+}
+
+export type StewardOperationAction = "compact" | "switch";
+export type StewardOperationState = "pending" | "claimed" | "completed";
+
+export interface StewardOperationRecord {
+  operation_id: string;
+  bot_id: string;
+  action: StewardOperationAction;
+  state: StewardOperationState;
+  reason: string | null;
+  expected_epoch: number;
+  expected_part: number;
+  created_at: number;
+  completed_at: number | null;
+}
+
+export interface ClaimStewardOperationInput {
+  botId: string;
+  action: StewardOperationAction;
+  /** Resume token: re-claims this exact operation (retry after a failed completion). */
+  operationId?: string | null;
+  reason?: string | null;
+  /** `pending` records sweep intent for a later executor; default `claimed`. */
+  initialState?: "pending" | "claimed" | undefined;
+  now?: number;
+}
+
+export interface ClaimStewardOperationResult {
+  operation: StewardOperationRecord;
+  /** True when this caller owns execution of the returned operation. */
+  granted: boolean;
 }
 
 export interface PartRecord {
@@ -237,6 +301,7 @@ function mapBotSession(row: Record<string, unknown>): BotSessionRecord {
     compactions: asNumber(row.compactions),
     base_tokens: asNumber(row.base_tokens),
     pending_rollover: asStringOrNull(row.pending_rollover),
+    pending_compaction: asStringOrNull(row.pending_compaction),
     updated_at: asNumber(row.updated_at),
   };
 }
@@ -330,8 +395,8 @@ export function ensureBotSession(db: DatabaseSync, input: EnsureBotSessionInput)
     }
     db.prepare(
       `INSERT INTO bot_sessions
-         (bot_id, session_id, part, epoch, state, compactions, base_tokens, pending_rollover, updated_at)
-       VALUES (?, ?, 1, 1, 'normal', 0, 0, NULL, ?)`,
+         (bot_id, session_id, part, epoch, state, compactions, base_tokens, pending_rollover, pending_compaction, updated_at)
+       VALUES (?, ?, 1, 1, 'normal', 0, 0, NULL, NULL, ?)`,
     ).run(botId, sessionId, now);
     db.prepare(
       `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
@@ -426,6 +491,7 @@ export function recordCompaction(
      SET compactions = compactions + 1,
          epoch = epoch + 1,
          base_tokens = COALESCE(?, base_tokens),
+         pending_compaction = NULL,
          state = 'normal',
          updated_at = ?
      WHERE bot_id = ?`,
@@ -470,7 +536,8 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     db.prepare(
       `UPDATE bot_sessions
        SET session_id = ?, part = ?, epoch = epoch + 1, compactions = 0,
-           base_tokens = 0, state = 'normal', pending_rollover = NULL, updated_at = ?
+           base_tokens = 0, state = 'normal', pending_rollover = NULL,
+           pending_compaction = NULL, updated_at = ?
        WHERE bot_id = ?`,
     ).run(sessionId, nextPart, now, botId);
     db.prepare(
@@ -481,4 +548,149 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     if (!newPart) throw new Error(`Failed to open part ${nextPart} for bot: ${botId}`);
     return { session: requireBotSession(db, botId), closedPart, newPart };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Claimed steward operations (PR-4 QA): exactly one in-flight operation
+// per Bot. `claimStewardOperation` creates or adopts the operation and
+// reports whether this caller owns execution; completion is idempotent
+// by operationId, so a duplicate `complete*` call can never re-advance
+// part/epoch. The pending-intent columns mirror the in-flight operation
+// for the action kind, so intent survives restarts.
+// ---------------------------------------------------------------------------
+
+export function setPendingCompaction(
+  db: DatabaseSync,
+  botId: string,
+  value: { operationId: string; reason?: string | null } | null,
+  now?: number,
+): BotSessionRecord {
+  requireBotSession(db, botId);
+  db.prepare("UPDATE bot_sessions SET pending_compaction = ?, updated_at = ? WHERE bot_id = ?").run(
+    value ? JSON.stringify({ operationId: value.operationId, reason: value.reason ?? null }) : null,
+    resolveNow(now),
+    botId,
+  );
+  return requireBotSession(db, botId);
+}
+
+function mapStewardOperation(row: Record<string, unknown>): StewardOperationRecord {
+  return {
+    operation_id: String(row.operation_id),
+    bot_id: String(row.bot_id),
+    action: row.action as StewardOperationAction,
+    state: row.state as StewardOperationState,
+    reason: asStringOrNull(row.reason),
+    expected_epoch: asNumber(row.expected_epoch),
+    expected_part: asNumber(row.expected_part),
+    created_at: asNumber(row.created_at),
+    completed_at: asNumberOrNull(row.completed_at),
+  };
+}
+
+export function getStewardOperation(
+  db: DatabaseSync,
+  operationId: string,
+): StewardOperationRecord | undefined {
+  const row = db.prepare("SELECT * FROM steward_operations WHERE operation_id = ?").get(operationId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapStewardOperation(row) : undefined;
+}
+
+function requireStewardOperation(db: DatabaseSync, operationId: string): StewardOperationRecord {
+  const operation = getStewardOperation(db, operationId);
+  if (!operation) throw new Error(`Unknown steward operation: ${operationId}`);
+  return operation;
+}
+
+/**
+ * Claim (or adopt/resume) the Bot's single in-flight steward operation.
+ * A fresh claim is `claimed` (or `pending` when `initialState` says so,
+ * for sweep-recorded intent). A concurrent fresh claim while one is
+ * `claimed` returns it with `granted: false`. Passing `operationId`
+ * resumes that exact operation — the retry path after local execution
+ * succeeded but completion bookkeeping failed.
+ */
+export function claimStewardOperation(
+  db: DatabaseSync,
+  input: ClaimStewardOperationInput,
+): ClaimStewardOperationResult {
+  const botId = requireNonEmpty(input.botId, "botId");
+  if (input.action !== "compact" && input.action !== "switch") {
+    throw new RangeError(`Invalid steward operation action: ${input.action}`);
+  }
+  const now = resolveNow(input.now);
+  return inTransaction(db, () => {
+    const session = requireBotSession(db, botId);
+    if (input.operationId) {
+      const existing = requireStewardOperation(db, input.operationId);
+      if (existing.bot_id !== botId) {
+        throw new Error(`Steward operation ${input.operationId} belongs to bot ${existing.bot_id}, not ${botId}`);
+      }
+      if (existing.state === "completed") return { operation: existing, granted: false };
+      if (existing.state === "pending") {
+        db.prepare("UPDATE steward_operations SET state = 'claimed' WHERE operation_id = ?").run(
+          existing.operation_id,
+        );
+        return { operation: requireStewardOperation(db, existing.operation_id), granted: true };
+      }
+      return { operation: existing, granted: true };
+    }
+    const inFlight = db
+      .prepare(
+        `SELECT * FROM steward_operations
+         WHERE bot_id = ? AND state IN ('pending', 'claimed')
+         ORDER BY created_at ASC, operation_id ASC LIMIT 1`,
+      )
+      .get(botId) as Record<string, unknown> | undefined;
+    if (inFlight) {
+      const operation = mapStewardOperation(inFlight);
+      const adoptable =
+        operation.state === "pending" && operation.action === input.action && input.initialState !== "pending";
+      if (adoptable) {
+        db.prepare("UPDATE steward_operations SET state = 'claimed' WHERE operation_id = ?").run(
+          operation.operation_id,
+        );
+        return { operation: requireStewardOperation(db, operation.operation_id), granted: true };
+      }
+      return { operation, granted: false };
+    }
+    const operationId = randomUUID();
+    const state: StewardOperationState = input.initialState ?? "claimed";
+    const reason = input.reason ?? null;
+    db.prepare(
+      `INSERT INTO steward_operations
+         (operation_id, bot_id, action, state, reason, expected_epoch, expected_part, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(operationId, botId, input.action, state, reason, session.epoch, session.part, now);
+    if (input.action === "compact") {
+      db.prepare("UPDATE bot_sessions SET pending_compaction = ?, updated_at = ? WHERE bot_id = ?").run(
+        JSON.stringify({ operationId, reason }),
+        now,
+        botId,
+      );
+    } else if (reason !== null) {
+      db.prepare("UPDATE bot_sessions SET pending_rollover = ?, updated_at = ? WHERE bot_id = ?").run(
+        reason,
+        now,
+        botId,
+      );
+    }
+    return { operation: requireStewardOperation(db, operationId), granted: state === "claimed" };
+  });
+}
+
+/** Mark an operation completed; already-completed operations return as-is (idempotent). */
+export function completeStewardOperation(
+  db: DatabaseSync,
+  operationId: string,
+  now?: number,
+): StewardOperationRecord {
+  const existing = requireStewardOperation(db, operationId);
+  if (existing.state === "completed") return existing;
+  db.prepare(
+    "UPDATE steward_operations SET state = 'completed', completed_at = ? WHERE operation_id = ?",
+  ).run(resolveNow(now), operationId);
+  return requireStewardOperation(db, operationId);
 }

@@ -3,17 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openMemory, type Memory } from "../../../packages/memory-core/src/index.ts";
 import type {
-  CompactionSettings,
+  Context,
   DurableConversation,
+  FacetSelf,
+  Harness,
   MakeWorkspaceInput,
-  RequestMessage,
+  Message,
   SessionAgent,
   SessionHost,
+  SetCompactionInput,
+  TaskId,
   ToolRegistration,
-  ToolRegistry,
-  WorkerHooks,
 } from "../host.ts";
-import { WorkbenchServer } from "../server.ts";
+import { WorkbenchServer, type WorkbenchServerOptions } from "../server.ts";
+import type { BotWorker } from "../worker.ts";
 import { WorkbenchStore } from "../store.ts";
 
 export interface TempStore {
@@ -49,14 +52,14 @@ export function reopenStore(dataDir: string): WorkbenchStore {
   return new WorkbenchStore({ dataDir });
 }
 
-// -- PR-4 fakes ---------------------------------------------------------------
+// -- PR-4 QA fakes --------------------------------------------------------------
 
-/** Records every `setCompaction` call for assertions. */
+/** Records every `setCompaction` input for assertions. */
 export class FakeSessionAgent implements SessionAgent {
-  readonly calls: CompactionSettings[] = [];
+  readonly calls: SetCompactionInput[] = [];
 
-  async setCompaction(compaction: CompactionSettings): Promise<void> {
-    this.calls.push({ ...compaction });
+  async setCompaction(input: SetCompactionInput): Promise<void> {
+    this.calls.push({ conversation: input.conversation, compaction: input.compaction ? { ...input.compaction } : null });
   }
 }
 
@@ -67,7 +70,9 @@ export interface FakeSessionHost {
   agentFor(sessionId: string): FakeSessionAgent;
 }
 
-export function createFakeSessionHost(): FakeSessionHost {
+export function createFakeSessionHost(
+  respond?: (sessionId: string) => SessionAgent | undefined,
+): FakeSessionHost {
   const agents = new Map<string, FakeSessionAgent>();
   const makeWorkspaceCalls: MakeWorkspaceInput[] = [];
   const agentFor = (sessionId: string): FakeSessionAgent => {
@@ -87,66 +92,99 @@ export function createFakeSessionHost(): FakeSessionHost {
         makeWorkspaceCalls.push(input);
         return { sessionId: `sess-${makeWorkspaceCalls.length}` };
       },
-      sessionAgent(sessionId: string): SessionAgent {
-        return agentFor(sessionId);
+      sessionAgent(sessionId: string): SessionAgent | undefined {
+        return respond ? respond(sessionId) : agentFor(sessionId);
       },
     },
   };
-}
-
-/** Records registered tools and executes them by name. */
-export class FakeToolRegistry implements ToolRegistry {
-  readonly registrations: ToolRegistration[] = [];
-
-  register(tool: ToolRegistration): void {
-    this.registrations.push(tool);
-  }
-
-  names(): string[] {
-    return this.registrations.map((tool) => tool.name);
-  }
-
-  async execute(name: string, input: Record<string, unknown>): Promise<unknown> {
-    const tool = this.registrations.find((candidate) => candidate.name === name);
-    if (!tool) throw new Error(`Tool not registered: ${name}`);
-    return tool.execute(input);
-  }
 }
 
 /**
  * A durable conversation fake: `transcript` is the continuous durable
  * record (compact/reset never rewrite history; reset appends the
  * handoff and opens a fresh active context), `active` is what the next
- * request is built from.
+ * request is built from. `compact` returns a task id settled through
+ * the fake harness's `waitForTask`.
  */
 export class FakeConversation implements DurableConversation {
-  transcript: RequestMessage[];
-  active: RequestMessage[];
-  readonly compactCalls: string[] = [];
-  readonly resetCalls: string[] = [];
-  hooks: WorkerHooks | null = null;
+  readonly id: string;
+  transcript: Message[];
+  active: Message[];
+  readonly compactCalls: Array<{ instructions: string | undefined; context: Context }> = [];
+  readonly resetCalls: Array<{ handoff: string | undefined; context: Context }> = [];
+  private taskCounter = 0;
 
-  constructor(messages: RequestMessage[]) {
+  constructor(id: string, messages: Message[]) {
+    this.id = id;
     this.transcript = messages.map((message) => ({ ...message }));
     this.active = messages.map((message) => ({ ...message }));
   }
 
-  async compact(instructions: string): Promise<void> {
-    this.compactCalls.push(instructions);
+  async compact(instructions: string | undefined, context: Context): Promise<TaskId> {
+    this.compactCalls.push({ instructions, context });
+    this.taskCounter += 1;
+    return `task-${this.taskCounter}`;
   }
 
-  async reset(handoff: string): Promise<void> {
-    this.resetCalls.push(handoff);
-    const message: RequestMessage = { role: "user", content: handoff };
+  async reset(handoff: string | undefined, context: Context): Promise<void> {
+    this.resetCalls.push({ handoff, context });
+    const message: Message = { role: "user", content: handoff ?? "", timestamp: 0 };
     this.transcript.push(message);
     this.active = [message];
   }
 
-  /** The outgoing request: hook-rewritten when hooks are set, else the active messages. */
-  async nextRequest(): Promise<RequestMessage[]> {
-    if (!this.hooks) return this.active.map((message) => ({ ...message }));
-    return this.hooks.beforeRequest({ messages: this.active });
+  async context(): Promise<{ messages: readonly Message[] }> {
+    return { messages: this.active };
   }
+}
+
+/** The harness fake: hands out one conversation and settles compaction tasks immediately. */
+export class FakeHarness implements Harness {
+  readonly conversationId: string;
+  readonly conversationFake: FakeConversation;
+  readonly waitForTaskCalls: Array<{ taskId: TaskId; context: Context }> = [];
+
+  constructor(conversation: FakeConversation) {
+    this.conversationFake = conversation;
+    this.conversationId = conversation.id;
+  }
+
+  async conversation(id: string): Promise<DurableConversation | undefined> {
+    return id === this.conversationId ? this.conversationFake : undefined;
+  }
+
+  async waitForTask(taskId: TaskId, context: Context): Promise<unknown> {
+    this.waitForTaskCalls.push({ taskId, context });
+    return { taskId, status: "done" };
+  }
+}
+
+/** Captures facet contributions for wiring assertions. */
+export class FakeFacetSelf implements FacetSelf {
+  readonly contributions: Array<{ registry: unknown; value: unknown }> = [];
+
+  contribute(registry: unknown, value: unknown): void {
+    this.contributions.push({ registry, value });
+  }
+}
+
+/** Finds a tool in a worker's extension by name. */
+export function extensionTool(worker: BotWorker, name: string): ToolRegistration {
+  const tool = worker.extension().tools?.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`Tool not in extension: ${name}`);
+  return tool;
+}
+
+/** Executes an extension tool the way the harness would, returning its structured output. */
+export async function callTool(
+  worker: BotWorker,
+  name: string,
+  args: Record<string, unknown>,
+  conversationId: string,
+): Promise<unknown> {
+  const tool = extensionTool(worker, name);
+  const result = await tool.execute(args, { conversationId }, {});
+  return result.structuredOutput;
 }
 
 export interface TempWorkbench {
@@ -157,11 +195,13 @@ export interface TempWorkbench {
   cleanup: () => void;
 }
 
-export function createTempWorkbench(): TempWorkbench {
+export function createTempWorkbench(
+  serverOptions: Omit<WorkbenchServerOptions, "dataDir" | "sessionHost"> = {},
+): TempWorkbench {
   const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-server-"));
   const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-proj-"));
   const fakeHost = createFakeSessionHost();
-  const server = new WorkbenchServer({ dataDir, sessionHost: fakeHost.host });
+  const server = new WorkbenchServer({ dataDir, sessionHost: fakeHost.host, ...serverOptions });
   server.store.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: projectDir });
   return {
     server,

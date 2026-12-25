@@ -1,17 +1,16 @@
 // Host-facing structural types, kept local so this plugin type-checks
-// and tests standalone (no Pi Roam or React package required). The shapes
-// mirror Pi Roam 1.11.0: `defineFacet(setup)` answers `{ setup }`, and a
-// Bot's session is a `SessionWorkspace` made through the host's
-// `makeWorkspace` — encapsulated here behind `SessionHost` so the server
-// can be driven by an injected fake in unit tests.
-//
-// PR-4 adds the worker-side adapters: the session agent that disables a
-// Bot session's automatic compaction (`setCompaction({ enabled: false })`
-// — the harness-written conversation configuration is never touched
-// directly), the harness's durable conversation (`compact` / `reset`),
-// tool registration, and the generation hooks the worker registers.
+// and tests standalone (no Pi Roam or React package required). Every
+// shape mirrors Pi Roam 1.11.0 / `@earendil-works/pi-durable` 1.11.0
+// verbatim where it matters: `defineFacet(setup)` answers `{ setup }`;
+// a Bot session agent takes `setCompaction({ conversation, compaction })`;
+// generation hooks return `{ messages }`, compaction hooks return
+// `{ kind: "summary", summary } | { kind: "decline" }`, `onRunEnd` is a
+// non-blocking observer over `RunEnd`, and `conversation.compact(...)`
+// returns a `TaskId` settled via `harness.waitForTask(...)`. The small
+// registry slots at the bottom stand in for the chord `Registry`
+// constants Pi Roam provides (`SessionHarness`, `HarnessPlugins`) so
+// headless tests drive the exact contract real wiring uses.
 
-import type { HandoffInput, StewardDecision } from "../../packages/memory-core/src/index.ts";
 import type { WorkbenchBridge } from "./contract.ts";
 
 /** What a facet's setup may serve on its host (Pi Roam `FacetHost`, structural subset). */
@@ -45,20 +44,32 @@ export interface MakeWorkspaceInput {
   shared: false;
 }
 
-/** Compaction settings handed to the session agent (structural subset). */
+/** A conversation's key (real type is a branded string; structural subset). */
+export type ConversationKey = string;
+
+/** Per-conversation compaction settings (sessions contract, structural subset). */
 export interface CompactionSettings {
-  enabled: boolean;
+  enabled?: boolean | undefined;
+  reserveTokens?: number | undefined;
+  keepRecentTokens?: number | undefined;
+  backgroundTokens?: number | undefined;
+}
+
+/** Input to the session agent's `setCompaction` method (sessions contract, verbatim). */
+export interface SetCompactionInput {
+  conversation: ConversationKey;
+  compaction: CompactionSettings | null;
 }
 
 /**
  * The session agent for one Pi Roam session. `setCompaction` is the only
- * supported way to disable automatic compaction for a Bot session: the
- * `{ enabled: false }` setting outranks upper-level settings, and the
- * host harness re-applies per-session settings on its own, so a direct
- * write to the durable conversation would be overwritten.
+ * supported way to disable automatic compaction for a Bot session: its
+ * `{ enabled: false }` outranks upper-level settings, and the host
+ * harness re-applies per-session settings on its own, so a direct write
+ * to the durable conversation would be overwritten.
  */
 export interface SessionAgent {
-  setCompaction(compaction: CompactionSettings): void | Promise<void>;
+  setCompaction(input: SetCompactionInput): void | Promise<void>;
 }
 
 /** The host adapter over Pi Roam's `makeWorkspace(SessionWorkspace, …)` and session agents. */
@@ -72,40 +83,225 @@ export interface SessionHost {
   sessionAgent?(sessionId: string): SessionAgent | undefined;
 }
 
+// ---------------------------------------------------------------------------
+// pi-durable shapes (1.11.0): context token, messages, hooks, tasks.
+// ---------------------------------------------------------------------------
+
+/** The opaque chord `Context` token hooks and conversations receive (structural: any object). */
+export type Context = object;
+
+export type TaskId = string;
+export type ConversationId = string;
+
+export interface TextContent {
+  type: "text";
+  text: string;
+}
+
+/** A non-text content block (tool call, thinking, image, …), structural subset. */
+export interface ContentBlock {
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface SystemMessage {
+  role: "system";
+  content: string | TextContent[];
+  timestamp: number;
+}
+
+export interface UserMessage {
+  role: "user";
+  content: string | Array<TextContent | ContentBlock>;
+  timestamp: number;
+}
+
+export interface AssistantMessage {
+  role: "assistant";
+  content: ContentBlock[];
+  timestamp: number;
+  usage?: { totalTokens?: number | undefined } | undefined;
+}
+
+export interface ToolResultMessage {
+  role: "toolResult";
+  toolCallId: string;
+  toolName: string;
+  content: ContentBlock[];
+  isError: boolean;
+  timestamp: number;
+}
+
+/** pi-ai's `Message` union, structural subset. */
+export type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage;
+
+/** What a generation hook may use (pi-durable `HookApi`, structural subset). */
+export interface HookApi {
+  readonly conversationId: ConversationId;
+  now(): number;
+}
+
+/** What an `onRunEnd` hook may use (pi-durable `RunEndApi`, structural subset). */
+export interface RunEndApi {
+  readonly conversationId: ConversationId;
+  now(): number;
+}
+
+export type RunFailureReason =
+  | "model_error"
+  | "no_model"
+  | "aborted"
+  | "reset"
+  | "faulted"
+  | "orphaned"
+  | "interrupted"
+  | "restart_limit"
+  | "nothing_to_answer"
+  | "turn_limit";
+
+export type RunCut = "aborted" | "faulted" | "orphaned" | "restart_limit";
+
+/** How a run ended, for `onRunEnd` hooks (pi-durable `RunEnd`, verbatim kinds). */
+export type RunEnd =
+  | {
+      readonly kind: "answered";
+      readonly taskId: TaskId;
+      readonly cut?: RunCut | undefined;
+      readonly first?: string | undefined;
+      readonly answer?: string | undefined;
+      readonly last?: string | undefined;
+    }
+  | {
+      readonly kind: "unanswered";
+      readonly reason: RunFailureReason;
+      readonly detail?: string | undefined;
+      readonly taskId: TaskId;
+      readonly first?: string | undefined;
+      readonly last?: string | undefined;
+    };
+
+/** Hooks of the built-in generation task (pi-durable `GenerationHooks`, subset). */
+export interface GenerationHooks {
+  beforeRequest(
+    request: { readonly messages: readonly Message[] },
+    api: HookApi,
+    context: Context,
+  ): { readonly messages: readonly Message[] } | undefined | Promise<{ readonly messages: readonly Message[] } | undefined>;
+  /** Observe-only, never awaited by the host: schedule work, do not block. */
+  onRunEnd(end: RunEnd, api: RunEndApi, context: Context): void | Promise<void>;
+}
+
+/** Input to `beforeCompact` (pi-durable `CompactionHooks`, structural subset). */
+export interface BeforeCompactRequest {
+  readonly reason?: string | undefined;
+  readonly messages?: readonly Message[] | undefined;
+  readonly instructions?: string | undefined;
+}
+
+export type BeforeCompactResult =
+  | { readonly kind: "summary"; readonly summary: string }
+  | { readonly kind: "decline" };
+
+/** Hooks of the built-in compaction task (pi-durable `CompactionHooks`, subset). */
+export interface CompactionHooks {
+  beforeCompact(
+    compaction: BeforeCompactRequest,
+    api: HookApi,
+    context: Context,
+  ): BeforeCompactResult | undefined | Promise<BeforeCompactResult | undefined>;
+}
+
+/** A built-in task a hook registration targets, matched by name. */
+export interface TaskToken {
+  readonly name: string;
+}
+
+export const GenerationTask: TaskToken = { name: "pi.generation" };
+export const CompactionTask: TaskToken = { name: "pi.compaction" };
+
+/** Built by `hook()`; matches tasks by name. */
+export interface HookRegistration {
+  readonly task: string;
+  readonly handlers: object;
+}
+
+/** Hook handlers for tasks with `task`'s name (pi-durable `define.hook`). */
+export function hook<K extends TaskToken>(task: K, handlers: object): HookRegistration {
+  return { task: task.name, handlers };
+}
+
+/** What a tool execution may use (pi-durable `ToolExecutionApi`, structural subset). */
+export interface ToolExecutionApi {
+  readonly conversationId: ConversationId;
+}
+
+/** What a tool returns (pi-durable `ToolExecutionResult`, structural subset). */
+export interface ToolExecutionResult {
+  readonly output?: ContentBlock[] | undefined;
+  readonly structuredOutput?: unknown;
+  readonly isError?: boolean | undefined;
+}
+
+/** An executable tool registered in an extension (pi-durable `ToolRegistration`, subset). */
+export interface ToolRegistration {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: {
+    readonly type: "object";
+    readonly properties?: Readonly<Record<string, unknown>> | undefined;
+    readonly additionalProperties?: boolean | undefined;
+  };
+  execute(
+    args: Record<string, unknown>,
+    api: ToolExecutionApi,
+    context: Context,
+  ): Promise<ToolExecutionResult>;
+}
+
+/** Identity function that types a tool (pi-durable `defineTool`). */
+export function defineTool(tool: ToolRegistration): ToolRegistration {
+  return tool;
+}
+
+/** A durable extension: namespaced tools plus task hook registrations. */
+export interface Extension {
+  readonly name: string;
+  readonly tools?: readonly ToolRegistration[] | undefined;
+  readonly hooks?: readonly HookRegistration[] | undefined;
+}
+
+/** Identity function that types an extension (pi-durable `defineExtension`). */
+export function defineExtension(extension: Extension): Extension {
+  return extension;
+}
+
 /**
  * A Bot session's durable conversation, reached inside the session's own
- * worker through the harness registry. `compact` writes an in-place
- * checkpoint; `reset` opens a new part with a handoff pack (the durable
- * transcript itself stays continuous). Neither is reachable from the
- * server facet.
+ * worker through the harness. `compact` admits a manual compaction task
+ * and resolves with its `TaskId` (settle it via `Harness.waitForTask`);
+ * `reset` admits a `pi.reset` carrying the handoff as a user message.
+ * Neither is reachable from the server facet.
  */
 export interface DurableConversation {
-  compact(instructions: string): Promise<void>;
-  reset(handoff: string): Promise<void>;
+  readonly id: ConversationId;
+  compact(instructions: string | undefined, context: Context): Promise<TaskId>;
+  reset(handoff: string | undefined, context: Context): Promise<void>;
+  /** Current model context view (pi-durable `Conversation.context`, structural subset). */
+  context?(context: Context): Promise<{ readonly messages: readonly Message[] } | undefined>;
 }
 
-/** The host's session harness registry: session id -> durable conversation. */
-export interface SessionHarness {
-  conversation(sessionId: string): DurableConversation;
+/** Durable's harness, structural subset (pi-roam `OpenHarness.durable`). */
+export interface Harness {
+  conversation(id: ConversationId, context: Context): Promise<DurableConversation | undefined>;
+  waitForTask(taskId: TaskId, context: Context): Promise<unknown>;
 }
 
-/** One request message (structural subset of the durable generation hooks). */
-export interface RequestMessage {
-  role: string;
-  content: string;
+/** The session's open harness (pi-roam `OpenHarness`, structural subset). */
+export interface OpenHarness {
+  readonly durable: Harness;
 }
 
-/** Input to `beforeRequest`: this request's messages only, never persisted. */
-export interface BeforeRequestInput {
-  messages: RequestMessage[];
-}
-
-/** Input to `beforeCompact`: optional caller instructions for the checkpoint. */
-export interface BeforeCompactInput {
-  instructions?: string | undefined;
-}
-
-/** Usage and steward signals delivered when a Bot run ends. */
+/** Resolved steward metrics for one evaluation (internal to the worker/server loop). */
 export interface RunEndMetrics {
   /** Current context size in tokens. */
   contextTokens: number;
@@ -123,38 +319,33 @@ export interface RunEndMetrics {
   now?: number | undefined;
 }
 
-/** The generation hooks a Bot worker registers with its harness. */
-export interface WorkerHooks {
-  beforeRequest(input: BeforeRequestInput): Promise<RequestMessage[]>;
-  beforeCompact(input: BeforeCompactInput): Promise<string>;
-  onRunEnd(metrics: RunEndMetrics): Promise<StewardDecision | null>;
+// ---------------------------------------------------------------------------
+// Registry slots: structural stand-ins for the chord `Registry` constants
+// Pi Roam provides to facets (`SessionHarness`, `HarnessPlugins`) and for
+// this plugin's own server bridge. Real wiring substitutes the host's
+// registries; headless tests write/read the same slots.
+// ---------------------------------------------------------------------------
+
+export interface RegistrySlot<T> {
+  read(): T | undefined;
+  write(value: T): void;
 }
 
-/** A tool registration handed to the host's tool registry. */
-export interface ToolRegistration {
-  name: string;
-  description: string;
-  execute(input: Record<string, unknown>): Promise<unknown>;
+export function createRegistrySlot<T>(): RegistrySlot<T> {
+  let value: T | undefined;
+  return {
+    read: () => value,
+    write: (next: T) => {
+      value = next;
+    },
+  };
 }
 
-/** The host's per-session tool registry. */
-export interface ToolRegistry {
-  register(tool: ToolRegistration): void;
-}
+/** The open harness registry (real: pi-roam harness contract's `SessionHarness`). */
+export const SessionHarness = createRegistrySlot<OpenHarness>();
 
-/**
- * The worker facet host when Pi Roam supplies the PR-4 adapters. Every
- * field is optional: a bare PR-3 facet host carries none of them and the
- * worker facet stays a no-op skeleton.
- */
-export interface WorkerFacetHost extends FacetHost {
-  botId?: string | undefined;
-  workspaceId?: string | undefined;
-  sessionId?: string | undefined;
-  bridge?: WorkbenchBridge | undefined;
-  sessionHarness?: SessionHarness | undefined;
-  tools?: ToolRegistry | undefined;
-  contextTokens?: (() => number) | undefined;
-  handoffInput?: (() => HandoffInput) | undefined;
-  registerHooks?: ((hooks: WorkerHooks) => void) | undefined;
-}
+/** Extensions installed in every conversation of the session (real: harness contract's `HarnessPlugins`). */
+export const HarnessPlugins = createRegistrySlot<readonly Extension[]>();
+
+/** This plugin's worker↔server bridge, served by the server facet. */
+export const serverBridge = createRegistrySlot<WorkbenchBridge>();
