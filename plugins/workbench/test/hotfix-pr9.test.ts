@@ -440,7 +440,7 @@ describe("PR #9: createWorkspaceBot rollback and sessionId===null retry", () => 
       workspaces: [
         {
           workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/a", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
-          bots: [
+          agentSessions: [], bots: [
             {
               bot: { botId: "unbound", name: "Unbound", role: "", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: null },
               session: null,
@@ -582,7 +582,7 @@ describe("PR #9: rail wrapper unbound-Bot click initializes + opens (or shows er
     workspaces: [
       {
         workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/a", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
-        bots: [
+        agentSessions: [], bots: [
           {
             bot: { botId: "unbound", name: "Unbound", role: "", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId },
             session: null,
@@ -677,7 +677,7 @@ describe("PR #9: WorkbenchCommandHoldWrapper conventions save submits the edited
       workspaces: [
         {
           workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/a", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
-          bots: [
+          agentSessions: [], bots: [
             {
               bot: { botId: "planner", name: "Planner", role: "", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: "sess-1" },
               session: null,
@@ -745,7 +745,7 @@ describe("PR #9: locale consistency (no mixed EN/ZH)", () => {
       workspaces: [
         {
           workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/a", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
-          bots: [
+          agentSessions: [], bots: [
             {
               bot: { botId: "unbound", name: "Unbound", role: "", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: null },
               session: null,

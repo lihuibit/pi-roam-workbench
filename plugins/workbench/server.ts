@@ -55,11 +55,19 @@ import {
   type CognitionPanelView,
   type CognitionRollbackResult,
   type ConventionsView,
+  type CreateBotInput,
+  type CreateWorkspaceAgentSessionInput,
   type CreateWorkspaceBotInput,
+  type CreateWorkspaceInput,
+  type HandOffAgentSessionInput,
+  type HandOffAgentSessionResult,
   type SaveConventionsResult,
   type WorkbenchBotView,
   type WorkbenchSnapshot,
   type WorkbenchUiMethodName,
+  type WorkspaceRecord,
+  type WorkspaceSessionListItem,
+  type WorkspaceSessionRecord,
   type CancelDelegationInput,
   type CheckDelegationInput,
   type CheckDelegationResult,
@@ -1019,7 +1027,11 @@ export class WorkbenchServer implements WorkbenchBridge {
         .listBots()
         .filter((bot) => bot.workspaceId === workspace.workspaceId)
         .map((bot) => this.workbenchBotView(bot));
-      return { workspace, bots };
+      return {
+        workspace,
+        bots,
+        agentSessions: this.store.listWorkspaceSessions(workspace.workspaceId),
+      };
     });
     return { workspaces };
   }
@@ -1181,6 +1193,292 @@ export class WorkbenchServer implements WorkbenchBridge {
   async ensureBotSessionView(botId: string, sessionHost?: SessionHost): Promise<WorkbenchBotView> {
     const bot = await this.ensureBotSession(botId, sessionHost);
     return this.workbenchBotView(bot);
+  }
+
+  /**
+   * PR #10: register a Workspace on its own — no Bot required. The
+   * Workspace is a first-class entity bound to a local folder and is
+   * fully usable (Agent Sessions included) with zero Bots.
+   */
+  async createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceRecord> {
+    if (!input || typeof input !== "object") {
+      throw new TypeError("createWorkspace requires a workspace input");
+    }
+    return this.store.registerWorkspace(input);
+  }
+
+  /**
+   * PR #10: register a Bot bound to an existing Workspace, or create
+   * the Workspace alongside it — the decoupled counterpart of
+   * `createWorkspaceBot` (which always creates both). Registration
+   * rolls back exactly like `createWorkspaceBot` when Bot-session
+   * creation fails (an unbound Bot row and a just-created, still
+   * Bot-less Workspace are removed; a session that WAS bound is kept
+   * for the rail's retry).
+   */
+  async createBot(input: CreateBotInput, sessionHost?: SessionHost): Promise<WorkbenchBotView> {
+    if (sessionHost) {
+      return this.runWithSessionHost(sessionHost, () => this.createBot(input));
+    }
+    if (!input || typeof input !== "object" || !input.bot) {
+      throw new TypeError("createBot requires { bot }");
+    }
+    const workspaceId = input.bot.workspaceId;
+    let workspaceCreated = false;
+    if (input.workspace != null) {
+      if (input.workspace.workspaceId !== workspaceId) {
+        throw new TypeError(
+          `createBot workspace.id ${input.workspace.workspaceId} does not match bot.workspaceId ${workspaceId}`,
+        );
+      }
+      if (this.store.getWorkspace(workspaceId) === undefined) {
+        this.store.registerWorkspace(input.workspace);
+        workspaceCreated = true;
+      }
+    }
+    let botCreated = false;
+    try {
+      this.store.registerBot(input.bot);
+      botCreated = true;
+      const bot = await this.ensureBotSession(input.bot.botId);
+      return this.workbenchBotView(bot);
+    } catch (error) {
+      if (botCreated || workspaceCreated) {
+        this.rollbackCreatedBot(input.bot.botId, workspaceCreated ? workspaceId : null, botCreated);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * PR #10: create a first-class Agent Session under a Workspace: a
+   * real Pi Roam session on the Workspace's local folder via the same
+   * `PartSelf`-scoped `makeWorkspace` host pattern Bot sessions use.
+   * Deliberately NOT a Bot session: no auto-compaction disabling, no
+   * steward row, no Bot memory opening — the session is a normal
+   * coding session in that folder and the Bot-only worker hooks
+   * no-op for it (their `resolveBot` probe refuses non-Bot sessions).
+   * The host session name is deterministic per record, so a retry
+   * after a crash between creation and binding reuses the session
+   * instead of orphaning a duplicate; a failed creation removes the
+   * still-unbound registry row.
+   */
+  async createWorkspaceAgentSession(
+    input: CreateWorkspaceAgentSessionInput,
+    sessionHost?: SessionHost,
+  ): Promise<WorkspaceSessionRecord> {
+    if (sessionHost) {
+      return this.runWithSessionHost(sessionHost, () => this.createWorkspaceAgentSession(input));
+    }
+    if (!input || typeof input !== "object" || typeof input.workspaceId !== "string") {
+      throw new TypeError("createWorkspaceAgentSession requires a workspaceId");
+    }
+    const workspace = this.store.getWorkspace(input.workspaceId);
+    if (!workspace) throw new Error(`Unknown workspace: ${input.workspaceId}`);
+    const sessionRecordId =
+      input.sessionRecordId != null && String(input.sessionRecordId).trim().length > 0
+        ? String(input.sessionRecordId).trim()
+        : this.mintWorkspaceSessionRecordId();
+    this.store.registerWorkspaceSession({
+      sessionRecordId,
+      workspaceId: workspace.workspaceId,
+      title: input.title ?? null,
+    });
+    const host = this.resolveSessionHost();
+    if (!host) {
+      this.removeUnboundWorkspaceSession(sessionRecordId);
+      throw new Error(
+        `No session host configured; cannot create an Agent Session in workspace: ${workspace.workspaceId}`,
+      );
+    }
+    const name = `workbench-session-${sessionRecordId}`;
+    try {
+      let sessionId: string | undefined;
+      if (host.findSessionByName) {
+        // Member call on the session host (`this` = host).
+        sessionId = (await host.findSessionByName(name)) || undefined;
+      }
+      if (sessionId === undefined) {
+        const made = await host.makeWorkspace({
+          name,
+          model: workspace.defaultDevModel,
+          location: workspace.dir,
+          shared: false,
+        });
+        sessionId = typeof made?.sessionId === "string" ? made.sessionId : undefined;
+      }
+      if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
+        throw new Error(
+          `Session host returned an invalid (empty) session id for Agent Session: ${sessionRecordId}`,
+        );
+      }
+      return this.store.bindWorkspaceSessionId(sessionRecordId, sessionId);
+    } catch (error) {
+      this.removeUnboundWorkspaceSession(sessionRecordId);
+      throw error;
+    }
+  }
+
+  /**
+   * PR #10: a Workspace's sessions for the `显示 Bot 会话` toggle —
+   * its user-created Agent Sessions always, and its Bots' delegated
+   * Worker Sessions (with source Bot attribution) only when
+   * `showBotSessions` is on.
+   */
+  async listWorkspaceSessions(
+    workspaceId: string,
+    showBotSessions: boolean,
+  ): Promise<WorkspaceSessionListItem[]> {
+    const workspace = this.store.getWorkspace(workspaceId);
+    if (!workspace) throw new Error(`Unknown workspace: ${workspaceId}`);
+    const items: WorkspaceSessionListItem[] = this.store
+      .listWorkspaceSessions(workspace.workspaceId)
+      .map((record) => ({
+        recordId: record.sessionRecordId,
+        kind: "agent" as const,
+        workspaceId: workspace.workspaceId,
+        sessionId: record.sessionId,
+        title: record.title ?? record.sessionRecordId,
+        status: record.status,
+        sourceBotId: null,
+        sourceBotName: null,
+        execId: null,
+        role: null,
+        createdAt: record.createdAt,
+        handedOffToBotId: record.handedOffToBotId,
+      }));
+    if (showBotSessions) {
+      for (const bot of this.store.listBots().filter((candidate) => candidate.workspaceId === workspace.workspaceId)) {
+        const { memory } = this.memoryFor(bot.botId);
+        for (const row of memory.listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT })) {
+          items.push({
+            recordId: row.exec_id,
+            kind: "worker",
+            workspaceId: workspace.workspaceId,
+            sessionId: row.exec_session,
+            title: row.exec_id,
+            status: row.status,
+            sourceBotId: bot.botId,
+            sourceBotName: bot.name,
+            execId: row.exec_id,
+            role: row.role,
+            createdAt: row.created_at,
+            handedOffToBotId: null,
+          });
+        }
+      }
+    }
+    return items;
+  }
+
+  /** PR #10: archive a first-class Agent Session (registry status only). */
+  async archiveWorkspaceAgentSession(sessionRecordId: string): Promise<WorkspaceSessionRecord> {
+    const record = this.store.getWorkspaceSession(sessionRecordId);
+    if (!record) throw new Error(`Unknown workspace session: ${sessionRecordId}`);
+    return this.store.archiveWorkspaceSession(sessionRecordId);
+  }
+
+  /**
+   * PR #10: hand an independent Agent Session off to a Bot for
+   * follow-up ("交给 Bot 跟进"): ensure the Bot's session, record the
+   * handoff on the session row, audit it into the Bot's memory, and
+   * notify the Bot conversation through `SessionControl.send`
+   * (author = this plugin, `requestId` scoped to the handoff, so a
+   * retry after a failed send is placed exactly once). Without a
+   * reachable session control the handoff still stands (recorded +
+   * audited); a send failure propagates with the record intact.
+   */
+  async handOffAgentSessionToBot(
+    input: HandOffAgentSessionInput,
+    sessionHost?: SessionHost,
+  ): Promise<HandOffAgentSessionResult> {
+    if (sessionHost) {
+      return this.runWithSessionHost(sessionHost, () => this.handOffAgentSessionToBot(input));
+    }
+    if (!input || typeof input !== "object" || typeof input.sessionRecordId !== "string") {
+      throw new TypeError("handOffAgentSessionToBot requires a sessionRecordId");
+    }
+    const record = this.store.getWorkspaceSession(input.sessionRecordId);
+    if (!record) throw new Error(`Unknown workspace session: ${input.sessionRecordId}`);
+    if (record.status === "archived") {
+      throw new Error(`Workspace session is archived: ${input.sessionRecordId}`);
+    }
+    const workspace = this.store.getWorkspace(record.workspaceId);
+    let bot: BotRecord | undefined;
+    if (input.botId != null && String(input.botId).trim().length > 0) {
+      bot = this.store.getBot(String(input.botId).trim());
+      if (!bot) throw new Error(`Unknown bot: ${input.botId}`);
+    } else {
+      bot = this.store.listBots().find((candidate) => candidate.workspaceId === record.workspaceId);
+      if (!bot) {
+        throw new Error(
+          `No Bot bound to workspace ${record.workspaceId} to hand this Agent Session off to`,
+        );
+      }
+    }
+    const boundBot = await this.ensureBotSession(bot.botId);
+    const marked = this.store.markWorkspaceSessionHandedOff(record.sessionRecordId, boundBot.botId);
+    const { memory } = this.memoryFor(boundBot.botId);
+    const title = record.title ?? record.sessionRecordId;
+    memory.append({
+      actor: "user",
+      kind: "agent_session_handoff",
+      content:
+        `Agent Session handed off to this Bot for follow-up: "${title}" ` +
+        `(${record.sessionRecordId}) in workspace folder ${workspace?.dir ?? record.workspaceId}`,
+      sessionId: boundBot.sessionId ?? boundBot.botId,
+      meta: { botId: boundBot.botId, sessionRecordId: record.sessionRecordId, workspaceId: record.workspaceId },
+    });
+    const botSessionId = boundBot.sessionId;
+    const control =
+      botSessionId !== null ? this.resolveSessionHost()?.sessionControl?.(botSessionId) : undefined;
+    if (control) {
+      await control.send({
+        text:
+          `Workbench handoff: the user handed you an independent Agent Session to follow up on.\n` +
+          `Session: ${title} (${record.sessionRecordId})\n` +
+          `Workspace folder: ${workspace?.dir ?? record.workspaceId}\n` +
+          `Take over from that session's work and track it as a task.`,
+        author: { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" },
+        requestId: `handoff:${record.sessionRecordId}:${boundBot.botId}`,
+        whenBusy: "followUp",
+      });
+    }
+    return { session: marked, botId: boundBot.botId, botName: boundBot.name };
+  }
+
+  /**
+   * PR #10: cancel one of a Bot's delegations from the browser UI
+   * (the tasks panel), by bot id — the UI-bridge twin of the
+   * session-scoped worker-bridge `cancelDelegation`.
+   */
+  async cancelDelegationForBot(botId: string, execId: string): Promise<DelegationResult> {
+    const { bot } = this.memoryFor(botId);
+    if (bot.sessionId === null) {
+      throw new Error(`Bot has no session to cancel delegations from: ${botId}`);
+    }
+    return this.cancelDelegation(bot.sessionId, { execId });
+  }
+
+  /** A fresh, collision-checked `workspace_sessions` record id (`as-…` slug). */
+  private mintWorkspaceSessionRecordId(): string {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const candidate = `as-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      if (this.store.getWorkspaceSession(candidate) === undefined) return candidate;
+    }
+    throw new Error("Could not mint a unique workspace session id");
+  }
+
+  /** Rollback helper: remove a session row only while still unbound (no orphan binding). */
+  private removeUnboundWorkspaceSession(sessionRecordId: string): void {
+    try {
+      const current = this.store.getWorkspaceSession(sessionRecordId);
+      if (current && current.sessionId === null) {
+        this.store.removeWorkspaceSession(sessionRecordId);
+      }
+    } catch {
+      // Best effort: the original creation error is what the caller sees.
+    }
   }
 
   /**
@@ -2010,6 +2308,13 @@ export interface WorkbenchUiServer {
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
   ensureBotSessionView(botId: string): Promise<WorkbenchBotView>;
+  createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceRecord>;
+  createBot(input: CreateBotInput): Promise<WorkbenchBotView>;
+  createWorkspaceAgentSession(input: CreateWorkspaceAgentSessionInput): Promise<WorkspaceSessionRecord>;
+  listWorkspaceSessions(workspaceId: string, showBotSessions: boolean): Promise<WorkspaceSessionListItem[]>;
+  archiveWorkspaceAgentSession(sessionRecordId: string): Promise<WorkspaceSessionRecord>;
+  handOffAgentSessionToBot(input: HandOffAgentSessionInput): Promise<HandOffAgentSessionResult>;
+  cancelDelegationForBot(botId: string, execId: string): Promise<DelegationResult>;
 }
 
 /** The UI bridge implementation served on `WorkbenchUiContract`, dispatching wire args to the server. */
@@ -2038,6 +2343,20 @@ export function workbenchUiImplementation(
     createWorkspaceBot: async (args) =>
       withHost(() => server.createWorkspaceBot(args.input as CreateWorkspaceBotInput)),
     ensureBotSession: async (args) => withHost(() => server.ensureBotSessionView(args.botId as string)),
+    createWorkspace: async (args) => withHost(() => server.createWorkspace(args.input as CreateWorkspaceInput)),
+    createBot: async (args) => withHost(() => server.createBot(args.input as CreateBotInput)),
+    createWorkspaceAgentSession: async (args) =>
+      withHost(() => server.createWorkspaceAgentSession(args.input as CreateWorkspaceAgentSessionInput)),
+    listWorkspaceSessions: async (args) =>
+      withHost(() =>
+        server.listWorkspaceSessions(args.workspaceId as string, args.showBotSessions === true),
+      ),
+    archiveWorkspaceAgentSession: async (args) =>
+      withHost(() => server.archiveWorkspaceAgentSession(args.sessionRecordId as string)),
+    handOffAgentSessionToBot: async (args) =>
+      withHost(() => server.handOffAgentSessionToBot(args.input as HandOffAgentSessionInput)),
+    cancelDelegation: async (args) =>
+      withHost(() => server.cancelDelegationForBot(args.botId as string, args.execId as string)),
   };
 }
 

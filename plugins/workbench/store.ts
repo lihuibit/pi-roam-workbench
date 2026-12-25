@@ -17,9 +17,11 @@ import type {
   BotRecord,
   RegisterBotInput,
   RegisterWorkspaceInput,
+  RegisterWorkspaceSessionInput,
   UpdateBotInput,
   UpdateWorkspaceInput,
   WorkspaceRecord,
+  WorkspaceSessionRecord,
 } from "./contract.ts";
 
 export interface WorkbenchStoreOptions {
@@ -46,6 +48,16 @@ CREATE TABLE IF NOT EXISTS bots (
   session_id     TEXT
 );
 CREATE INDEX IF NOT EXISTS bots_workspace ON bots (workspace_id);
+CREATE TABLE IF NOT EXISTS workspace_sessions (
+  session_record_id    TEXT PRIMARY KEY,
+  workspace_id         TEXT NOT NULL REFERENCES workspaces (workspace_id),
+  session_id           TEXT,
+  title                TEXT,
+  status               TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  created_at           INTEGER NOT NULL,
+  handed_off_to_bot_id TEXT
+);
+CREATE INDEX IF NOT EXISTS workspace_sessions_workspace ON workspace_sessions (workspace_id, status, created_at);
 `;
 
 // A registry id becomes exactly one path segment under its layer root, so
@@ -115,6 +127,18 @@ function mapWorkspace(row: Record<string, unknown>): WorkspaceRecord {
     defaultDevModel: (row.default_dev_model as string | null) ?? null,
     defaultReviewModel: (row.default_review_model as string | null) ?? null,
     agentsMdPath: (row.agents_md_path as string | null) ?? null,
+  };
+}
+
+function mapWorkspaceSession(row: Record<string, unknown>): WorkspaceSessionRecord {
+  return {
+    sessionRecordId: String(row.session_record_id),
+    workspaceId: String(row.workspace_id),
+    sessionId: (row.session_id as string | null) ?? null,
+    title: (row.title as string | null) ?? null,
+    status: row.status === "archived" ? "archived" : "active",
+    createdAt: Number(row.created_at),
+    handedOffToBotId: (row.handed_off_to_bot_id as string | null) ?? null,
   };
 }
 
@@ -249,6 +273,12 @@ export class WorkbenchStore {
     if (Number(bound.n) > 0) {
       throw new Error(`Workspace ${current.workspaceId} still has Bots bound; remove them first`);
     }
+    const sessions = this.db
+      .prepare("SELECT COUNT(*) AS n FROM workspace_sessions WHERE workspace_id = ?")
+      .get(current.workspaceId) as { n: number | bigint };
+    if (Number(sessions.n) > 0) {
+      throw new Error(`Workspace ${current.workspaceId} still has Agent Sessions; archive/remove them first`);
+    }
     this.db.prepare("DELETE FROM workspaces WHERE workspace_id = ?").run(current.workspaceId);
   }
 
@@ -340,6 +370,110 @@ export class WorkbenchStore {
       return this.requireBot(current.botId);
     }
     return this.requireBot(current.botId);
+  }
+
+  // -- workspace Agent Sessions (first-class, Bot-independent) -------------
+  //
+  // A user-created Agent Session under a Workspace: a real Pi Roam
+  // session bound to the Workspace's local directory, with NO Bot
+  // attached. It is a normal coding session in that folder — it never
+  // gets Bot memory injection or steward state (no `bot_sessions`
+  // row, no Bot-private layer). `sessionId` is null only between the
+  // registry insert and the host `makeWorkspace` bind (the same
+  // two-step creation Bots use); a failed creation removes the row.
+
+  registerWorkspaceSession(input: RegisterWorkspaceSessionInput): WorkspaceSessionRecord {
+    const sessionRecordId = assertSafeId(input.sessionRecordId, "sessionRecordId");
+    const workspaceId = assertSafeId(input.workspaceId, "workspaceId");
+    if (this.getWorkspaceSession(sessionRecordId)) {
+      throw new Error(`Workspace session already registered: ${sessionRecordId}`);
+    }
+    this.requireWorkspace(workspaceId);
+    const title =
+      typeof input.title === "string" && input.title.trim().length > 0 ? input.title.trim() : null;
+    this.db
+      .prepare(
+        `INSERT INTO workspace_sessions
+           (session_record_id, workspace_id, session_id, title, status, created_at, handed_off_to_bot_id)
+         VALUES (?, ?, ?, ?, 'active', ?, NULL)`,
+      )
+      .run(sessionRecordId, workspaceId, optionalModel(input.sessionId), title, Date.now());
+    return this.requireWorkspaceSession(sessionRecordId);
+  }
+
+  getWorkspaceSession(sessionRecordId: string): WorkspaceSessionRecord | undefined {
+    assertSafeId(sessionRecordId, "sessionRecordId");
+    const row = this.db
+      .prepare("SELECT * FROM workspace_sessions WHERE session_record_id = ?")
+      .get(sessionRecordId) as Record<string, unknown> | undefined;
+    return row ? mapWorkspaceSession(row) : undefined;
+  }
+
+  listWorkspaceSessions(workspaceId: string, includeArchived = false): WorkspaceSessionRecord[] {
+    assertSafeId(workspaceId, "workspaceId");
+    this.requireWorkspace(workspaceId);
+    const rows = (
+      includeArchived
+        ? this.db
+            .prepare(
+              "SELECT * FROM workspace_sessions WHERE workspace_id = ? ORDER BY created_at ASC, session_record_id ASC",
+            )
+            .all(workspaceId)
+        : this.db
+            .prepare(
+              "SELECT * FROM workspace_sessions WHERE workspace_id = ? AND status = 'active' ORDER BY created_at ASC, session_record_id ASC",
+            )
+            .all(workspaceId)
+    ) as Array<Record<string, unknown>>;
+    return rows.map(mapWorkspaceSession);
+  }
+
+  /**
+   * Binds the Pi Roam session id once created (compare-and-swap like
+   * `bindBotSessionId`: only an unbound row takes the new id).
+   */
+  bindWorkspaceSessionId(sessionRecordId: string, sessionId: string): WorkspaceSessionRecord {
+    const current = this.requireWorkspaceSession(sessionRecordId);
+    const bound = optionalModel(sessionId);
+    if (bound === null) throw new TypeError("sessionId must be a non-empty string");
+    const result = this.db
+      .prepare("UPDATE workspace_sessions SET session_id = ? WHERE session_record_id = ? AND session_id IS NULL")
+      .run(bound, current.sessionRecordId);
+    if (Number(result.changes) === 0) {
+      return this.requireWorkspaceSession(current.sessionRecordId);
+    }
+    return this.requireWorkspaceSession(current.sessionRecordId);
+  }
+
+  /** Archives the session (status flip only; the Pi Roam session itself is untouched). */
+  archiveWorkspaceSession(sessionRecordId: string): WorkspaceSessionRecord {
+    const current = this.requireWorkspaceSession(sessionRecordId);
+    this.db
+      .prepare("UPDATE workspace_sessions SET status = 'archived' WHERE session_record_id = ?")
+      .run(current.sessionRecordId);
+    return this.requireWorkspaceSession(current.sessionRecordId);
+  }
+
+  /** Records that this Agent Session was handed off to a Bot for follow-up. */
+  markWorkspaceSessionHandedOff(sessionRecordId: string, botId: string): WorkspaceSessionRecord {
+    const current = this.requireWorkspaceSession(sessionRecordId);
+    assertSafeId(botId, "botId");
+    this.db
+      .prepare("UPDATE workspace_sessions SET handed_off_to_bot_id = ? WHERE session_record_id = ?")
+      .run(botId, current.sessionRecordId);
+    return this.requireWorkspaceSession(current.sessionRecordId);
+  }
+
+  /** Deletes the registry row only (creation rollback of a still-unbound row). */
+  removeWorkspaceSession(sessionRecordId: string): void {
+    const current = this.requireWorkspaceSession(sessionRecordId);
+    this.db.prepare("DELETE FROM workspace_sessions WHERE session_record_id = ?").run(current.sessionRecordId);
+  }
+
+  private requireWorkspaceSession(sessionRecordId: string): WorkspaceSessionRecord {
+    const record = this.getWorkspaceSession(sessionRecordId);
+    if (!record) throw new Error(`Unknown workspace session: ${sessionRecordId}`);
+    return record;
   }
 
   // -- internals -----------------------------------------------------------
