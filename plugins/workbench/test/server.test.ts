@@ -126,13 +126,58 @@ describe("bot session creation via the injected host adapter", () => {
     const tmp = createTempServer(host);
     try {
       tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
-      await assert.rejects(() => tmp.server.ensureBotSession("planner"), /invalid session id/);
+      await assert.rejects(() => tmp.server.ensureBotSession("planner"), /invalid \(empty\) session id/);
       assert.equal(tmp.server.store.getBot("planner")?.sessionId, null);
 
       const retried = await tmp.server.ensureBotSession("planner");
       assert.equal(retried.sessionId, "sess-retry");
       assert.equal(calls.length, 2);
     } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("rejects an undefined session id returned by the host", async () => {
+    const tmp = createTempServer({
+      async makeWorkspace() {
+        return { sessionId: undefined } as unknown as { sessionId: string };
+      },
+    });
+    try {
+      tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
+      await assert.rejects(() => tmp.server.ensureBotSession("planner"), /invalid \(empty\) session id/);
+      assert.equal(tmp.server.store.getBot("planner")?.sessionId, null);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("preserves the first-bound session when two instances race (CAS)", async () => {
+    const { host: fastHost } = makeHost(() => "sess-fast");
+    let releaseSlow: ((value: { sessionId: string }) => void) | undefined;
+    const slowHost: SessionHost = {
+      makeWorkspace: () =>
+        new Promise<{ sessionId: string }>((resolvePromise) => {
+          releaseSlow = resolvePromise;
+        }),
+    };
+    const tmp = createTempServer(slowHost);
+    const racing = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: fastHost });
+    try {
+      tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
+
+      // Slow instance starts creation; fast instance binds first.
+      const slowEnsure = tmp.server.ensureBotSession("planner");
+      const fast = await racing.ensureBotSession("planner");
+      assert.equal(fast.sessionId, "sess-fast");
+
+      // Slow host finally returns a different id: CAS must keep the first bind.
+      releaseSlow?.({ sessionId: "sess-slow" });
+      const slow = await slowEnsure;
+      assert.equal(slow.sessionId, "sess-fast");
+      assert.equal(tmp.server.store.getBot("planner")?.sessionId, "sess-fast");
+    } finally {
+      racing.close();
       tmp.cleanup();
     }
   });

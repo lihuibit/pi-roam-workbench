@@ -321,12 +321,24 @@ export class WorkbenchStore {
     this.db.prepare("DELETE FROM bots WHERE bot_id = ?").run(current.botId);
   }
 
-  /** Binds the Bot's long-lived session id (see `WorkbenchServer.ensureBotSession`). */
-  setBotSessionId(botId: string, sessionId: string): BotRecord {
+  /**
+   * Binds the Bot's long-lived session id (see `WorkbenchServer.ensureBotSession`).
+   * Compare-and-swap: only an unbound row takes the new id (`session_id IS NULL`),
+   * so a cross-instance race can never overwrite an already-bound session; the
+   * loser re-reads and returns the persisted id. Explicit rebinding goes
+   * through `updateBot`.
+   */
+  bindBotSessionId(botId: string, sessionId: string): BotRecord {
     const current = this.requireBot(botId);
     const bound = optionalModel(sessionId);
     if (bound === null) throw new TypeError("sessionId must be a non-empty string");
-    this.db.prepare("UPDATE bots SET session_id = ? WHERE bot_id = ?").run(bound, current.botId);
+    const result = this.db
+      .prepare("UPDATE bots SET session_id = ? WHERE bot_id = ? AND session_id IS NULL")
+      .run(bound, current.botId);
+    if (Number(result.changes) === 0) {
+      // Lost a cross-instance race: another writer bound first, keep theirs.
+      return this.requireBot(current.botId);
+    }
     return this.requireBot(current.botId);
   }
 

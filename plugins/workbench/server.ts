@@ -52,16 +52,17 @@ export class WorkbenchServer {
     }
     const workspace = this.store.getWorkspace(bot.workspaceId);
     if (!workspace) throw new Error(`Unknown workspace: ${bot.workspaceId}`);
-    const { sessionId } = await this.sessionHost.makeWorkspace({
+    const made = await this.sessionHost.makeWorkspace({
       name: bot.name,
       model: bot.mainModel,
       location: workspace.dir,
       shared: false,
     });
+    const sessionId: unknown = made?.sessionId;
     if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
-      throw new Error(`Session host returned an invalid session id for bot: ${bot.botId}`);
+      throw new Error(`Session host returned an invalid (empty) session id for bot: ${bot.botId}`);
     }
-    return this.store.setBotSessionId(bot.botId, sessionId);
+    return this.store.bindBotSessionId(bot.botId, sessionId);
   }
 }
 

@@ -278,16 +278,22 @@ describe("bot registry (M2)", () => {
     }
   });
 
-  it("binds a session id explicitly and clears it via update", () => {
+  it("binds a session id via CAS, preserving an already-bound id, and clears via update", () => {
     const tmp = createTempStore();
     try {
       tmp.store.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: tmp.projectDir });
       tmp.store.registerBot({ botId: "planner", name: "P", workspaceId: "ws-a", sessionId: "sess-0" });
       assert.equal(tmp.store.getBot("planner")?.sessionId, "sess-0");
 
-      assert.equal(tmp.store.setBotSessionId("planner", "sess-1").sessionId, "sess-1");
-      assert.throws(() => tmp.store.setBotSessionId("planner", "  "), /sessionId/);
+      // CAS: an already-bound session is never overwritten by a later bind.
+      assert.equal(tmp.store.bindBotSessionId("planner", "sess-1").sessionId, "sess-0");
+      assert.equal(tmp.store.getBot("planner")?.sessionId, "sess-0");
+      assert.throws(() => tmp.store.bindBotSessionId("planner", "  "), /sessionId/);
+
+      // Explicit rebind goes through updateBot: clear, then bind again.
       assert.equal(tmp.store.updateBot("planner", { sessionId: null }).sessionId, null);
+      assert.equal(tmp.store.bindBotSessionId("planner", "sess-1").sessionId, "sess-1");
+      assert.equal(tmp.store.getBot("planner")?.sessionId, "sess-1");
     } finally {
       tmp.cleanup();
     }

@@ -51,6 +51,7 @@ describe("pi-roam 1.11.0 plugin shell", () => {
   it("declares zero external runtime dependencies", () => {
     const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
     assert.equal(pkg.dependencies, undefined);
+    assert.deepEqual(pkg.peerDependencies, { "@earendil-works/pi-roam": "^1.11.0" });
     const dev = (pkg.devDependencies ?? {}) as Record<string, string>;
     assert.ok(!("react" in dev) && !("@earendil-works/pi-roam" in dev));
     assert.equal(pkg.type, "module");
