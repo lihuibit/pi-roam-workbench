@@ -26,7 +26,11 @@ import type {
   StewardInput,
   StewardOperationAction,
   StewardOperationState,
+  ProhibitionVerdict,
+  ToolProhibitionInvocation,
 } from "../../packages/memory-core/src/index.ts";
+
+export type { ProhibitionVerdict, ToolProhibitionInvocation };
 
 export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus, EventRecord, PendingCheck, ReflectionStatus };
 
@@ -317,6 +321,10 @@ export interface CompleteCompactionInput {
 export interface CompleteRolloverInput {
   operationId: string;
   decision: StewardDecision;
+  /** Durable entry anchor where the closed part ends (PR-13 P2-5), when the worker could read it. */
+  endEntry?: string | null | undefined;
+  /** Durable entry anchor where the new part starts (the reset handoff entry). */
+  startEntry?: string | null | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +400,12 @@ export interface CheckDelegationResult {
   delegations: DelegationView[];
 }
 
+/** Worker-reported context occupancy (PR-13): Durable-usage-based estimate + model window. */
+export interface ReportContextUsageInput {
+  contextTokens?: number | null | undefined;
+  windowTokens?: number | null | undefined;
+}
+
 /** The typed worker -> server bridge; implemented by `WorkbenchServer`. Every call is scoped by `sessionId`. */
 export interface WorkbenchBridge {
   resolveBot(sessionId: string): Promise<ResolvedBot>;
@@ -416,6 +430,21 @@ export interface WorkbenchBridge {
    * failures must never break a request, so the worker swallows.
    */
   captureEvents(sessionId: string, input: CaptureBotEventsInput): Promise<CaptureBotEventsResult>;
+  /**
+   * PR-13: persist the worker's latest context-occupancy estimate so
+   * the header/UI can show real percent + token usage. Fire-and-forget
+   * from the worker's hooks; failures must never break a request.
+   */
+  reportContextUsage(sessionId: string, input: ReportContextUsageInput): Promise<BotSessionRecord>;
+  /**
+   * PR-13: deterministic tool-layer prohibition check. The server
+   * re-reads the three convention layers from disk on every call and
+   * appends a redacted audit event when a call is blocked.
+   */
+  checkToolProhibition(
+    sessionId: string,
+    input: ToolProhibitionInvocation,
+  ): Promise<ProhibitionVerdict>;
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +580,8 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "cancelDelegation",
   "updateBotProfile",
   "captureEvents",
+  "reportContextUsage",
+  "checkToolProhibition",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -558,11 +589,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 15 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 17 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 15 methods are declared, so
+ * `hostAddress` is a function and all 17 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -573,7 +604,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 15 bridge methods, declared. */
+  /** All 17 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -581,6 +612,10 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
   if (piRoamPeer) {
     // Member calls on the peer maker (never destructured/detached):
     // peer factories may be class methods with `#private` state.
+    // EVERY method passes the 2nd return-schema argument: in Chord,
+    // single-argument `method(input)` declares a VOID method whose
+    // cross-process calls return null/undefined (QA Round 4 P1 —
+    // this broke every worker→server return value on real IPC).
     const args = (): unknown =>
       piRoamPeer.obj({
         sessionId: piRoamPeer.str(),
@@ -588,21 +623,23 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
         input: piRoamPeer.opt(piRoamPeer.unknown()),
       });
     const methods = {
-      resolveBot: piRoamPeer.method(args()),
-      botSession: piRoamPeer.method(args()),
-      renderContext: piRoamPeer.method(args()),
-      memoryTool: piRoamPeer.method(args()),
-      evaluateSteward: piRoamPeer.method(args()),
-      claimStewardOperation: piRoamPeer.method(args()),
-      markStewardOperationExecuted: piRoamPeer.method(args()),
-      releaseStewardOperation: piRoamPeer.method(args()),
-      completeCompaction: piRoamPeer.method(args()),
-      completeRollover: piRoamPeer.method(args()),
-      delegateToAgent: piRoamPeer.method(args()),
-      checkDelegation: piRoamPeer.method(args()),
-      cancelDelegation: piRoamPeer.method(args()),
-      updateBotProfile: piRoamPeer.method(args()),
-      captureEvents: piRoamPeer.method(args()),
+      resolveBot: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      botSession: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      renderContext: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      memoryTool: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      evaluateSteward: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      claimStewardOperation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      markStewardOperationExecuted: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      releaseStewardOperation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      completeCompaction: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      completeRollover: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      delegateToAgent: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      checkDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      cancelDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      updateBotProfile: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      captureEvents: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      reportContextUsage: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      checkToolProhibition: piRoamPeer.method(args(), piRoamPeer.unknown()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -666,6 +703,10 @@ export function createWorkbenchBridgeClient(
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
     updateBotProfile: (sessionId, input) => call("updateBotProfile", { sessionId, input }),
     captureEvents: (sessionId, input) => call("captureEvents", { sessionId, input }),
+    reportContextUsage: (sessionId, input) =>
+      call("reportContextUsage", { sessionId, input }),
+    checkToolProhibition: (sessionId, input) =>
+      call("checkToolProhibition", { sessionId, input }),
   };
 }
 
@@ -759,6 +800,14 @@ export interface BotHeaderView {
   percent: number | null;
   /** A manual rollover is persisted and waiting for the worker's next boundary. */
   pendingRollover: boolean;
+  /** Model context window the percentage is computed against, when known (PR-13). */
+  windowTokens?: number | null | undefined;
+  /** Compactions in the current part (PR-13 header overview). */
+  compactions?: number | undefined;
+  /** A compaction is persisted and waiting for the worker's next boundary (PR-13). */
+  pendingCompaction?: boolean | undefined;
+  /** Reason recorded on the most recently closed part, when any (PR-13). */
+  lastRolloverReason?: string | null | undefined;
 }
 
 /** The conventions editor's data for one Bot (user-authored verbatim text). */
@@ -1025,6 +1074,9 @@ export interface WorkbenchUiContractShape {
 function declareUiContract(): WorkbenchUiContractShape {
   if (piRoamPeer) {
     // Member calls on the peer maker (never destructured/detached).
+    // Every method passes the 2nd return-schema argument — single-
+    // argument `method(input)` declares a VOID method in Chord and
+    // breaks cross-process return values (QA Round 4 P1).
     // Every argument key any UI method sends must be admitted here, or
     // real chord rejects the call (`args/<key>: unknown field`):
     // workbenchSnapshot {}, botHeader {sessionId}, requestBotRollover
@@ -1064,31 +1116,31 @@ function declareUiContract(): WorkbenchUiContractShape {
         ),
       });
     const methods = {
-      workbenchSnapshot: piRoamPeer.method(args()),
-      botHeader: piRoamPeer.method(args()),
-      requestBotRollover: piRoamPeer.method(args()),
-      readConventions: piRoamPeer.method(args()),
-      saveConventions: piRoamPeer.method(args()),
-      cognitionPanel: piRoamPeer.method(args()),
-      rollbackCognition: piRoamPeer.method(args()),
-      createWorkspaceBot: piRoamPeer.method(args()),
-      ensureBotSession: piRoamPeer.method(args()),
-      createWorkspace: piRoamPeer.method(args()),
-      createBot: piRoamPeer.method(args()),
-      createWorkspaceAgentSession: piRoamPeer.method(args()),
-      listWorkspaceSessions: piRoamPeer.method(args()),
-      archiveWorkspaceAgentSession: piRoamPeer.method(args()),
-      handOffAgentSessionToBot: piRoamPeer.method(args()),
-      cancelDelegation: piRoamPeer.method(args()),
-      readLayeredConventions: piRoamPeer.method(args()),
-      saveLayerConventions: piRoamPeer.method(args()),
-      updateBotProfile: piRoamPeer.method(args()),
-      saveCognition: piRoamPeer.method(args()),
-      resolvePendingCheck: piRoamPeer.method(args()),
-      episodeTimeline: piRoamPeer.method(args()),
-      episodeEvents: piRoamPeer.method(args()),
-      reflectionStatus: piRoamPeer.method(args()),
-      requestReflection: piRoamPeer.method(args()),
+      workbenchSnapshot: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      botHeader: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      requestBotRollover: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      readConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      saveConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      cognitionPanel: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      rollbackCognition: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      createWorkspaceBot: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      ensureBotSession: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      createWorkspace: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      createBot: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      createWorkspaceAgentSession: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      listWorkspaceSessions: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      archiveWorkspaceAgentSession: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      handOffAgentSessionToBot: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      cancelDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      readLayeredConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      saveLayerConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      updateBotProfile: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      saveCognition: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      resolvePendingCheck: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      episodeTimeline: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      episodeEvents: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      reflectionStatus: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      requestReflection: piRoamPeer.method(args(), piRoamPeer.unknown()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,

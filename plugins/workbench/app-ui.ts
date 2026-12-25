@@ -21,8 +21,8 @@ import type {
   WorkbenchWorkspaceGroup,
   WorkspaceSessionRecord,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
-import { diffLines, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
+import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
+import { diffLines, formatTokenCount, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
 
@@ -183,7 +183,13 @@ export interface WorkbenchAppProps {
   readonly homeHref: string;
   readonly error: string | null;
   readonly notice: string | null;
-  readonly rolloverNotice: string | null;
+  /**
+   * Rollover banner as STRUCTURED status (QA Round 1 P2-4): a message
+   * key + params, rendered through the locale catalog at render time
+   * — never a pre-rendered string, so EN never leaks ZH text and a
+   * 中/EN switch re-renders the banner in the new language.
+   */
+  readonly rolloverNotice: RolloverNoticeView | null;
   readonly paletteOpen: boolean;
   readonly paletteQuery: string;
   readonly paletteHighlight: number;
@@ -191,6 +197,24 @@ export interface WorkbenchAppProps {
   readonly modal: WorkbenchAppModal;
   readonly modalValues: WorkbenchAppModalValues;
   readonly locale?: MessageLocale | undefined;
+}
+
+/** Structured rollover banner (QA Round 1 P2-4): key + params, localized at render. */
+export type RolloverNoticeView =
+  | { readonly kind: "done"; readonly part: number; readonly epoch: number }
+  | { readonly kind: "doneGeneric" }
+  | { readonly kind: "pending" };
+
+/** Render a structured rollover notice through the locale catalog. */
+export function rolloverNoticeText(notice: RolloverNoticeView, m: Msg): string {
+  switch (notice.kind) {
+    case "done":
+      return `${m.rolloverDone} · ${m.part} ${notice.part} · ${m.epoch} ${notice.epoch}`;
+    case "pending":
+      return m.pendingRolloverHint;
+    case "doneGeneric":
+      return m.rolloverDone;
+  }
 }
 
 function msg(env: WorkbenchAppEnv, explicit?: string | null | undefined): Msg {
@@ -1523,11 +1547,12 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
   const { h } = env;
   const header = props.header;
   const checks = props.cognition?.pendingChecks ?? [];
+  const usageDenominator = header?.windowTokens ?? header?.usableTokens ?? header?.contextTokens;
   const usageText =
     header === null
       ? m.contextUnknown
-      : header.percent !== null && header.contextTokens !== null
-        ? `${header.contextTokens} / ${header.usableTokens} ${m.tokensUnit} (${header.percent}%)`
+      : header.percent !== null && header.contextTokens !== null && usageDenominator != null
+        ? `${header.percent}% · ${formatTokenCount(header.contextTokens)} / ${formatTokenCount(usageDenominator)}`
         : header.contextTokens !== null
           ? `${header.contextTokens} ${m.tokensUnit}`
           : m.contextUnknown;
@@ -1569,6 +1594,32 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         h("span", { className: "wb-k" }, m.autoCompaction),
         h("span", { className: "wb-v" }, m.autoOff),
       ),
+      h(
+        "div",
+        { className: "wb-kv" },
+        h("span", { className: "wb-k" }, m.stewardManagedLabel),
+        h("span", { className: "wb-v" }, m.stewardOn),
+      ),
+      header?.lastRolloverReason && rolloverReasonLabel(header.lastRolloverReason, props.locale ?? env.locale)
+        ? h(
+            "div",
+            { className: "wb-kv" },
+            h("span", { className: "wb-k" }, m.lastRollover),
+            h(
+              "span",
+              { className: "wb-v", "data-last-rollover": "" },
+              rolloverReasonLabel(header.lastRolloverReason, props.locale ?? env.locale),
+            ),
+          )
+        : null,
+      header?.pendingCompaction
+        ? h(
+            "div",
+            { className: "wb-kv" },
+            h("span", { className: "wb-k" }, m.pendingCompactionLabel),
+            h("span", { className: "wb-v", "data-pending-compaction": "" }, m.pendingCompactionNote),
+          )
+        : null,
       h(
         "div",
         { className: "wb-kv" },
@@ -1710,7 +1761,12 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
       ? h("div", { className: "wb-rollover-note" }, m.pendingRolloverHint)
       : null,
     props.rolloverNotice !== null
-      ? h("div", { className: "wb-rollover-ok", "data-rollover-notice": "" }, wbIcon(env, "CheckIcon", "wb-ic sm"), h("span", null, props.rolloverNotice))
+      ? h(
+          "div",
+          { className: "wb-rollover-ok", "data-rollover-notice": "" },
+          wbIcon(env, "CheckIcon", "wb-ic sm"),
+          h("span", null, rolloverNoticeText(props.rolloverNotice, m)),
+        )
       : null,
     h(
       "button",

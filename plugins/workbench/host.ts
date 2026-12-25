@@ -53,6 +53,24 @@ export interface PartSelf {
   registry<T>(token: unknown): { readonly value: T | undefined };
   get(type: unknown, params: unknown): ContractReference;
   contribute(token: unknown, value: unknown): void;
+  /**
+   * Declare a routine over a native watchable (a registry handle):
+   * `fn` gets the current value first, then one call per change.
+   * Routines start only once the owner is live (never during
+   * Chord's staging pass). Optional: absent on legacy/fake hosts.
+   */
+  on?(
+    source: unknown,
+    fn: (call: { readonly value: unknown }, ctx: Context) => void | Promise<void>,
+  ): void;
+  /**
+   * Declare a routine called once the owner is live; returning ends
+   * it, and the owner's end aborts its ctx (`ctx.abortSignal`).
+   * Optional: absent on legacy/fake hosts.
+   */
+  onLive?(
+    fn: (ctx: { readonly abortSignal?: AbortSignal | undefined }) => void | Promise<void>,
+  ): void;
 }
 
 /** A facet: the setup Pi Roam runs once per host (server per Pi, worker per session, web per tab). */
@@ -242,6 +260,20 @@ export interface SessionHost {
    */
   primaryConversationKey?(sessionId: string): ConversationKey | undefined;
   /**
+   * Start the session's worker host if it is stopped (QA Round 2/3):
+   * the real adapter holds `SessionStart` (`root.get`) — the same
+   * start pass Pi Roam itself uses — and, when `isComplete` is
+   * given, keeps holding it (polling `isComplete`) until the work
+   * completes or `timeoutMs` elapses, so Pi Roam cannot tear the
+   * just-woken worker down mid-rollover. Optional: absent means
+   * the host cannot wake sessions.
+   */
+  wakeSession?(
+    sessionId: string,
+    isComplete?: (() => Promise<boolean> | boolean) | undefined,
+    options?: { timeoutMs?: number | undefined; pollMs?: number | undefined } | undefined,
+  ): Promise<void> | void;
+  /**
    * Liveness probe for hosts bound to one Served instance's `PartSelf`:
    * `false` once that instance's handles are released (chord marks them
    * with a "released" error). The shared server uses it to prune dead
@@ -300,7 +332,16 @@ export interface AssistantMessage {
   role: "assistant";
   content: ContentBlock[];
   timestamp: number;
-  usage?: { totalTokens?: number | undefined } | undefined;
+  /** Provider-reported usage (pi-ai shape); `totalTokens` when the host reports it. */
+  usage?:
+    | {
+        totalTokens?: number | undefined;
+        input?: number | undefined;
+        output?: number | undefined;
+        cacheRead?: number | undefined;
+        cacheWrite?: number | undefined;
+      }
+    | undefined;
 }
 
 export interface ToolResultMessage {
@@ -398,11 +439,40 @@ export interface TaskToken {
 
 export const GenerationTask: TaskToken = { name: "pi.generation" };
 export const CompactionTask: TaskToken = { name: "pi.compaction" };
+/** The built-in tool task (`pi.tool` in pi-durable): `beforeTool` gates every tool call. */
+export const ToolTask: TaskToken = { name: "pi.tool" };
 
 /** Built by `hook()`; matches tasks by name. */
 export interface HookRegistration {
   readonly task: string;
   readonly handlers: object;
+}
+
+/**
+ * A tool call as `beforeTool` hooks see it (pi-durable `ToolHookCall`,
+ * structural subset): the called tool's name and its arguments as the
+ * model sent them.
+ */
+export interface ToolHookCall {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly arguments?: Record<string, unknown> | undefined;
+  readonly [field: string]: unknown;
+}
+
+/** What a `beforeTool` hook may return: rewritten arguments, or a `block` reason. */
+export interface BeforeToolResult {
+  readonly arguments?: Record<string, unknown> | undefined;
+  readonly block?: string | undefined;
+}
+
+/** Hooks of the built-in tool task (pi-durable `ToolHooks`, subset). */
+export interface ToolHooks {
+  beforeTool(
+    call: ToolHookCall,
+    api: HookApi,
+    context: Context,
+  ): BeforeToolResult | undefined | Promise<BeforeToolResult | undefined>;
 }
 
 /** Hook handlers for tasks with `task`'s name (pi-durable `define.hook`). */
@@ -542,6 +612,8 @@ export interface RunEndMetrics {
   hasOpenItems?: boolean | undefined;
   completed?: boolean | undefined;
   isStale?: boolean | undefined;
+  /** Structured rollover trigger (PR-13), passed through to the steward. */
+  rolloverTrigger?: "manual" | "idle_boundary" | "stale" | "overflow" | "model_switch" | undefined;
   now?: number | undefined;
 }
 

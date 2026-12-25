@@ -77,10 +77,13 @@ import {
   HarnessPlugins,
   markDeclaredContract,
   SessionHarness,
+  ToolTask,
   WorkerRuntime,
   hook,
   type BeforeCompactRequest,
   type BeforeCompactResult,
+  type BeforeToolResult,
+  type ToolHookCall,
   type ContentBlock,
   type Context,
   type DurableConversation,
@@ -119,6 +122,28 @@ const DELEGATION_TOOL_DESCRIPTIONS: Record<DelegationToolName, string> = {
 const PROFILE_TOOL_DESCRIPTIONS: Record<BotProfileToolName, string> = {
   update_bot_profile: messages.en.updateBotProfile,
 };
+
+/**
+ * Tool names the `beforeTool` gate never judges (PR-13): read-only by
+ * construction, so enforcement could only ever allow them — skipping
+ * the bridge round-trip per call keeps the gate cheap. Mirrors the
+ * read-only set in memory-core's enforcement module.
+ */
+const READ_ONLY_TOOL_SKIP: ReadonlySet<string> = new Set([
+  "read",
+  "read_file",
+  "cat",
+  "ls",
+  "glob",
+  "find",
+  "rg",
+  "grep",
+  "memory_search",
+  "memory_read",
+  "memory_episodes",
+  "memory_query",
+  "check_delegation",
+]);
 
 /** Section key carrying identity + conventions in the system prompt (tagged: `<workbench-identity>…`). */
 export const BOT_IDENTITY_SECTION_KEY = "workbench-identity";
@@ -279,6 +304,48 @@ export function runEndAllowsStewardEvaluation(end: RunEnd): boolean {
 }
 
 /**
+ * Whether a request continues an in-progress tool loop (QA Round 1
+ * P1-2): the last non-system message is a tool result, or an
+ * assistant tool call whose results have not landed yet. Rollover /
+ * compaction must NEVER execute from such a request — reset would
+ * land mid-loop and drop the tool results from the active context.
+ * A trailing user message is a brand-new turn (safe boundary); a
+ * trailing assistant text message is a finished answer.
+ */
+export function requestContinuesToolLoop(messages: readonly Message[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message === undefined || message.role === "system") continue;
+    if (message.role === "toolResult") return true;
+    if (message.role === "assistant") {
+      const content = Array.isArray(message.content) ? message.content : [];
+      return content.some(
+        (block) => (block as { type?: unknown }).type === "toolCall",
+      );
+    }
+    return false; // user — a brand-new turn
+  }
+  return false;
+}
+
+/**
+ * Best-available durable entry anchor for a message (PR-13 P2-5):
+ * the host's entry id when it carries one, else its timestamp.
+ * Recorded as `parts.start_entry` / `end_entry` on rollover.
+ */
+export function entryAnchorOf(message: Message | undefined): string | null {
+  if (message === undefined) return null;
+  const record = message as unknown as Record<string, unknown>;
+  for (const key of ["entryId", "entry_id", "id"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.length > 0) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  const timestamp = record.timestamp;
+  return typeof timestamp === "number" && Number.isFinite(timestamp) ? `ts:${timestamp}` : null;
+}
+
+/**
  * Whether a settled compaction task completed. Strictly `"completed"`:
  * every other terminal status (`"failed"`, `"aborted"`, `"faulted"`, …)
  * means no compaction landed and `epoch` must not advance. Also accepts
@@ -311,7 +378,14 @@ export interface BotWorkerOptions {
   /** Steward-operation lease duration in ms; defaults server-side. */
   operationLeaseMs?: number | undefined;
   bridge: WorkbenchBridge;
-  harness: Harness;
+  /**
+   * The session's Durable harness, or a LAZY getter for it (QA
+   * Round 5 P0): on cold start `SessionHarness` registry may not be
+   * contributed yet when the worker object is created, so the
+   * production facet passes `() => harnessReg.value?.durable` and
+   * every method resolves the CURRENT harness at call time.
+   */
+  harness: Harness | (() => Harness | undefined);
   /** Host-supplied context-size estimate; absent results fall back to pending-only evaluation. */
   getContextTokens?:
     | ((api: RunEndApi, context: Context) => Promise<number | undefined> | number | undefined)
@@ -324,13 +398,40 @@ export interface BotWorkerOptions {
   /** Ambient context token for idle-boundary calls made outside a hook. */
   context?: Context | undefined;
   /**
+   * Supplier for a genuine Chord context when no hook context is
+   * live (QA Round 2): the production facet passes the same
+   * resolver the bridge client uses (hook context → explicit dep →
+   * peer `BACKGROUND_CONTEXT`), so Durable calls made from timers
+   * never see a bare `{}` that real Chord rejects.
+   */
+  contextSupplier?: (() => Context) | undefined;
+  /**
    * Shared holder for the active hook/tool chord context: hooks and tool
    * executions record their `context` here so bridge remote calls forward
    * it (falling back to the peer's `BACKGROUND_CONTEXT` — real chord
    * rejects plain `{}` contexts). Wired by `setupWorkerFacet`.
    */
   bridgeContextHolder?: { current: unknown } | undefined;
+  /**
+   * Pending-steward poll interval in ms (QA Round 1 P1-1/P1-2): how
+   * often an idle worker checks for persisted `pending_rollover` /
+   * `pending_compaction` and executes it at a genuine turn boundary.
+   * Defaults to 2000ms; `0` disables the timer (tests drive
+   * `pollPendingRollover()` directly). The timer is unref'd.
+   */
+  pendingPollMs?: number | undefined;
+  /**
+   * Run one pending poll immediately at startup (QA Round 3 P1 #1):
+   * a just-woken worker must not wait a full poll interval before
+   * its first check — the server holds `SessionStart` only briefly,
+   * and the interval tick alone races Pi Roam's idle teardown.
+   * The production facet enables this; tests opt in explicitly.
+   */
+  pollOnStart?: boolean | undefined;
 }
+
+/** Default pending-steward poll interval for production workers. */
+export const DEFAULT_PENDING_POLL_MS = 2000;
 
 interface OperationState {
   operationId: string;
@@ -512,6 +613,52 @@ export function estimateRequestTokens(messages: readonly Message[]): number {
 }
 
 /**
+ * Real provider usage tokens of one assistant message, when the host
+ * reported them (`totalTokens`, else input+output+cache parts).
+ */
+export function assistantUsageTokens(message: Message): number | null {
+  if (message.role !== "assistant") return null;
+  const usage = (message as { usage?: unknown }).usage;
+  if (usage === null || typeof usage !== "object") return null;
+  const fields = usage as Record<string, unknown>;
+  const num = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const total = num(fields.totalTokens) ?? num(fields.total_tokens);
+  if (total !== undefined) return total;
+  const parts = [num(fields.input), num(fields.output), num(fields.cacheRead), num(fields.cacheWrite)].filter(
+    (value): value is number => value !== undefined,
+  );
+  return parts.length > 0 ? parts.reduce((sum, value) => sum + value, 0) : null;
+}
+
+/**
+ * Current context size per Pi Roam Durable semantics (PR-13): the
+ * latest assistant response's REAL usage tokens plus estimated tokens
+ * for every message after it. With no reported usage anywhere, falls
+ * back to estimating the whole visible request.
+ */
+export function estimateContextTokens(messages: readonly Message[]): number {
+  let usageIndex = -1;
+  let usageTokens = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message === undefined) continue;
+    const tokens = assistantUsageTokens(message);
+    if (tokens !== null) {
+      usageIndex = i;
+      usageTokens = tokens;
+      break;
+    }
+  }
+  if (usageIndex < 0) return estimateRequestTokens(messages);
+  const rest = messages
+    .slice(usageIndex + 1)
+    .map(requestTextForEstimate)
+    .join("\n");
+  return usageTokens + estimateTokens(rest);
+}
+
+/**
  * Consecutive tool steps in the current turn: assistant tool-call
  * messages after the latest user message (a continuation with no user
  * message counts from the start of the visible tail).
@@ -577,7 +724,7 @@ function hostIdentitySectionPresent(messages: readonly Message[]): boolean {
 export class BotWorker {
   readonly sessionId: string;
   private readonly bridge: WorkbenchBridge;
-  private readonly harness: Harness;
+  private readonly harnessOption: Harness | (() => Harness | undefined);
   private readonly getContextTokens: BotWorkerOptions["getContextTokens"];
   private readonly stewardSignals: (() => Partial<RunEndMetrics>) | undefined;
   private readonly handoffInput: (() => HandoffInput) | undefined;
@@ -600,6 +747,26 @@ export class BotWorker {
   private readonly sentCaptureKeys = new Set<string>();
   /** True only while this worker executes its own steward `conversation.compact(...)`. */
   private stewardCompactionInFlight = false;
+  /**
+   * True while a turn (generation / tool loop) is believed in
+   * progress (QA Round 1 P1-2): set on every `beforeRequest`, cleared
+   * in `onRunEnd`'s `finally` for EVERY end kind — answered, aborted,
+   * faulted — so a crashed/aborted turn can never wedge the session.
+   * Pending steward work never executes while this is set.
+   */
+  private activeTurn = false;
+  /**
+   * True after an `onRunEnd` in THIS instance and until the next
+   * request (QA Round 1 P1-2): distinguishes "run ended (aborted
+   * mid-tool-loop)" from "fresh instance, context mid-tool-loop, run
+   * may still be in flight elsewhere" — only the former may execute
+   * pending steward work from a tool-result-trailing context.
+   */
+  private runEndedCleanly = false;
+  private pendingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly contextSupplier: (() => Context) | undefined;
+  /** Last surfaced worker/poll error (QA Round 2: never silent). */
+  private lastPollError: string | null = null;
 
   constructor(options: BotWorkerOptions) {
     if (!options.bridge) throw new TypeError("bridge is required");
@@ -609,16 +776,113 @@ export class BotWorker {
     }
     this.sessionId = options.sessionId;
     this.bridge = options.bridge;
-    this.harness = options.harness;
+    this.harnessOption = options.harness;
     this.getContextTokens = options.getContextTokens;
     this.stewardSignals = options.stewardSignals;
     this.handoffInput = options.handoffInput;
     this.clock = options.clock;
     this.ambientContext = options.context ?? {};
+    this.contextSupplier = options.contextSupplier;
     this.bridgeContextHolder = options.bridgeContextHolder;
     this.ownerToken = options.ownerToken ?? randomUUID();
     this.operationLeaseMs = options.operationLeaseMs;
     this.primaryConversationIdOption = options.primaryConversationId;
+    const pollMs = options.pendingPollMs;
+    if (pollMs !== undefined && (!Number.isFinite(pollMs) || pollMs < 0)) {
+      throw new RangeError(`Invalid pendingPollMs: ${options.pendingPollMs}`);
+    }
+    // QA Round 5 P1 #2: NO timer starts in the constructor unless the
+    // caller explicitly opted in with `pendingPollMs`. The production
+    // facet constructs workers during Chord's staging pass
+    // (`recordFactory`), where a constructor timer would leak forever
+    // holding INERT proxies; it starts polling only inside `onLive`.
+    if (pollMs !== undefined && pollMs > 0) {
+      this.startPendingPoll(pollMs);
+    }
+    if (options.pollOnStart === true) {
+      // QA Round 3 P1 #1: check pending work NOW, not at the first
+      // interval tick after startup.
+      queueMicrotask(() => {
+        void this.pollPendingRollover().catch(() => undefined);
+      });
+    }
+  }
+
+  /**
+   * The CURRENT Durable harness (QA Round 5 P0): resolved at call
+   * time from the lazy getter when the facet supplied one, so a
+   * cold-start worker created before `SessionHarness` was
+   * contributed starts working the moment it appears.
+   */
+  private resolveHarness(): Harness | undefined {
+    return typeof this.harnessOption === "function"
+      ? this.harnessOption()
+      : this.harnessOption;
+  }
+
+  /**
+   * Start the pending-steward poll timer (QA Round 5 P1 #2:
+   * idempotent; called by the facet only once live). Unref'd: never
+   * keeps the process alive; lease claiming dedupes across workers.
+   */
+  startPendingPoll(intervalMs: number = DEFAULT_PENDING_POLL_MS): void {
+    if (this.pendingPollTimer !== null) return;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError(`Invalid pending poll interval: ${intervalMs}`);
+    }
+    this.pendingPollTimer = setInterval(() => {
+      void this.pollPendingRollover().catch(() => undefined);
+    }, intervalMs);
+    this.pendingPollTimer.unref?.();
+  }
+
+  /** Stop the pending-steward poll timer (tests / facet teardown). */
+  stopPendingPoll(): void {
+    if (this.pendingPollTimer !== null) {
+      clearInterval(this.pendingPollTimer);
+      this.pendingPollTimer = null;
+    }
+  }
+
+  /** Whether a turn is currently believed in progress (QA Round 1 P1-2). */
+  get inActiveTurn(): boolean {
+    return this.activeTurn;
+  }
+
+  /** Last surfaced poll/pickup error, or null after a clean poll (QA Round 2). */
+  get pollError(): string | null {
+    return this.lastPollError;
+  }
+
+  /**
+   * Record a worker error LOUDLY (QA Round 2): real Chord rejects a
+   * bare `{}` context, and a poll that silently swallows that every
+   * 2s hides a permanently stuck rollover. Warns once per distinct
+   * message (no timer spam); cleared by the next clean poll.
+   */
+  private noteWorkerError(where: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const text = `${where}: ${message}`;
+    if (text !== this.lastPollError) {
+      this.lastPollError = text;
+      console.warn(`[lihui.workbench] ${text}`);
+    }
+  }
+
+  /**
+   * A genuine Chord `Context` for Durable calls made outside hooks
+   * (QA Round 2 root cause): live hook context → explicit ambient
+   * context → supplier → peer `BACKGROUND_CONTEXT`. A plain `{}`
+   * is only ever returned standalone (no peer), never mistaken for
+   * a real context when the peer is present.
+   */
+  private ambientChordContext(): Context {
+    const held = this.bridgeContextHolder?.current;
+    if (isChordContext(held)) return held as Context;
+    if (isChordContext(this.ambientContext)) return this.ambientContext;
+    const supplied = this.contextSupplier?.();
+    if (isChordContext(supplied)) return supplied as Context;
+    return resolveBridgeContext(supplied);
   }
 
   /** Resolves when every queued steward operation has settled. */
@@ -670,6 +934,13 @@ export class BotWorker {
         hook(CompactionTask, {
           beforeCompact: (compaction: BeforeCompactRequest, api: HookApi, context: Context) =>
             this.beforeCompact(compaction, api, context),
+        }),
+        // PR-13: deterministic prohibition enforcement gates EVERY
+        // tool call in this session (host coding tools included)
+        // before intent is recorded or anything executes.
+        hook(ToolTask, {
+          beforeTool: (call: ToolHookCall, api: HookApi, context: Context) =>
+            this.beforeTool(call, api, context),
         }),
       ],
       sections: [this.identitySection()],
@@ -760,6 +1031,17 @@ export class BotWorker {
               isError: true,
               output: [{ type: "text", text: "Delegation tools are available only in the Bot's primary conversation." }],
             };
+          }
+          // PR-13: deterministic prohibition enforcement runs before
+          // the delegation is persisted or dispatched anywhere.
+          if (name === "delegate_to_agent") {
+            const blocked = await this.guardToolCall(name, args);
+            if (blocked !== null) {
+              return {
+                isError: true,
+                output: [{ type: "text", text: blocked }],
+              };
+            }
           }
           const result =
             name === "delegate_to_agent"
@@ -935,7 +1217,162 @@ export class BotWorker {
       const adjusted = tailIndex >= snapshotIndex ? tailIndex + 1 : tailIndex;
       out.splice(adjusted, 0, ...tailMessages);
     }
+    // Turn tracking (QA Round 1 P1-2): every request belongs to a
+    // run; a tool-result-trailing request CONTINUES a tool loop and
+    // must never execute steward work (see noteContextAndPending).
+    const continuesToolLoop = requestContinuesToolLoop(request.messages);
+    this.activeTurn = true;
+    this.runEndedCleanly = false;
+    // PR-13/QA Round 2: report this request's context occupancy
+    // (fire-and-forget), and pick up steward work recorded while
+    // idle (a manual rollover, an idle-sweep decision) so it executes
+    // at this boundary instead of waiting for a run-end that may not
+    // come. The pickup is AWAITED at a brand-new user turn so the
+    // reset cannot race the current request; failures are surfaced
+    // via noteWorkerError, never silently swallowed, and never break
+    // the request itself.
+    await this.noteContextAndPending(request.messages, continuesToolLoop).catch(() => undefined);
     return { messages: out };
+  }
+
+  /**
+   * Occupancy report + pending-steward pickup (see `beforeRequest`).
+   * Pickup is refused inside a tool loop (`continuesToolLoop`):
+   * queued work waits for `onRunEnd` or the next brand-new user turn
+   * (QA Round 1 P1-2).
+   */
+  private async noteContextAndPending(messages: readonly Message[], continuesToolLoop: boolean): Promise<void> {
+    const bridge = this.bridge as Partial<WorkbenchBridge>;
+    if (typeof bridge.reportContextUsage === "function") {
+      const tokens = estimateContextTokens(messages);
+      void bridge
+        .reportContextUsage(this.sessionId, { contextTokens: tokens })
+        .catch(() => undefined);
+    }
+    if (continuesToolLoop) return;
+    if (typeof bridge.botSession !== "function") return;
+    let session: BotSessionRecord;
+    try {
+      session = await bridge.botSession(this.sessionId);
+    } catch {
+      return; // non-Bot session or bridge hiccup: pickup is best-effort here
+    }
+    if (session.pending_rollover == null && session.pending_compaction == null) return;
+    try {
+      await this.runIdleBoundary();
+    } catch (error) {
+      this.noteWorkerError("beforeRequest pending pickup failed", error);
+    }
+  }
+
+  /**
+   * One pending-steward poll (QA Round 1 P1-1 idle wake): when no
+   * turn is active and the durable context is not mid-tool-loop,
+   * execute persisted pending rollover/compaction at this idle
+   * boundary. Returns true when a boundary evaluation ran. All
+   * bridge failures fold to `false` (the next poll retries); lease
+   * claiming keeps concurrent pollers exactly-once.
+   */
+  async pollPendingRollover(): Promise<boolean> {
+    try {
+      if (this.activeTurn) return false;
+      const bridge = this.bridge as Partial<WorkbenchBridge>;
+      if (typeof bridge.botSession !== "function") return false;
+      let session: BotSessionRecord;
+      try {
+        session = await bridge.botSession(this.sessionId);
+      } catch (error) {
+        // Non-Bot sessions poll forever by design: expected and quiet.
+        // Anything else (a rejected real Chord context!) is surfaced.
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/^Unknown bot session\b/.test(message)) {
+          this.noteWorkerError("pending-rollover poll failed", error);
+        }
+        return false;
+      }
+      if (session.pending_rollover == null && session.pending_compaction == null) {
+        this.lastPollError = null;
+        return false;
+      }
+      // QA Round 5 P0: harness not contributed yet (cold start) —
+      // return cleanly; the harness-arrival routine polls again.
+      if (!this.resolveHarness()) return false;
+      try {
+        const chordContext = this.ambientChordContext();
+        const conversation = await this.primaryConversation(chordContext);
+        const view = await conversation.context?.(chordContext);
+        if (view && requestContinuesToolLoop(view.messages) && !this.runEndedCleanly) {
+          // Context mid-tool-loop with no run-end observed in this
+          // instance: a run may still be in flight (e.g. this worker
+          // instance just started). Refuse and treat as active; the
+          // run's own beforeRequest/onRunEnd cycle will clear the way.
+          this.activeTurn = true;
+          return false;
+        }
+      } catch {
+        // Context unreadable: the activeTurn flag already said idle.
+      }
+      await this.runIdleBoundary();
+      this.lastPollError = null;
+      return true;
+    } catch (error) {
+      // QA Round 2: surface, never silently swallow (a rejected bare
+      // `{}` context here previously hid a permanently stuck rollover).
+      this.noteWorkerError("pending-rollover poll failed", error);
+      return false;
+    }
+  }
+
+  /**
+   * PR-13 deterministic prohibition guard for this worker's own
+   * mutating tools (delegation). The server re-reads the convention
+   * layers from disk per call and writes the audit event on a block;
+   * `delegateToAgent` re-checks server-side regardless, so a bridge
+   * failure here fails open to that second gate, never silently past
+   * both. Returns the blocking message, or null when allowed.
+   */
+  /**
+   * `beforeTool` gate (PR-13): judge the call against the CURRENT
+   * three-layer conventions via the server and block it with the
+   * matched convention verbatim when a hard prohibition hits.
+   * Well-known read-only tools skip the round-trip (enforcement can
+   * never block them). Non-Bot sessions resolve through the
+   * server's execution-session fallback (the delegating Bot's
+   * conventions) or fail open when no Bot claims the session.
+   */
+  async beforeTool(
+    call: ToolHookCall,
+    api: HookApi,
+    context: Context,
+  ): Promise<BeforeToolResult | undefined> {
+    this.noteBridgeContext(context);
+    const name = typeof call.name === "string" ? call.name : "";
+    if (READ_ONLY_TOOL_SKIP.has(name)) return undefined;
+    if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
+    const args =
+      call.arguments !== null && typeof call.arguments === "object" && !Array.isArray(call.arguments)
+        ? (call.arguments as Record<string, unknown>)
+        : {};
+    const blocked = await this.guardToolCall(name, args);
+    return blocked !== null ? { block: blocked } : undefined;
+  }
+
+  private async guardToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<string | null> {
+    const check = (this.bridge as Partial<WorkbenchBridge>).checkToolProhibition;
+    if (typeof check !== "function") return null;
+    try {
+      const verdict = await check.call(this.bridge, this.sessionId, {
+        toolName,
+        args,
+        ...(typeof args.brief === "string" ? { text: args.brief } : {}),
+      });
+      return verdict.blocked ? verdict.message : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -976,7 +1413,18 @@ export class BotWorker {
    */
   onRunEnd(end: RunEnd, api: RunEndApi, context: Context): void {
     this.noteBridgeContext(context);
-    void this.enqueue(() => this.handleRunEnd(end, api, context)).catch(() => {});
+    // QA Round 1 P1-2: EVERY run end — answered, aborted, faulted —
+    // clears the active-turn flag in `finally` INSIDE the queued
+    // work, so queue settlement implies cleared and a crashed/aborted
+    // turn can never wedge the session against future boundaries.
+    void this.enqueue(async () => {
+      try {
+        await this.handleRunEnd(end, api, context);
+      } finally {
+        this.activeTurn = false;
+        this.runEndedCleanly = true;
+      }
+    }).catch(() => undefined);
   }
 
   /**
@@ -985,16 +1433,20 @@ export class BotWorker {
    * rollover/compaction recovered after a restart). Serialized with
    * `onRunEnd` work on the same queue; never executes mid-turn.
    */
-  async runIdleBoundary(metrics: Partial<RunEndMetrics> = {}): Promise<StewardDecision | null> {
+  async runIdleBoundary(
+    metrics: Partial<RunEndMetrics> = {},
+    options: { turnInProgress?: boolean | undefined } = {},
+  ): Promise<StewardDecision | null> {
     return this.enqueue(async () => {
+      const chordContext = this.ambientChordContext();
       const resolved = await this.resolveMetrics(
         { conversationId: this.sessionId, now: () => this.clock?.() ?? Date.now() },
-        this.ambientContext,
+        chordContext,
         metrics.contextTokens,
         metrics,
       );
       if (!resolved) return null;
-      return this.evaluateAndExecute(resolved, this.ambientContext);
+      return this.evaluateAndExecute(resolved, chordContext, options.turnInProgress ?? false);
     });
   }
 
@@ -1008,7 +1460,7 @@ export class BotWorker {
     options: { tokensAfterCompaction?: number | null | undefined } = {},
   ): Promise<BotSessionRecord | null> {
     return this.enqueue(() =>
-      this.executeClaimed(decision, this.ambientContext, options.tokensAfterCompaction ?? null),
+      this.executeClaimed(decision, this.ambientChordContext(), options.tokensAfterCompaction ?? null),
     );
   }
 
@@ -1039,8 +1491,9 @@ export class BotWorker {
   private async evaluateAndExecute(
     metrics: RunEndMetrics,
     context: Context,
+    turnInProgress = false,
   ): Promise<StewardDecision> {
-    const decision = await this.evaluate(metrics);
+    const decision = await this.evaluate(metrics, turnInProgress);
     this.lastDecision = decision;
     if (decision.action === "none") return decision;
     const key = `${decision.action}:${metrics.contextTokens}`;
@@ -1061,6 +1514,11 @@ export class BotWorker {
   ): Promise<BotSessionRecord | null> {
     this.lastDecision = decision;
     if (decision.action === "none") return null;
+    // QA Round 5 P0: without a Durable harness yet (cold start), do
+    // not claim anything — the operation stays pending for the poll
+    // that runs once `SessionHarness` arrives. Bookkeeping-only
+    // resumes (`executed`) need no harness and proceed.
+    if (this.operationState?.executed !== true && !this.resolveHarness()) return null;
     const action = decision.action;
     let state = this.operationState?.action === action ? this.operationState : null;
     const claimInput = {
@@ -1088,6 +1546,11 @@ export class BotWorker {
       state.operationId = claim.operationId;
       if (claim.state === "executed") state.executed = true;
     }
+    // Rollover entry anchors (PR-13 P2-5), captured around the reset
+    // when the operation actually executes here; a resumed takeover
+    // (already executed) has no fresh anchors to give.
+    let rolloverEndEntry: string | null = null;
+    let rolloverStartEntry: string | null = null;
     if (!state.executed) {
       const conversation = await this.primaryConversation(context);
       if (action === "compact") {
@@ -1126,7 +1589,21 @@ export class BotWorker {
           decision.handoff ??
           decision.handoffPack?.text ??
           buildHandoffPack(this.handoffInput?.() ?? {}).text;
+        // Anchor the closed part's last entry before resetting, and
+        // the new part's first entry (the handoff) right after.
+        try {
+          const before = await conversation.context?.(context);
+          rolloverEndEntry = entryAnchorOf(before?.messages[before.messages.length - 1]);
+        } catch {
+          rolloverEndEntry = null;
+        }
         await conversation.reset(handoff, context);
+        try {
+          const after = await conversation.context?.(context);
+          rolloverStartEntry = entryAnchorOf(after?.messages[0]);
+        } catch {
+          rolloverStartEntry = null;
+        }
       }
       // Persist executed BEFORE completion bookkeeping: if this worker
       // dies or completion fails, the next claim (same or restarted
@@ -1146,6 +1623,8 @@ export class BotWorker {
         : await this.bridge.completeRollover(this.sessionId, {
             operationId: state.operationId,
             decision,
+            ...(rolloverEndEntry !== null ? { endEntry: rolloverEndEntry } : {}),
+            ...(rolloverStartEntry !== null ? { startEntry: rolloverStartEntry } : {}),
           });
     this.operationState = null;
     return session;
@@ -1177,13 +1656,15 @@ export class BotWorker {
     }, renewEveryMs);
     (timer as { unref?: () => void }).unref?.();
     try {
-      return await this.harness.waitForTask(taskId, context);
+      const harness = this.resolveHarness();
+      if (!harness) throw new Error(`Durable harness unavailable for bot session: ${this.sessionId}`);
+      return await harness.waitForTask(taskId, context);
     } finally {
       clearInterval(timer);
     }
   }
 
-  private async evaluate(metrics: RunEndMetrics): Promise<StewardDecision> {
+  private async evaluate(metrics: RunEndMetrics, turnInProgress = false): Promise<StewardDecision> {
     const handoff = this.handoffInput?.() ?? {};
     const input: StewardInput = {
       ...handoff,
@@ -1194,12 +1675,16 @@ export class BotWorker {
       usableTokens: metrics.usableTokens,
       windowTokens: metrics.windowTokens,
       reserveTokens: metrics.reserveTokens,
-      turnInProgress: false,
+      // QA Round 1 P1-2: the TRUE turn state, never a hardcoded
+      // false. Only `onRunEnd` and confirmed-idle boundaries pass
+      // false; a mid-tool-loop evaluation defers via pending intent.
+      turnInProgress,
       hasActiveWork: metrics.hasActiveWork,
       hasUnansweredQuestion: metrics.hasUnansweredQuestion,
       hasOpenItems: metrics.hasOpenItems,
       completed: metrics.completed,
       isStale: metrics.isStale,
+      ...(metrics.rolloverTrigger !== undefined ? { rolloverTrigger: metrics.rolloverTrigger } : {}),
       now: metrics.now ?? this.clock?.(),
     };
     return this.bridge.evaluateSteward(this.sessionId, input);
@@ -1256,7 +1741,8 @@ export class BotWorker {
       const conversation = await this.primaryConversation(context);
       const view = await conversation.context?.(context);
       if (!view) return undefined;
-      return estimateTokens(view.messages.map(messageText).join("\n"));
+      // PR-13: Durable semantics — last real usage + estimated tail.
+      return estimateContextTokens(view.messages);
     } catch {
       return undefined;
     }
@@ -1289,7 +1775,7 @@ export class BotWorker {
     if (this.primaryConversationIdOption !== undefined) return this.primaryConversationIdOption;
     if (this.primaryConversationIdCache !== undefined) return this.primaryConversationIdCache;
     try {
-      const root = await this.harness.root?.(context);
+      const root = await this.resolveHarness()?.root?.(context);
       if (root) {
         this.primaryConversationIdCache = root.id;
         this.conversations.set(root.id, root);
@@ -1312,13 +1798,13 @@ export class BotWorker {
     if (id !== undefined) {
       const cached = this.conversations.get(id);
       if (cached) return cached;
-      const conversation = await this.harness.conversation(id, context);
+      const conversation = await this.resolveHarness()?.conversation(id, context);
       if (conversation) {
         this.conversations.set(id, conversation);
         return conversation;
       }
     }
-    const root = await this.harness.root?.(context).catch(() => undefined);
+    const root = await this.resolveHarness()?.root?.(context).catch(() => undefined);
     if (root) {
       this.primaryConversationIdCache = root.id;
       this.conversations.set(root.id, root);
@@ -1375,53 +1861,122 @@ export interface WorkerFacetDeps {
    * `BACKGROUND_CONTEXT` is used (never a bare `{}` with the real peer).
    */
   context?: () => Context;
+  /** Pending-poll interval the facet starts once live (default 2000ms; 0 disables). */
+  pendingPollMs?: number | undefined;
 }
 
 /**
  * Synchronous facet wiring, exactly as real Pi Roam 1.11.0 / chord
  * exposes it: `setup` serves the host-lifetime local object via
- * `host.serve(...)`; the host runs its factory with a `PartSelf`
- * (once the object is live — registries parked until usable), and the
- * factory reads `SessionHarness` + `WorkerRuntime` via
- * `self.registry(token).value`, gets the server bridge through
- * `self.get(WorkbenchBridgeContract, { session })`, and synchronously
- * `self.contribute(HarnessPlugins, [extension])`. No async work and no
- * dynamic import precede the contribution, so `setup` never returns
- * before the extension is installed. Registry/contract tokens are
- * shared by name+version, so the local structural tokens ARE the real
- * registries to a chord host (every plugin bundles its own copy).
- * Missing harness/session contributes nothing (the object stays idle
- * and is retried on its next attempt).
+ * `host.serve(...)`; the host runs its factory with a `PartSelf`.
+ *
+ * QA Round 5 lifecycle (cold start + staging):
+ * - The factory keeps REACTIVE registry handles and reads `.value`
+ *   lazily — on cold start `SessionHarness` may not be contributed
+ *   yet, and the old one-shot read + `return {}` was terminal
+ *   (Chord never retries a successfully-initialized object, so no
+ *   worker ever existed). The worker is created and its extension
+ *   contributed synchronously as soon as the session id is known,
+ *   with a LAZY harness getter (`harnessReg.value?.durable`).
+ * - Timers NEVER start in the constructor/factory: Chord's staging
+ *   pass (`recordFactory`) would leak them holding INERT proxies.
+ *   Polling starts only inside `self.onLive`, stops on ctx abort,
+ *   and `self.on(harnessReg, …)` re-polls the moment `durable`
+ *   arrives (only while live).
+ * - Hosts without routines (legacy fakes): the factory itself is
+ *   the live moment, so polling starts there as before.
+ * Registry/contract tokens are shared by name+version, so the
+ * local structural tokens ARE the real registries to a chord host.
  */
 export function setupWorkerFacet(host: FacetHost, deps: WorkerFacetDeps = {}): void {
   host.serve(BotSessionObject, (_params: unknown, self: PartSelf) => {
-    const open = deps.harness ? { durable: deps.harness } : self.registry<OpenHarness>(SessionHarness).value;
-    const runtime = self.registry<{ readonly session?: string }>(WorkerRuntime).value;
-    const sessionId = deps.sessionId ?? runtime?.session;
-    if (!open?.durable || !sessionId) return {};
-    // Bridge remote calls forward the active hook/tool context when it is
-    // a valid chord context, else the explicit supplier's, else the
-    // peer's BACKGROUND_CONTEXT — real chord rejects a plain `{}`.
+    const harnessReg = deps.harness ? undefined : self.registry<OpenHarness>(SessionHarness);
+    const runtimeReg = deps.sessionId
+      ? undefined
+      : self.registry<{ readonly session?: string }>(WorkerRuntime);
     const bridgeContextHolder: { current: unknown } = { current: undefined };
-    const bridge =
-      deps.bridge ??
-      createWorkbenchBridgeClient(
-        self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
-        () =>
-          resolveBridgeContext(
-            isChordContext(bridgeContextHolder.current)
-              ? bridgeContextHolder.current
-              : deps.context?.(),
-          ),
+    // One resolver for bridge RPCs AND Durable calls made outside
+    // hooks (QA Round 2): live hook context when there is one, else
+    // the explicit dep, else the peer's genuine BACKGROUND_CONTEXT —
+    // never a bare `{}` real Chord would reject.
+    const chordContext = (): Context =>
+      resolveBridgeContext(
+        isChordContext(bridgeContextHolder.current)
+          ? bridgeContextHolder.current
+          : deps.context?.(),
       );
-    const worker = new BotWorker({
-      sessionId,
-      bridge,
-      bridgeContextHolder,
-      harness: open.durable,
-      ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
-    });
-    self.contribute(HarnessPlugins, [worker.extension()]);
+    const hasHarness = (): boolean => deps.harness !== undefined || harnessReg?.value?.durable !== undefined;
+    const pollIntervalMs = deps.pendingPollMs ?? DEFAULT_PENDING_POLL_MS;
+    let worker: BotWorker | undefined;
+    let live = false;
+    const activate = (created: BotWorker): void => {
+      created.startPendingPoll(pollIntervalMs);
+      if (hasHarness()) {
+        void created.pollPendingRollover().catch(() => undefined);
+      }
+    };
+    const ensureWorker = (): BotWorker | undefined => {
+      if (worker) return worker;
+      const sessionId = deps.sessionId ?? runtimeReg?.value?.session;
+      if (!sessionId) return undefined;
+      const bridge =
+        deps.bridge ??
+        createWorkbenchBridgeClient(
+          self.get(WorkbenchBridgeContract, { session: sessionId }) as unknown as WorkbenchBridgeReference,
+          chordContext,
+        );
+      worker = new BotWorker({
+        sessionId,
+        bridge,
+        bridgeContextHolder,
+        contextSupplier: chordContext,
+        // Timers are started only once live (see onLive below); the
+        // constructor itself must stay timer-free for staging.
+        pendingPollMs: 0,
+        harness: () => deps.harness ?? harnessReg?.value?.durable,
+        ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
+      });
+      self.contribute(HarnessPlugins, [worker.extension()]);
+      if (live) activate(worker);
+      return worker;
+    };
+    // Harness arrival: poll the moment `durable` exists (only while live).
+    if (typeof self.on === "function" && harnessReg !== undefined) {
+      const harnessHandle: unknown = harnessReg;
+      self.on(harnessHandle, async () => {
+        if (!live) return;
+        const created = ensureWorker();
+        if (created) void created.pollPendingRollover().catch(() => undefined);
+      });
+    }
+    if (typeof self.on === "function" && runtimeReg !== undefined) {
+      const runtimeHandle: unknown = runtimeReg;
+      self.on(runtimeHandle, async () => {
+        ensureWorker();
+      });
+    }
+    if (typeof self.onLive === "function") {
+      self.onLive(async (ctx) => {
+        live = true;
+        const created = ensureWorker();
+        if (created) activate(created);
+        const signal = ctx.abortSignal;
+        if (signal) {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        live = false;
+        created?.stopPendingPoll();
+      });
+    }
+    const createdAtFactory = ensureWorker();
+    if (createdAtFactory && typeof self.onLive !== "function") {
+      // Legacy/fake hosts without routines: the factory run is live.
+      live = true;
+      activate(createdAtFactory);
+    }
     return {};
   });
 }

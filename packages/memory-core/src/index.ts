@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -6,6 +7,7 @@ import {
   findEventByDedupeKey,
   getEvent,
   listEpisodes,
+  mapEvent,
   type AppendEventInput,
   type CreateEpisodeInput,
   type EpisodeRecord,
@@ -72,6 +74,7 @@ import {
   setPendingCompaction,
   setPendingRollover,
   transitionDelegation,
+  updateBotSessionContextUsage,
   type AdvancePartInput,
   type AdvancePartResult,
   type BotSessionRecord,
@@ -92,6 +95,12 @@ import {
   type StewardDecision,
   type StewardInput,
 } from "./steward.ts";
+import {
+  checkToolProhibition as evaluateLayeredProhibition,
+  type LayeredConventionTexts,
+  type ProhibitionVerdict,
+  type ToolProhibitionInvocation,
+} from "./enforcement.ts";
 import {
   memoryEpisodes,
   memoryQuery,
@@ -128,6 +137,21 @@ export {
   DEFAULT_COGNITION_TOKEN_BUDGET,
   MAX_COGNITION_HISTORY,
 } from "./files.ts";
+export {
+  parseProhibitions,
+  parseLayerProhibitions,
+  evaluateToolProhibition,
+  checkToolProhibition,
+  normalizeProhibitionPath,
+} from "./enforcement.ts";
+export type {
+  LayeredConventionTexts,
+  ParsedProhibition,
+  ProhibitionKind,
+  ProhibitionLayer,
+  ProhibitionVerdict,
+  ToolProhibitionInvocation,
+} from "./enforcement.ts";
 export type { AnchorValidation, AnchorVisibility, CognitionRewriteResult } from "./files.ts";
 export type { PendingCheck, PendingCheckResolution, PendingChecksFile, PendingCheckStatus } from "./files.ts";
 export { normalizeConventionText } from "./files.ts";
@@ -200,6 +224,7 @@ export {
   decideSteward,
   buildHandoffPack,
   formatHandoffPack,
+  formatVerbatimConventions,
   buildCheckpointGuidance,
   computeStewardThresholds,
   normalizeStewardModelAction,
@@ -213,6 +238,7 @@ export type {
   HandoffInput,
   HandoffItemInput,
   HandoffPack,
+  VerbatimConventions,
   RunningAgent,
   RunningAgentInput,
   SessionStewardOptions,
@@ -259,6 +285,7 @@ export {
   releaseStewardOperation,
   STEWARD_OPERATION_LEASE_MS,
   updateBotSessionBaseTokens,
+  updateBotSessionContextUsage,
   createDelegation,
   getDelegation,
   listDelegations,
@@ -408,6 +435,66 @@ export class Memory {
 
   readLayeredConventions(): LayeredConventions {
     return this.files.readLayeredConventions();
+  }
+
+  /**
+   * Verbatim conventions + cognition of one workspace layer, read
+   * fresh from disk (PR-13 execution-Agent injection). Only that
+   * workspace's two files are read — never another workspace's layer
+   * or any Bot's private directory. Missing files read as "".
+   */
+  readWorkspaceLayer(workspaceId: string): { conventions: string; cognition: string } {
+    if (!/^[\w][\w.-]*$/.test(workspaceId) || workspaceId.includes("..")) {
+      throw new RangeError(`Invalid workspaceId: ${workspaceId}`);
+    }
+    const dir = join(this.root, "workspaces", workspaceId);
+    const read = (name: string): string => {
+      const path = join(dir, name);
+      return existsSync(path) ? readFileSync(path, "utf8") : "";
+    };
+    return { conventions: read("conventions.md"), cognition: read("cognition.md") };
+  }
+
+  /**
+   * Deterministic tool-layer prohibition check (PR-13): parses the
+   * CURRENT three-layer conventions from disk (no caching — the very
+   * next call after an edit sees it) and judges one invocation.
+   * A blocked verdict appends a secret-redacted audit event
+   * (`tool_prohibition_blocked`) unless `options.audit === false`.
+   */
+  checkToolProhibition(
+    invocation: ToolProhibitionInvocation,
+    options: { audit?: boolean | undefined; sessionId?: string | null | undefined } = {},
+  ): ProhibitionVerdict {
+    const layers: LayeredConventionTexts = this.files.readLayeredConventions();
+    const verdict = evaluateLayeredProhibition(layers, invocation);
+    if (verdict.blocked && options.audit !== false) {
+      const command =
+        invocation.command ??
+        (typeof invocation.args?.command === "string" ? invocation.args.command : undefined);
+      this.append({
+        actor: "system",
+        kind: "tool_prohibition_blocked",
+        content: verdict.message,
+        sessionId: options.sessionId ?? null,
+        meta: {
+          prohibitionKind: verdict.kind,
+          layer: verdict.layer,
+          toolName: invocation.toolName ?? null,
+          ...(command !== undefined ? { commandPreview: command.slice(0, 200) } : {}),
+        },
+      });
+    }
+    return verdict;
+  }
+
+  /** This Bot's most recent private events, oldest first (handoff enrichment). */
+  listRecentEvents(limit = 20): EventRecord[] {
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit) || 20));
+    const rows = this.db
+      .prepare("SELECT * FROM events WHERE scope = 'bot' AND bot_id = ? ORDER BY id DESC LIMIT ?")
+      .all(this.botId, bounded) as Array<Record<string, unknown>>;
+    return rows.map((row) => mapEvent(row)).reverse();
   }
 
   readGlobalConventions(): string {
@@ -618,6 +705,14 @@ export class Memory {
 
   advanceBotSessionPart(input: AdvancePartInput = {}): AdvancePartResult {
     return advancePart(this.db, this.botId, input);
+  }
+
+  /** Record the latest worker-reported context occupancy (PR-13). */
+  recordContextUsage(
+    input: { contextTokens?: number | null | undefined; windowTokens?: number | null | undefined },
+    now?: number,
+  ): BotSessionRecord {
+    return updateBotSessionContextUsage(this.db, this.botId, input, now);
   }
 
   /** Record (or clear, with `null`) a rollover deferred to the next turn boundary. */

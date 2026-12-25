@@ -28,11 +28,15 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, rmdirSync } from "node:fs";
+import { readFileSync, readdirSync, rmdirSync, statSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import {
   DEFAULT_CHAT_SEGMENT_IDLE_MS,
   MAX_COGNITION_HISTORY,
+  STEWARD_DEFAULTS,
+  estimateTokens,
   openMemory,
+  usableTokensFromWindow,
   type BotIdentityInfo,
   type BotSessionRecord,
   type ChatSegmentModelCaller,
@@ -55,6 +59,9 @@ import {
   type StewardDecision,
   type StewardInput,
   type StewardModelCallback,
+  type ProhibitionVerdict,
+  type ToolProhibitionInvocation,
+  type VerbatimConventions,
 } from "../../packages/memory-core/src/index.ts";
 import {
   MEMORY_TOOL_NAMES,
@@ -108,6 +115,7 @@ import {
   type MemoryToolResult,
   type ReleaseStewardOperationInput,
   type RenderedBotContext,
+  type ReportContextUsageInput,
   type ResolvedBot,
   type StewardOperationClaim,
   type StewardOperationClaimInput,
@@ -132,16 +140,95 @@ import {
   ServerRuntimeToken,
   type PiRoamServerRuntimeValue,
 } from "./piroam-host.ts";
+import { rolloverReasonCode } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import { WorkbenchStore } from "./store.ts";
 
 /** How long a timer-sweep `onBotIdle` notification suppresses repeats for the same operation. */
 export const IDLE_SWEEP_NOTIFY_TTL_MS = 30_000;
 
-/** Queries the host for a Bot's current context usage; `undefined` means unavailable. */
+/** A host-reported context occupancy figure (PR-13): tokens plus the model window when known. */
+export interface BotContextUsageReport {
+  contextTokens: number;
+  windowTokens?: number | null | undefined;
+  usableTokens?: number | null | undefined;
+}
+
+/**
+ * Queries the host for a Bot's current context usage; `undefined` means
+ * unavailable. A bare number is the token count (the window then comes
+ * from `contextWindowTokens`, the worker's last report, or the steward
+ * default window); an object report may carry the window/usable budget.
+ */
 export type BotContextUsageSource = (
   bot: BotRecord,
-) => Promise<number | undefined> | number | undefined;
+) =>
+  | Promise<number | BotContextUsageReport | undefined>
+  | number
+  | BotContextUsageReport
+  | undefined;
+
+/**
+ * Current branch of the repo at `dir` from `.git/HEAD` (QA Round 1
+ * P2-6): handles plain `.git` directories and worktree `.git` files
+ * (`gitdir: <path>`). Detached HEAD and unreadable repos yield
+ * `undefined` — callers treat that as "branch unknown", never guess.
+ */
+export function resolveGitHeadBranch(dir: string): string | undefined {
+  try {
+    let gitDir = join(dir, ".git");
+    if (!statSync(gitDir).isDirectory()) {
+      // Worktree/submodule `.git` FILE: `gitdir: <path>` pointer.
+      const dotGit = readFileSync(gitDir, "utf8");
+      const link = /^gitdir:\s*(.+)$/m.exec(dotGit);
+      if (!link?.[1]) return undefined;
+      const target = link[1].trim();
+      gitDir = target.startsWith("/") ? target : resolvePath(dir, target);
+    }
+    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    const match = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/** How long a worker wake holds `SessionStart` awaiting rollover completion (QA Round 3). */
+export const DEFAULT_WAKE_TIMEOUT_MS = 12_000;
+/** Completion-poll cadence inside a held wake (QA Round 3). */
+export const DEFAULT_WAKE_POLL_MS = 150;
+
+/** Production idle-sweep cadence (`setInterval` ms) for the steward fallback sweep. */
+export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60_000;
+
+/** Idle time past which the sweep rolls a Bot over (`idle_boundary`, PR-13). */
+export const DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS = 12 * 60 * 60 * 1000;
+
+function normalizeUsageReport(
+  value: number | BotContextUsageReport | undefined,
+): BotContextUsageReport | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? { contextTokens: value } : undefined;
+  }
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    Number.isFinite(value.contextTokens) &&
+    value.contextTokens >= 0
+  ) {
+    return {
+      contextTokens: value.contextTokens,
+      ...(value.windowTokens != null && Number.isFinite(value.windowTokens) && value.windowTokens > 0
+        ? { windowTokens: value.windowTokens }
+        : {}),
+      ...(value.usableTokens != null && Number.isFinite(value.usableTokens) && value.usableTokens > 0
+        ? { usableTokens: value.usableTokens }
+        : {}),
+    };
+  }
+  return undefined;
+}
 
 /**
  * The production delegation-reconciler interval (`setInterval` ms):
@@ -367,6 +454,20 @@ export interface WorkbenchServerOptions {
   stewardModelCallback?: StewardModelCallback;
   /** Real context-usage source for the idle sweep; absent results skip evaluation. */
   contextUsage?: BotContextUsageSource;
+  /** Model context window source for occupancy % (PR-13); absent falls back to worker reports/steward default. */
+  contextWindowTokens?:
+    | number
+    | ((bot: BotRecord) => Promise<number | null | undefined> | number | null | undefined)
+    | undefined;
+  /**
+   * PR-13: when > 0, the steward idle sweep timer starts with the
+   * server over every bound Bot session (worker-reported usage makes
+   * the sweep meaningful without a host idle source). Unset = manual /
+   * `startIdleSweep` only; `0` disables. Production facet: 60s.
+   */
+  idleSweepIntervalMs?: number | undefined;
+  /** PR-13: idle time past which a sweep rolls a Bot over (`idle_boundary`). Defaults to 12h; `0` disables. */
+  idleRolloverThresholdMs?: number | undefined;
   /** Bots the host reports idle, for timer-driven sweeps without an explicit source. */
   listIdleBots?: (() => Promise<readonly string[]> | readonly string[]) | undefined;
   /** Wake hook: invoked after a timer sweep records pending steward work for a Bot. */
@@ -434,6 +535,8 @@ export interface IdleBotSweepInput {
   idleBotIds: readonly string[];
   /** Optional per-Bot steward metrics; explicit `contextTokens` win over the usage source. */
   metrics?: Readonly<Record<string, StewardInput>> | undefined;
+  /** Clock override (epoch ms) for idle-boundary computation; defaults to the server clock. */
+  nowMs?: number | undefined;
 }
 
 /** One delegation's outcome in a reconciliation sweep. */
@@ -607,6 +710,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   private readonly activeSessionHosts = new Set<SessionHost>();
   private readonly stewardModelCallback: StewardModelCallback | undefined;
   private readonly contextUsage: BotContextUsageSource | undefined;
+  private readonly contextWindowTokens: WorkbenchServerOptions["contextWindowTokens"];
+  private readonly idleRolloverThresholdMs: number;
   private readonly listIdleBots: WorkbenchServerOptions["listIdleBots"];
   private readonly onBotIdle: WorkbenchServerOptions["onBotIdle"];
   private readonly pendingSessions = new Map<string, Promise<BotRecord>>();
@@ -648,6 +753,16 @@ export class WorkbenchServer implements WorkbenchBridge {
     this.sessionHostOption = options.sessionHost;
     this.stewardModelCallback = options.stewardModelCallback;
     this.contextUsage = options.contextUsage;
+    this.contextWindowTokens = options.contextWindowTokens;
+    const idleRolloverMs = options.idleRolloverThresholdMs ?? DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS;
+    if (!Number.isFinite(idleRolloverMs) || idleRolloverMs < 0) {
+      throw new RangeError(`Invalid idle rollover threshold: ${options.idleRolloverThresholdMs}`);
+    }
+    this.idleRolloverThresholdMs = idleRolloverMs;
+    const idleSweepMs = options.idleSweepIntervalMs;
+    if (idleSweepMs !== undefined && (!Number.isFinite(idleSweepMs) || idleSweepMs < 0)) {
+      throw new RangeError(`Invalid idle sweep interval: ${options.idleSweepIntervalMs}`);
+    }
     this.listIdleBots = options.listIdleBots;
     this.onBotIdle = options.onBotIdle;
     const startupGraceMs = options.delegationStartupGraceMs ?? DEFAULT_DELEGATION_STARTUP_GRACE_MS;
@@ -700,6 +815,18 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
     if (memoryLoopIntervalMs !== undefined && memoryLoopIntervalMs !== 0) {
       this.startMemoryLoopTimer(memoryLoopIntervalMs);
+    }
+    // PR-13 steward idle sweep: same timer family as the memory loop,
+    // over every bound Bot (the sweep itself skips Bots with neither a
+    // usage figure nor pending intent, and never resets mid-turn —
+    // decisions land as pending intent for the worker's next boundary).
+    if (idleSweepMs !== undefined && idleSweepMs !== 0) {
+      this.startIdleSweep(idleSweepMs, async () => ({
+        idleBotIds: this.store
+          .listBots()
+          .filter((bot) => bot.sessionId !== null)
+          .map((bot) => bot.botId),
+      }));
     }
   }
 
@@ -869,14 +996,25 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   /**
-   * Record a manual rollover request (workbench button/command). The
-   * server only persists `pending_rollover`; the Bot's worker executes
-   * `conversation.reset` at its next run-end/idle boundary — never
-   * mid-turn, never from here.
+   * Record a manual rollover request (workbench button/command) as a
+   * claimed pending steward operation (QA Round 1 P1-1): the claim
+   * persists `pending_rollover = <reason>` AND the pending operation
+   * the worker adopts. The Bot's worker executes `conversation.reset`
+   * at its next genuine turn boundary — immediately via its idle
+   * poll when the Bot is idle, or at `onRunEnd` when a turn is in
+   * progress — never mid-turn and never from the server (the server
+   * facet has no reset API; the worker owns the durable conversation).
    */
   requestBotRollover(botId: string, reason = "manual"): BotSessionRecord {
     const { memory } = this.memoryFor(botId);
-    return memory.setPendingRollover(reason);
+    memory.claimStewardOperation({ action: "switch", reason, initialState: "pending" });
+    const claimed = memory.getBotSession();
+    if (claimed && claimed.pending_rollover == null) {
+      // Another steward operation is in flight (e.g. a compaction):
+      // keep the rollover intent queued behind it explicitly.
+      return memory.setPendingRollover(reason);
+    }
+    return this.requireBotSession(memory, botId);
   }
 
   /**
@@ -896,15 +1034,27 @@ export class WorkbenchServer implements WorkbenchBridge {
       const { bot, memory } = this.memoryFor(botId);
       const sessionId = bot.sessionId ?? botId;
       const supplied = input.metrics?.[botId];
-      let contextTokens = supplied?.contextTokens;
-      if (contextTokens == null && this.contextUsage) {
+      const sessionBefore = memory.getBotSession();
+      let report: BotContextUsageReport | undefined;
+      if (supplied?.contextTokens == null && this.contextUsage) {
         try {
-          contextTokens = (await this.contextUsage(bot)) ?? undefined;
+          report = normalizeUsageReport(await this.contextUsage(bot));
         } catch {
-          contextTokens = undefined;
+          report = undefined;
         }
       }
-      const sessionBefore = memory.getBotSession();
+      // Preference: explicit metrics → host usage source → the
+      // worker's last reported occupancy (PR-13) → steward base.
+      const contextTokens =
+        supplied?.contextTokens ??
+        report?.contextTokens ??
+        sessionBefore?.last_context_tokens ??
+        (sessionBefore != null && sessionBefore.base_tokens > 0 ? sessionBefore.base_tokens : undefined);
+      const windowTokens =
+        supplied?.windowTokens ??
+        report?.windowTokens ??
+        sessionBefore?.last_context_window_tokens ??
+        (await this.resolveContextWindowTokens(bot));
       const hasPending =
         sessionBefore != null &&
         (sessionBefore.pending_rollover != null || sessionBefore.pending_compaction != null);
@@ -922,8 +1072,26 @@ export class WorkbenchServer implements WorkbenchBridge {
         });
         continue;
       }
+      // Idle-boundary rollover (PR-13): a Bot idle past the threshold
+      // rolls over deterministically even below the token soft line.
+      let rolloverTrigger = supplied?.rolloverTrigger;
+      if (rolloverTrigger === undefined && this.idleRolloverThresholdMs > 0) {
+        const lastActivity = memory.lastEventTimestampMs();
+        const nowMs = input.nowMs ?? this.clockFn();
+        if (lastActivity !== null && nowMs - lastActivity >= this.idleRolloverThresholdMs) {
+          rolloverTrigger = "idle_boundary";
+        }
+      }
+      const enrichment = this.handoffEnrichment(memory);
       const decision = await this.stewardFor(botId).decide({
+        ...enrichment,
         ...supplied,
+        // Verbatim conventions always come fresh from disk (PR-13):
+        // a caller-supplied copy can never substitute for the files.
+        verbatimConventions: enrichment.verbatimConventions,
+        ...(rolloverTrigger !== undefined ? { rolloverTrigger } : {}),
+        ...(windowTokens !== undefined ? { windowTokens } : {}),
+        ...(report?.usableTokens != null ? { usableTokens: report.usableTokens } : {}),
         contextTokens: contextTokens ?? 0,
         botId,
         sessionId,
@@ -941,6 +1109,13 @@ export class WorkbenchServer implements WorkbenchBridge {
         operationId = claim.operation.operation_id;
         pendingRollover = decision.action === "switch" && claim.operation.action === "switch";
         pendingCompaction = decision.action === "compact" && claim.operation.action === "compact";
+        // QA Round 2/3: wake a dormant worker (held until the
+        // pending work clears) so its poll can execute it — idle
+        // workers stop after ~5 minutes. Fire-and-forget: the sweep
+        // tick must not block on the held wake.
+        if (pendingRollover || pendingCompaction) {
+          void this.wakeBotWorker(bot);
+        }
       }
       results.push({
         botId,
@@ -955,6 +1130,78 @@ export class WorkbenchServer implements WorkbenchBridge {
       });
     }
     return results;
+  }
+
+  /** Model window from the configured source, when it can name one (PR-13). */
+  private async resolveContextWindowTokens(bot: BotRecord): Promise<number | undefined> {
+    const source = this.contextWindowTokens;
+    if (source == null) return undefined;
+    try {
+      const value = typeof source === "function" ? await source(bot) : source;
+      return value != null && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Deterministic handoff/checkpoint material assembled server-side
+   * (PR-13): the three convention layers verbatim from disk, active
+   * and recent delegations, and pointers into recent events. Caller
+   * supplied steward fields win over everything here except
+   * `verbatimConventions`, which always reflects the files as they
+   * are right now. This is also the no-model fallback: it never
+   * blocks a rollover and never paraphrases user conventions.
+   */
+  private handoffEnrichment(memory: Memory): Partial<StewardInput> {
+    const layers = memory.readLayeredConventions();
+    const verbatimConventions: VerbatimConventions = {
+      global: layers.global,
+      workspace: layers.workspace,
+      bot: layers.bot,
+    };
+    const delegations = memory.listDelegations({ limit: 5 });
+    const active = delegations.filter(
+      (row) => row.status === "creating" || row.status === "running",
+    );
+    const recent = delegations
+      .filter((row) => row.status !== "creating" && row.status !== "running")
+      .slice(0, 2);
+    const runningAgents = [...active, ...recent].map((row) => ({
+      execId: row.exec_id,
+      role: row.role,
+      status: row.status,
+      briefEvent: row.brief_event,
+    }));
+    const events = memory.listRecentEvents(12);
+    const userEvents = events.filter((event) => event.actor === "user" && event.kind === "message");
+    const latestUser = userEvents[userEvents.length - 1];
+    const truncate = (text: string, max = 160): string =>
+      text.length > max ? `${text.slice(0, max)}…` : text;
+    return {
+      verbatimConventions,
+      ...(runningAgents.length > 0 ? { runningAgents } : {}),
+      ...(active.length > 0
+        ? {
+            openItems: active.map(
+              (row) => `等待执行 Agent ${row.exec_id}（${row.role}）回报 [#e${row.brief_event}]`,
+            ),
+            nextStep: `等执行 Agent ${active[0]?.exec_id} 回报后继续`,
+          }
+        : {}),
+      ...(latestUser
+        ? { currentGoal: truncate(latestUser.content.replace(/\s+/g, " ").trim()) }
+        : {}),
+      ...(userEvents.length > 0
+        ? {
+            keyDecisions: userEvents.slice(-3).map((event) => ({
+              text: truncate(event.content.replace(/\s+/g, " ").trim()),
+              eventId: event.id,
+            })),
+          }
+        : {}),
+      ...(events.length > 0 ? { evidenceAnchors: events.slice(-5).map((event) => event.id) } : {}),
+    };
   }
 
   // -- PR-12 memory loop: segmentation + idle reflection -------------------
@@ -1402,12 +1649,96 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   async evaluateSteward(sessionId: string, input: StewardInput): Promise<StewardDecision> {
-    const { bot } = this.memoryForSession(sessionId);
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const enrichment = this.handoffEnrichment(memory);
     return this.stewardFor(bot.botId).decide({
+      ...enrichment,
       ...input,
+      // Verbatim conventions always come fresh from disk (PR-13).
+      verbatimConventions: enrichment.verbatimConventions,
       botId: bot.botId,
       sessionId,
     });
+  }
+
+  /** PR-13: persist the worker's latest context-occupancy estimate for the header snapshot. */
+  async reportContextUsage(
+    sessionId: string,
+    input: ReportContextUsageInput,
+  ): Promise<BotSessionRecord> {
+    const { memory } = this.memoryForSession(sessionId);
+    this.requireBotSession(memory, sessionId);
+    return memory.recordContextUsage({
+      contextTokens: input?.contextTokens ?? null,
+      windowTokens: input?.windowTokens ?? null,
+    });
+  }
+
+  /**
+   * PR-13: deterministic tool-layer prohibition check, resolved by
+   * the calling session's Bot. Reads the three convention layers
+   * fresh from disk on every call and appends the redacted audit
+   * event (`tool_prohibition_blocked`) when a call is blocked.
+   */
+  async checkToolProhibition(
+    sessionId: string,
+    input: ToolProhibitionInvocation,
+  ): Promise<ProhibitionVerdict> {
+    try {
+      const { bot, memory } = this.memoryForSession(sessionId);
+      return memory.checkToolProhibition(this.withResolvedGitBranch(bot.workspaceId, input ?? {}), {
+        sessionId,
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || !/^Unknown bot session\b/.test(error.message)) throw error;
+      // PR-13 execution sessions are not registered Bots: resolve the
+      // delegating Bot through its delegation row so the Bot's (and
+      // its workspace's) conventions still gate the agent's tools,
+      // with the audit event recorded under the execution session.
+      for (const bot of this.store.listBots()) {
+        if (bot.sessionId === null) continue;
+        const { memory } = this.memoryFor(bot.botId);
+        const row = memory
+          .listDelegations({ limit: 100 })
+          .find((candidate) => candidate.exec_session === sessionId);
+        if (row) {
+          return memory.checkToolProhibition(
+            this.withResolvedGitBranch(row.workspace_id, input ?? {}),
+            { sessionId },
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Fill `currentBranch` from the workspace repo's `.git/HEAD` when a
+   * `git commit` invocation doesn't carry one (QA Round 1 P2-6): a
+   * fast synchronous file read, zero process spawn. Only consulted
+   * for commit-shaped commands; detached HEAD or an unreadable repo
+   * leaves the branch unknown (the evaluator then cannot judge the
+   * commit rule — never guesses).
+   */
+  private withResolvedGitBranch(
+    workspaceId: string,
+    input: ToolProhibitionInvocation,
+  ): ToolProhibitionInvocation {
+    if (input.currentBranch != null) return input;
+    const command =
+      input.command ??
+      (typeof input.args?.command === "string"
+        ? input.args.command
+        : typeof input.args?.cmd === "string"
+          ? input.args.cmd
+          : typeof input.args?.input === "string"
+            ? input.args.input
+            : undefined);
+    if (command === undefined || !/\bgit\s+(?:-\S+\s+)*commit\b/.test(command)) return input;
+    const workspace = this.store.getWorkspace(workspaceId);
+    if (!workspace) return input;
+    const branch = resolveGitHeadBranch(workspace.dir);
+    return branch !== undefined ? { ...input, currentBranch: branch } : input;
   }
 
   async claimStewardOperation(
@@ -1474,10 +1805,15 @@ export class WorkbenchServer implements WorkbenchBridge {
       sessionId,
       meta: { reason: input.decision.reason },
     });
+    // Structured, language-neutral episode summary (QA Round 1 P2-4):
+    // the full checkpoint text lives in the event above; the summary
+    // the UI renders carries only coordinates, never a localized
+    // string that would leak across the 中/EN switch.
+    const beforeCompaction = this.requireBotSession(memory, bot.botId);
     const episode = memory.createEpisode({
       kind: "chat_segment",
       title: "Compaction checkpoint",
-      summary: event.content,
+      summary: `part ${beforeCompaction.part} · epoch ${beforeCompaction.epoch} → ${beforeCompaction.epoch + 1} · compaction ${beforeCompaction.compactions + 1} · [#e${event.id}]`,
       startEventId: event.id,
       endEventId: event.id,
       sessionId,
@@ -1510,17 +1846,28 @@ export class WorkbenchServer implements WorkbenchBridge {
       sessionId,
       meta: { reason: input.decision.reason },
     });
+    // Structured, language-neutral episode summary (QA Round 1 P2-4):
+    // coordinates only — the full handoff lives in the event above
+    // and in `parts.handoff`, never in the UI-rendered summary.
     const episode = memory.createEpisode({
       kind: "chat_segment",
       title: "Part rollover",
-      summary: event.content,
+      summary: `part ${operation.expected_part} → ${operation.expected_part + 1} · epoch ${operation.expected_epoch} → ${operation.expected_epoch + 1} · [#e${event.id}]`,
       startEventId: event.id,
       endEventId: event.id,
       sessionId,
     });
     // `applyDecision` for `switch` advances part + epoch and clears any
-    // persisted `pending_rollover` in the same transaction.
-    this.stewardFor(bot.botId).applyDecision(input.decision, { episodeId: episode.id });
+    // persisted `pending_rollover` in the same transaction. The new
+    // part's base is the post-reset context size: the handoff pack
+    // estimate the next epoch starts from (PR-13). Entry anchors come
+    // from the executing worker (QA Round 1 P2-5).
+    this.stewardFor(bot.botId).applyDecision(input.decision, {
+      episodeId: episode.id,
+      tokensAfter: estimateTokens(handoff),
+      ...(input.endEntry != null ? { endEntry: input.endEntry } : {}),
+      ...(input.startEntry != null ? { startEntry: input.startEntry } : {}),
+    });
     memory.completeStewardOperation(operation.operation_id);
     return this.requireBotSession(memory, bot.botId);
   }
@@ -1563,15 +1910,35 @@ export class WorkbenchServer implements WorkbenchBridge {
     const session = this.requireBotSession(memory, bot.botId);
     const botSession = bot.sessionId ?? sessionId;
 
+    // PR-13 deterministic prohibition enforcement, before anything is
+    // persisted or dispatched: a brief targeting a forbidden path (or
+    // otherwise matching a hard convention) is blocked here, with the
+    // audit event written by the check itself.
+    const prohibition = memory.checkToolProhibition(
+      { toolName: "delegate_to_agent", text: brief, args: { brief } },
+      { sessionId: botSession },
+    );
+    if (prohibition.blocked) {
+      throw new Error(prohibition.message);
+    }
+
+    // PR-13 lifecycle logging: the dispatch-start `agent_task` event
+    // carries scope/workspace/bot/session, is secret-redacted by the
+    // append path, and dedupes on (session, exec_id) so a retried
+    // dispatch can never double-log the same task.
+    const execId = `exec-${randomUUID()}`;
     const briefEvent = memory.append({
       actor: "bot",
-      kind: "agent_brief",
+      kind: "agent_task",
       content: brief,
       sessionId: botSession,
       workspaceId,
-      meta: { role, workspaceId, model },
+      scope: "bot",
+      dedupeKey: `agent_task:${botSession}:${execId}`,
+      meta: { exec_id: execId, role, workspaceId, model },
     });
     const delegation = memory.createDelegation({
+      execId,
       botId: bot.botId,
       botSession,
       workspaceId,
@@ -1697,16 +2064,34 @@ export class WorkbenchServer implements WorkbenchBridge {
   async botHeader(sessionId: string): Promise<BotHeaderView> {
     const { bot, memory } = this.memoryForSession(sessionId);
     const session = this.requireBotSession(memory, bot.botId);
-    let contextTokens: number | null = null;
+    // Occupancy preference (PR-13): host usage source → worker's last
+    // reported estimate → steward base. The window mirrors it: source
+    // report → worker report → configured source → the steward
+    // default window (128K, the RFC fallback when a model declares
+    // none). Only with NO token figure at all does the header stay
+    // honestly unknown.
+    let report: BotContextUsageReport | undefined;
     if (this.contextUsage) {
       try {
-        contextTokens = (await this.contextUsage(bot)) ?? null;
+        report = normalizeUsageReport(await this.contextUsage(bot));
       } catch {
-        contextTokens = null;
+        report = undefined;
       }
     }
-    if (contextTokens === null && session.base_tokens > 0) contextTokens = session.base_tokens;
-    const usableTokens: number | null = null;
+    const contextTokens: number | null =
+      report?.contextTokens ??
+      session.last_context_tokens ??
+      (session.base_tokens > 0 ? session.base_tokens : null);
+    const windowTokens: number | null =
+      report?.windowTokens ??
+      session.last_context_window_tokens ??
+      (await this.resolveContextWindowTokens(bot)) ??
+      (contextTokens !== null ? STEWARD_DEFAULTS.windowTokens : null);
+    const usableTokens: number | null =
+      report?.usableTokens ??
+      (windowTokens !== null ? usableTokensFromWindow(windowTokens) : null);
+    const closedParts = memory.listParts(20).filter((part) => part.ended_at !== null);
+    const lastClosed = closedParts[closedParts.length - 1];
     return {
       botId: bot.botId,
       workspaceId: bot.workspaceId,
@@ -1715,22 +2100,92 @@ export class WorkbenchServer implements WorkbenchBridge {
       epoch: session.epoch,
       contextTokens,
       usableTokens,
+      // Occupancy is measured against the model WINDOW (PR-13:
+      // `28% · 28K / 100K`); the usable budget is the fallback base
+      // only when no window is known.
       percent:
-        contextTokens !== null && usableTokens !== null && usableTokens > 0
-          ? Math.min(100, Math.round((contextTokens / usableTokens) * 100))
+        contextTokens !== null && (windowTokens ?? usableTokens) !== null
+          ? Math.min(
+              100,
+              Math.round((contextTokens / (windowTokens ?? usableTokens ?? 1)) * 100),
+            )
           : null,
       pendingRollover: session.pending_rollover != null,
+      windowTokens,
+      compactions: session.compactions,
+      pendingCompaction: session.pending_compaction != null,
+      // Structured reason CODE (QA Round 3 P2): the UI localizes it
+      // through the catalog; raw decision prose never reaches either locale.
+      lastRolloverReason: rolloverReasonCode(lastClosed?.reason),
     };
   }
 
   /**
-   * UI rollover request, scoped by the Bot's session: persists
-   * `pending_rollover` only. The Bot's worker executes the rollover at
-   * its next run-end/idle boundary — never mid-turn, never from here.
+   * UI rollover request, scoped by the Bot's session: claims the
+   * pending steward operation, then WAKES the session worker
+   * (QA Round 2/3: Pi Roam stops idle session workers after ~5
+   * minutes, so a worker-internal timer alone can never execute a
+   * rollover on a dormant worker; and the wake must HOLD
+   * `SessionStart` until the rollover completes, or Pi Roam tears
+   * the just-woken worker down mid-work). The wake runs in the
+   * background (`wakeInFlight`) so the request returns promptly;
+   * the UI poll observes completion. Wake failures are recorded on
+   * `lastWakeError`, never thrown into the request.
    */
-  requestBotRolloverForSession(sessionId: string, reason = "manual"): BotSessionRecord {
+  async requestBotRolloverForSession(
+    sessionId: string,
+    reason = "manual",
+  ): Promise<BotSessionRecord> {
     const { bot } = this.memoryForSession(sessionId);
-    return this.requestBotRollover(bot.botId, reason && reason.trim().length > 0 ? reason : "manual");
+    const record = this.requestBotRollover(
+      bot.botId,
+      reason && reason.trim().length > 0 ? reason : "manual",
+    );
+    void this.wakeBotWorker(bot);
+    return record;
+  }
+
+  /** Last worker-wake failure, for surfacing/diagnosis (QA Round 2). */
+  lastWakeError: Error | null = null;
+
+  /** In-flight worker wake (held `SessionStart` until completion/timeout). */
+  wakeInFlight: Promise<void> | null = null;
+
+  /**
+   * Start the Bot session's worker host if stopped and HOLD it
+   * until the pending steward work clears (QA Round 3 P1 #1), via
+   * the host adapter's `wakeSession` (real Pi Roam:
+   * `root.get(SessionStart, {session})` kept inside the root scope
+   * while polling the completion predicate). No-op when the host
+   * cannot wake or the Bot has no session; failures land on
+   * `lastWakeError` instead of throwing.
+   */
+  async wakeBotWorker(bot: BotRecord): Promise<void> {
+    const sessionId = bot.sessionId;
+    if (sessionId === null) return;
+    const host = this.resolveSessionHost();
+    if (!host?.wakeSession) return;
+    const { memory } = this.memoryFor(bot.botId);
+    const isComplete = (): boolean => {
+      const session = memory.getBotSession();
+      return session != null && session.pending_rollover == null && session.pending_compaction == null;
+    };
+    let run!: Promise<void>;
+    run = (async (): Promise<void> => {
+      try {
+        await host.wakeSession!(sessionId, isComplete, {
+          timeoutMs: DEFAULT_WAKE_TIMEOUT_MS,
+          pollMs: DEFAULT_WAKE_POLL_MS,
+        });
+        this.lastWakeError = null;
+      } catch (error) {
+        this.lastWakeError = error instanceof Error ? error : new Error(String(error));
+      } finally {
+        if (this.wakeInFlight === run) this.wakeInFlight = null;
+      }
+    })();
+    this.wakeInFlight = run;
+    await run;
   }
 
   /** The Bot's verbatim conventions text, for the user-only editor. */
@@ -2671,8 +3126,16 @@ export class WorkbenchServer implements WorkbenchBridge {
       if (!control) throw new Error(`No session control for execution session: ${current.exec_session}`);
       const briefEvent = memory.getEvent(current.brief_event);
       if (!briefEvent) throw new Error(`Missing brief event [#e${current.brief_event}] for delegation: ${current.exec_id}`);
+      // PR-13: re-judge against the CURRENT conventions at dispatch
+      // time (a recovered row dispatches under today's files, not the
+      // ones from when its brief was written).
+      const prohibition = memory.checkToolProhibition(
+        { toolName: "delegate_to_agent", text: briefEvent.content, args: { brief: briefEvent.content } },
+        { sessionId: current.bot_session },
+      );
+      if (prohibition.blocked) throw new Error(prohibition.message);
       await control.send({
-        text: briefEvent.content,
+        text: this.delegationDispatchText(memory, current, briefEvent.content),
         author: workbenchSessionAuthor(),
         requestId: current.exec_id,
         whenBusy: "followUp",
@@ -2708,6 +3171,42 @@ export class WorkbenchServer implements WorkbenchBridge {
    * the send succeeds. Returns the failure message (row stays
    * `delivered = 0` for the next sweep) or `null`.
    */
+  /**
+   * PR-13 execution-Agent memory injection: the brief rides with the
+   * user-level global conventions, the TARGET workspace's conventions
+   * and cognition — all verbatim from disk. Strict isolation: the
+   * delegating Bot's private layer and every other workspace's files
+   * are never included (this method only reads `global/` and the
+   * delegation's own workspace directory).
+   */
+  private delegationDispatchText(memory: Memory, delegation: DelegationRecord, brief: string): string {
+    const sections: string[] = [];
+    const globalConventions = memory.readGlobalConventions().trim();
+    if (globalConventions.length > 0) {
+      sections.push(`## 用户级约定（global/conventions.md 原文）\n${globalConventions}`);
+    }
+    const layer = memory.readWorkspaceLayer(delegation.workspace_id);
+    const workspaceConventions = layer.conventions.trim();
+    if (workspaceConventions.length > 0) {
+      sections.push(`## 工作区约定（workspaces/${delegation.workspace_id}/conventions.md 原文）\n${workspaceConventions}`);
+    }
+    const workspaceCognition = layer.cognition.trim();
+    if (workspaceCognition.length > 0) {
+      sections.push(`## 工作区认知（workspaces/${delegation.workspace_id}/cognition.md）\n${workspaceCognition}`);
+    }
+    if (sections.length === 0) return brief;
+    return [
+      "以下是派活方注入的记忆原文（用户约定与工作区认知），请在执行时遵守；其后是本次任务书。",
+      "",
+      ...sections,
+      "",
+      "---",
+      "",
+      "任务书：",
+      brief,
+    ].join("\n");
+  }
+
   private async deliverDelegationSummary(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
     try {
       if (delegation.status === "cancelled" || delegation.delivered === 1) return null;
@@ -3148,6 +3647,10 @@ export function workbenchBridgeImplementation(
       withHost(() => bridge.updateBotProfile(args.sessionId, (args.input ?? {}) as BotProfileInput)),
     captureEvents: async (args) =>
       withHost(() => bridge.captureEvents(args.sessionId, (args.input ?? {}) as CaptureBotEventsInput)),
+    reportContextUsage: async (args) =>
+      withHost(() => bridge.reportContextUsage(args.sessionId, (args.input ?? {}) as ReportContextUsageInput)),
+    checkToolProhibition: async (args) =>
+      withHost(() => bridge.checkToolProhibition(args.sessionId, (args.input ?? {}) as ToolProhibitionInvocation)),
   };
 }
 
@@ -3171,7 +3674,7 @@ export function serveWorkbenchBridge(host: FacetHost, bridge: WorkbenchBridge): 
 export interface WorkbenchUiServer {
   workbenchSnapshot(): Promise<WorkbenchSnapshot>;
   botHeader(sessionId: string): Promise<BotHeaderView>;
-  requestBotRolloverForSession(sessionId: string, reason?: string): BotSessionRecord;
+  requestBotRolloverForSession(sessionId: string, reason?: string): Promise<BotSessionRecord>;
   readConventions(botId: string): Promise<ConventionsView>;
   saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
   readLayeredConventions(botId: string): Promise<LayeredConventionsView>;
@@ -3312,6 +3815,14 @@ export interface DefaultServerFacetOptions {
    */
   memoryLoopIntervalMs?: number;
   /**
+   * PR-13 steward idle-sweep interval; defaults to
+   * `DEFAULT_IDLE_SWEEP_INTERVAL_MS` (one minute). `0` disables the
+   * timer (manual/test-driven sweeps only).
+   */
+  idleSweepIntervalMs?: number;
+  /** PR-13 idle time past which the sweep rolls a Bot over (default 12h). */
+  idleRolloverThresholdMs?: number;
+  /**
    * Per-instance host builder (tests): given one Served instance's
    * `PartSelf`, return the session host bound to THAT instance's
    * handles. Production uses `sessionHostForPartSelf`; a host built
@@ -3412,6 +3923,11 @@ export function buildProductionWorkbenchServer(
     ...(sessionHost !== undefined ? { sessionHost } : {}),
     delegationReconcileIntervalMs:
       options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+    idleSweepIntervalMs:
+      options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+    ...(options.idleRolloverThresholdMs !== undefined
+      ? { idleRolloverThresholdMs: options.idleRolloverThresholdMs }
+      : {}),
     ...(options.memoryLoopIntervalMs !== undefined
       ? { memoryLoopIntervalMs: options.memoryLoopIntervalMs }
       : {}),
@@ -3455,6 +3971,11 @@ export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}
           sessionHost: pickActiveHost,
           delegationReconcileIntervalMs:
             options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+          idleSweepIntervalMs:
+            options.idleSweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+          ...(options.idleRolloverThresholdMs !== undefined
+            ? { idleRolloverThresholdMs: options.idleRolloverThresholdMs }
+            : {}),
           memoryLoopIntervalMs:
             options.memoryLoopIntervalMs ?? DEFAULT_MEMORY_LOOP_INTERVAL_MS,
         });

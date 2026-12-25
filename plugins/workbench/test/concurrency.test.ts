@@ -173,6 +173,8 @@ describe("per-Bot serialization and idempotent completion (QA MF4)", () => {
         cancelDelegation: (id, input) => server.cancelDelegation(id, input),
         updateBotProfile: (id, input) => server.updateBotProfile(id, input),
         captureEvents: (id, input) => server.captureEvents(id, input),
+        reportContextUsage: (id, input) => server.reportContextUsage(id, input),
+        checkToolProhibition: (id, input) => server.checkToolProhibition(id, input),
       };
       const worker = new BotWorker({
         sessionId,
@@ -304,6 +306,8 @@ describe("per-Bot serialization and idempotent completion (QA MF4)", () => {
         cancelDelegation: (id, input) => server.cancelDelegation(id, input),
         updateBotProfile: (id, input) => server.updateBotProfile(id, input),
         captureEvents: (id, input) => server.captureEvents(id, input),
+        reportContextUsage: (id, input) => server.reportContextUsage(id, input),
+        checkToolProhibition: (id, input) => server.checkToolProhibition(id, input),
       };
       const worker1 = new BotWorker({
         sessionId,

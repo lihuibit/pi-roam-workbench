@@ -4,6 +4,7 @@ import {
   WorkbenchBridgeContract,
   WorkbenchUiContract,
   WORKBENCH_BRIDGE_METHODS,
+  WORKBENCH_UI_METHODS,
   type WorkbenchBridge,
 } from "../contract.ts";
 import { registerWorkbenchWeb } from "../ui.ts";
@@ -19,6 +20,7 @@ import {
 import {
   CompactionTask,
   GenerationTask,
+  ToolTask,
   defineFacet,
   HarnessPlugins,
   SessionHarness,
@@ -113,6 +115,8 @@ function stubBridge(): WorkbenchBridge {
     cancelDelegation: reject,
     updateBotProfile: reject,
     captureEvents: reject,
+    reportContextUsage: reject,
+    checkToolProhibition: reject,
   };
 }
 
@@ -126,6 +130,7 @@ describe("pi-durable contract alignment", () => {
   it("task tokens carry the real task names and hook() registers by name", () => {
     assert.equal(GenerationTask.name, "pi.generation");
     assert.equal(CompactionTask.name, "pi.compaction");
+    assert.equal(ToolTask.name, "pi.tool");
     const handlers = { beforeRequest: () => undefined };
     assert.deepEqual(hook(GenerationTask, handlers), { task: "pi.generation", handlers });
   });
@@ -184,6 +189,8 @@ describe("pi-durable contract alignment", () => {
       "cancelDelegation",
       "updateBotProfile",
       "captureEvents",
+      "reportContextUsage",
+      "checkToolProhibition",
     ]);
   });
 
@@ -193,7 +200,7 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(input, { conversation: SESSION, compaction: { enabled: false } });
   });
 
-  it("worker extension registers generation + compaction hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
+  it("worker extension registers generation + compaction + tool hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -203,12 +210,14 @@ describe("pi-durable contract alignment", () => {
     assert.equal(ext.name, "lihui.workbench.bot-session");
     assert.deepEqual(
       ext.hooks?.map((entry) => entry.task),
-      ["pi.generation", "pi.compaction"],
+      ["pi.generation", "pi.compaction", "pi.tool"],
     );
     const generation = ext.hooks?.[0]?.handlers as unknown as Record<string, unknown>;
     assert.deepEqual(Object.keys(generation).sort(), ["beforeRequest", "onRunEnd"]);
     const compaction = ext.hooks?.[1]?.handlers as unknown as Record<string, unknown>;
     assert.deepEqual(Object.keys(compaction), ["beforeCompact"]);
+    const toolHooks = ext.hooks?.[2]?.handlers as unknown as Record<string, unknown>;
+    assert.deepEqual(Object.keys(toolHooks), ["beforeTool"]);
     assert.deepEqual(
       ext.tools?.map((tool) => tool.name),
       [
@@ -310,10 +319,10 @@ describe("pi-durable contract alignment", () => {
 });
 
 describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
-  it("bridge contract declares a function hostAddress and all 15 remote methods", () => {
+  it("bridge contract declares a function hostAddress and all 17 remote methods", () => {
     if (piRoamPeer === null) {
       // Fallback declaration carries the shape locally: function
-      // hostAddress + all 15 methods declared.
+      // hostAddress + all 17 methods declared.
       assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
       assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
       assert.deepEqual(
@@ -328,6 +337,33 @@ describe("declared contracts (real chord declaration, fallback when peer absent)
       // the declaration — made with hostAddress: () => Server() and all
       // 15 methods — was registered.
       assert.equal(typeof (WorkbenchBridgeContract as { fingerprint?: unknown }).fingerprint, "string");
+    }
+  });
+
+  it("every returning method declares a non-void return schema (QA Round 4 P1)", () => {
+    // In Chord, single-argument method(input) declares a VOID
+    // method: cross-process calls then return null/undefined (or
+    // worse) instead of the impl's value. Every bridge/UI method
+    // returns a value, so every declaration must pass the 2nd
+    // return-schema argument. Lock it at the declaration site.
+    const contractSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "..", "contract.ts"),
+      "utf8",
+    );
+    assert.ok(
+      !/\.method\(args\(\)\)/.test(contractSource),
+      "no single-argument (void) method() declarations remain in contract.ts",
+    );
+    const declared = [...contractSource.matchAll(/\.method\(args\(\), piRoamPeer\.unknown\(\)\)/g)];
+    assert.equal(declared.length, WORKBENCH_BRIDGE_METHODS.length + WORKBENCH_UI_METHODS.length);
+    if (piRoamPeer === null) {
+      // Standalone fallback declarations carry the same non-void result.
+      for (const entry of [
+        ...Object.values(WorkbenchBridgeContract.methods),
+        ...Object.values(WorkbenchUiContract.methods),
+      ]) {
+        assert.equal((entry as { result?: unknown }).result, "unknown");
+      }
     }
   });
 
@@ -1645,6 +1681,25 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         };
         assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.botId, "pm");
         assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.sessionId, "bot-session-pr8-1");
+
+        // QA Round 4 P1: returning methods must deliver their VALUES
+        // over the wire (single-arg method() = void broke this on
+        // real cross-process IPC). botHeader + requestBotRollover are
+        // representative returning UI methods.
+        const header = (await uiRef["botHeader"]!({ sessionId: "bot-session-pr8-1" }, BG)) as {
+          botId?: unknown;
+          part?: unknown;
+          epoch?: unknown;
+        };
+        assert.equal(header?.botId, "pm", "botHeader returns its value over Chord");
+        assert.equal(typeof header?.part, "number");
+        assert.equal(typeof header?.epoch, "number");
+        const rollover = (await uiRef["requestBotRollover"]!(
+          { sessionId: "bot-session-pr8-1", reason: "manual" },
+          BG,
+        )) as { pending_rollover?: unknown; part?: unknown };
+        assert.equal(rollover?.pending_rollover, "manual", "requestBotRollover returns its record");
+        assert.equal(typeof rollover?.part, "number");
 
         assert.deepEqual(hostErrors, []);
       } finally {

@@ -410,7 +410,7 @@ describe("Bot session header", () => {
     const text = textOf(tree);
     assert.match(text, /段 2/);
     assert.match(text, /epoch 3/);
-    assert.match(text, /4000 \/ 8000 tokens \(50%\)/);
+    assert.match(text, /50% · 4K \/ 8K/);
     const button = findByProp(tree, "data-bot-rollover-button");
     assert.equal(button.length, 1);
     assert.match(textOf(button[0]), /换新段/);

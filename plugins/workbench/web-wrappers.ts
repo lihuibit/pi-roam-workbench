@@ -84,6 +84,7 @@ import {
   type WorkbenchAppModalValues,
   type WorkbenchAppInspTab,
   type WorkbenchAppMemTab,
+  type RolloverNoticeView,
   type WorkbenchSelection,
 } from "./app-ui.ts";
 
@@ -206,6 +207,30 @@ async function callUi<T>(plain: HeldUiPlain | null, method: string, args: Record
 
 function errorText(error: unknown): string {
   return error instanceof Error && error.message.length > 0 ? error.message : String(error);
+}
+
+/**
+ * After a manual rollover request, poll the header a bounded number
+ * of times until the worker has executed it (pending clears) so the
+ * UI reflects the new part/epoch immediately instead of on the next
+ * unrelated refresh. Stops at the first non-pending header; errors
+ * end the poll with whatever was last seen (callers surface them).
+ */
+async function pollHeaderAfterRollover(
+  plain: HeldUiPlain | null,
+  sessionId: string,
+): Promise<BotHeaderView | null> {
+  let latest: BotHeaderView | null = null;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try {
+      latest = await callUi<BotHeaderView>(plain, "botHeader", { sessionId });
+    } catch {
+      return latest;
+    }
+    if (latest === null || !latest.pendingRollover) return latest;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return latest;
 }
 
 /** The server's "this session is no Bot's" refusal (`botHeader` on a non-Bot session). */
@@ -483,7 +508,21 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
     })();
   };
   const rollover = (sessionId: string): void => {
-    runAction(() => callUi(plain, "requestBotRollover", { sessionId, reason: "manual" }));
+    // PR-13: request the rollover, then poll until the worker executes
+    // it at its next boundary so part/epoch update right away; the
+    // refresh below re-reads everything else either way.
+    void (async () => {
+      try {
+        await callUi(plain, "requestBotRollover", { sessionId, reason: "manual" });
+        const latest = await pollHeaderAfterRollover(plain, sessionId);
+        if (latest !== null) setHeader(latest);
+        setError(null);
+        setRefreshTick(refreshTick + 1);
+        notifyWorkbenchRefresh();
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    })();
   };
   // The palette's rollover command, mounted here where the session is
   // known — a top-level hook call like every other hook in this file.
@@ -901,6 +940,9 @@ export function BotSideCommandsWrapper(
       }
       try {
         await callUi(plain, "requestBotRollover", { sessionId: props.session, reason: "manual" });
+        // PR-13: wait (bounded) for the worker to execute it so the
+        // header the refresh wakes up already shows the new part.
+        await pollHeaderAfterRollover(plain, props.session);
         notifyWorkbenchRefresh();
       } catch {
         // Draws nothing by contract: no error surface (see head).
@@ -1221,7 +1263,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [modalValues, setModalValues] = useStateHook<WorkbenchAppModalValues>(initialWorkbenchAppModalValues);
   const [error, setError] = useStateHook<string | null>(null);
   const [notice, setNotice] = useStateHook<string | null>(null);
-  const [rolloverNotice, setRolloverNotice] = useStateHook<string | null>(null);
+  const [rolloverNotice, setRolloverNotice] = useStateHook<RolloverNoticeView | null>(null);
   const [mainConversation, setMainConversation] = useStateHook<string | undefined>(undefined);
   const [refreshTick, setRefreshTick] = useStateHook(0);
 
@@ -1557,12 +1599,21 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
 
   const requestRollover = (sessionId: string): void => {
     void runGuarded(async () => {
+      const previousPart = header?.part ?? null;
       await callUi(plain, "requestBotRollover", { sessionId, reason: "manual" });
-      setRolloverNotice(
-        header !== null
-          ? `${m.rolloverDone} · ${m.part} ${header.part} · ${m.epoch} ${header.epoch}`
-          : m.rolloverDone,
-      );
+      // PR-13: poll until the worker executes the rollover, then
+      // report the FRESH part/epoch (never the pre-rollover values);
+      // while it is still queued the notice says so honestly.
+      const latest = await pollHeaderAfterRollover(plain, sessionId);
+      // QA Round 1 P2-4: store structured status, never a rendered
+      // string — the catalog renders it in the CURRENT locale.
+      if (latest !== null && !latest.pendingRollover && (previousPart === null || latest.part > previousPart)) {
+        setRolloverNotice({ kind: "done", part: latest.part, epoch: latest.epoch });
+      } else if (latest !== null && latest.pendingRollover) {
+        setRolloverNotice({ kind: "pending" });
+      } else {
+        setRolloverNotice({ kind: "doneGeneric" });
+      }
       refresh();
     });
   };

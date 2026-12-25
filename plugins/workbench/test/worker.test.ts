@@ -170,6 +170,8 @@ describe("beforeRequest memory injection", () => {
           cancelDelegation: () => Promise.reject(new Error("unused")),
           updateBotProfile: () => Promise.reject(new Error("unused")),
           captureEvents: () => Promise.reject(new Error("unused")),
+          reportContextUsage: () => Promise.reject(new Error("unused")),
+          checkToolProhibition: () => Promise.reject(new Error("unused")),
         },
         harness: new FakeHarness(new FakeConversation(sessionId, [SYSTEM, USER])),
       });
@@ -481,7 +483,7 @@ describe("worker facet wiring (real chord shape)", () => {
       assert.equal(extensions.length, 1);
       assert.deepEqual(
         extensions[0]?.hooks?.map((entry) => entry.task),
-        ["pi.generation", "pi.compaction"],
+        ["pi.generation", "pi.compaction", "pi.tool"],
       );
       assert.deepEqual(
         extensions[0]?.tools?.map((tool) => tool.name),

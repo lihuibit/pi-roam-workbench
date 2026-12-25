@@ -72,6 +72,8 @@ export interface PiRoamSessionsPeerModules {
   SessionWorkspace: unknown;
   AgentKind?: unknown;
   ROOT_MAIN?: unknown;
+  /** `SessionStart` (sessions plugin): holding it starts the session's worker. */
+  SessionStart?: unknown;
 }
 
 function loadPeerModule(
@@ -177,6 +179,8 @@ export interface PiRoamSessionHostDeps {
   /** Root-scope runner override; defaults to `runtime.host.root(fn, ctx)`. */
   rootFn?: (<T>(fn: (root: any) => Promise<T>) => Promise<T>) | undefined;
   sessionControlContract?: unknown;
+  /** `SessionStart` contract override (tests); defaults to the peer's. */
+  sessionStartContract?: unknown;
   sessionWorkspaceKind?: unknown;
   workspaceContract?: unknown;
   thingsListContract?: unknown;
@@ -224,6 +228,7 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
   };
   const sessionControlContract =
     deps.sessionControlContract ?? piRoamSessionsPeer?.SessionControl;
+  const sessionStartContract = deps.sessionStartContract ?? piRoamSessionsPeer?.SessionStart;
   const sessionWorkspaceKind =
     deps.sessionWorkspaceKind ?? piRoamSessionsPeer?.SessionWorkspace;
   const sessionKindName =
@@ -573,6 +578,45 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
 
     primaryConversationKey() {
       return rootMain;
+    },
+
+    /**
+     * Wake a stopped session worker (QA Round 2): the same start
+     * pass Pi Roam itself runs — `root.get(SessionStart, {session})`
+     * held until the worker serves it, then released. Resolves once
+     * the worker host is up; a no-op when the peer has no
+     * `SessionStart` contract.
+     */
+    async wakeSession(
+      sessionId: string,
+      isComplete?: (() => Promise<boolean> | boolean) | undefined,
+      options?: { timeoutMs?: number | undefined; pollMs?: number | undefined } | undefined,
+    ) {
+      if (sessionStartContract === undefined) return;
+      const timeoutMs = options?.timeoutMs ?? 12_000;
+      const pollMs = Math.max(1, options?.pollMs ?? 150);
+      await rootFn(async (root) => {
+        // Held until the worker serves SessionStart (it is up then)…
+        // The handle stays in a named local for the whole callback
+        // (QA Round 4): never discarded, so the reference — and the
+        // root scope holding it — stays live until completion below.
+        const handle = await root.get(sessionStartContract, { session: sessionId });
+        if (!isComplete) {
+          void handle;
+          return;
+        }
+        // …and KEPT held inside this root scope while the woken
+        // worker finishes (QA Round 3 P1 #1): releasing immediately
+        // let Pi Roam tear the just-started worker down before its
+        // first poll ran the rollover.
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          if (await Promise.resolve(isComplete()).catch(() => false)) break;
+          if (Date.now() >= deadline) break;
+          await new Promise((resolve) => setTimeout(resolve, pollMs));
+        }
+        void handle;
+      });
     },
 
     /**

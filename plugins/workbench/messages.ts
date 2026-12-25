@@ -196,6 +196,17 @@ const en = {
   autoCompaction: "Auto compaction",
   autoOff: "Off",
   pendingRolloverHint: "New segment queued — it runs at the next turn boundary.",
+  stewardManaged: "Steward managed · auto compaction off",
+  stewardManagedLabel: "Session steward",
+  stewardOn: "On (auto compaction off)",
+  lastRollover: "Last rollover",
+  rolloverReasonManual: "Manual rollover",
+  rolloverReasonIdleBoundary: "Idle boundary",
+  rolloverReasonStale: "Stale segment",
+  rolloverReasonOverflow: "Context overflow",
+  rolloverReasonModelSwitch: "Model switch",
+  pendingCompactionNote: "Compaction queued",
+  pendingCompactionLabel: "Queued compaction",
   rolloverDone: "New segment started",
   modelLabel: "Model",
   tokensUnit: "tokens",
@@ -409,6 +420,17 @@ const zh: Record<keyof typeof en, string> = {
   autoCompaction: "自动压缩",
   autoOff: "关闭",
   pendingRolloverHint: "换新段已排队，将在下一回合边界执行。",
+  stewardManaged: "由管家接管 · 自动压缩关闭",
+  stewardManagedLabel: "会话管家",
+  stewardOn: "已接管（自动压缩关闭）",
+  lastRollover: "最近换段",
+  rolloverReasonManual: "手动换段",
+  rolloverReasonIdleBoundary: "空闲边界",
+  rolloverReasonStale: "陈旧段",
+  rolloverReasonOverflow: "上下文溢出",
+  rolloverReasonModelSwitch: "模型切换",
+  pendingCompactionNote: "压缩已排队",
+  pendingCompactionLabel: "排队中的压缩",
   rolloverDone: "已换新段",
   modelLabel: "模型",
   tokensUnit: "tokens",
@@ -489,4 +511,46 @@ export function resolveWorkbenchLocale(explicit?: string | null | undefined): Me
 /** The message catalog for a locale (explicit or browser-detected). */
 export function workbenchMessagesForLocale(explicit?: string | null | undefined): (typeof messages)[MessageLocale] {
   return messages[resolveWorkbenchLocale(explicit)];
+}
+
+/** Structured rollover reason codes (QA Round 3 P2 polish). */
+export type RolloverReasonCode = "manual" | "idle_boundary" | "stale" | "overflow" | "model_switch";
+
+/**
+ * Map a stored steward decision reason (prose) to its structured
+ * reason code, or null when it matches no known trigger. The UI
+ * localizes codes through the catalog — raw English decision prose
+ * must never leak into ZH mode (or vice versa).
+ */
+export function rolloverReasonCode(reason: string | null | undefined): RolloverReasonCode | null {
+  if (typeof reason !== "string" || reason.trim().length === 0) return null;
+  const text = reason.trim();
+  if (text.startsWith("idle_boundary")) return "idle_boundary";
+  if (text.startsWith("model_switch")) return "model_switch";
+  if (/hard ceiling|overflow/i.test(text)) return "overflow";
+  if (/stale/i.test(text)) return "stale";
+  if (/manual|pending rollover|user explicitly requested/i.test(text)) return "manual";
+  return null;
+}
+
+/** Localized label for a rollover reason code ("" when unknown). */
+export function rolloverReasonLabel(
+  code: string | null | undefined,
+  locale?: string | null | undefined,
+): string {
+  const m = workbenchMessagesForLocale(locale);
+  switch (code) {
+    case "manual":
+      return m.rolloverReasonManual;
+    case "idle_boundary":
+      return m.rolloverReasonIdleBoundary;
+    case "stale":
+      return m.rolloverReasonStale;
+    case "overflow":
+      return m.rolloverReasonOverflow;
+    case "model_switch":
+      return m.rolloverReasonModelSwitch;
+    default:
+      return "";
+  }
 }

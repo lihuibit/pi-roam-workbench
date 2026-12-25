@@ -346,6 +346,8 @@ describe("PR #9b: BotSideCommandsWrapper mounts Ctrl+K rollover, Bot sessions on
       assert.deepEqual(calls, [
         { method: "botHeader", args: { sessionId: "sess-1" } },
         { method: "requestBotRollover", args: { sessionId: "sess-1", reason: "manual" } },
+        // PR-13: bounded poll until the worker executes the rollover.
+        { method: "botHeader", args: { sessionId: "sess-1" } },
       ]);
       assert.ok(heard >= 1, "refresh notified after rollover");
     } finally {
@@ -398,7 +400,7 @@ describe("PR #9b: BotComposerBadgeWrapper shows the Part/Epoch pill on Bot sessi
     );
     assert.ok(findByDataAttr(badge, "data-bot-composer-badge"), "badge rendered");
     assert.match(textOf(findByDataAttr(badge, "data-bot-composer-part")), /Part 2 · Epoch 3/);
-    assert.match(textOf(findByDataAttr(badge, "data-bot-composer-usage")), /100 \/ 1000 tokens \(10%\)/);
+    assert.match(textOf(findByDataAttr(badge, "data-bot-composer-usage")), /10% · 100 \/ 1K/);
     const press = findByDataAttr(badge, "data-bot-composer-press");
     assert.ok(press, "press target rendered");
     (press.props["onClick"] as () => void)();

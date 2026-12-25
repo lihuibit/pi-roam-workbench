@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
   base_tokens      INTEGER NOT NULL DEFAULT 0,
   pending_rollover TEXT,
   pending_compaction TEXT,
+  last_context_tokens INTEGER,
+  last_context_window_tokens INTEGER,
   updated_at       INTEGER NOT NULL
 );
 
@@ -186,6 +188,14 @@ function migrateBotSessionsColumns(db: DatabaseSync): void {
   }>;
   if (!columns.some((column) => column.name === "pending_compaction")) {
     db.exec("ALTER TABLE bot_sessions ADD COLUMN pending_compaction TEXT");
+  }
+  // PR-13: worker-reported context occupancy (tokens + model window),
+  // read back by the header snapshot. Additive on legacy databases.
+  if (!columns.some((column) => column.name === "last_context_tokens")) {
+    db.exec("ALTER TABLE bot_sessions ADD COLUMN last_context_tokens INTEGER");
+  }
+  if (!columns.some((column) => column.name === "last_context_window_tokens")) {
+    db.exec("ALTER TABLE bot_sessions ADD COLUMN last_context_window_tokens INTEGER");
   }
 }
 
@@ -306,6 +316,10 @@ export interface BotSessionRecord {
   pending_rollover: string | null;
   /** JSON `{operationId, reason}` for a sweep-recorded compaction awaiting execution, else null. */
   pending_compaction: string | null;
+  /** Latest worker-reported context size in tokens (PR-13 occupancy), else null. */
+  last_context_tokens?: number | null | undefined;
+  /** Latest worker-reported model context window in tokens (PR-13), else null. */
+  last_context_window_tokens?: number | null | undefined;
   updated_at: number;
 }
 
@@ -385,6 +399,8 @@ export interface AdvancePartInput {
   endEntry?: string | null;
   startEntry?: string | null;
   sessionId?: string | null;
+  /** Post-reset context size recorded as the new part's `base_tokens`. */
+  baseTokens?: number | null | undefined;
   now?: number;
 }
 
@@ -443,6 +459,8 @@ function mapBotSession(row: Record<string, unknown>): BotSessionRecord {
     base_tokens: asNumber(row.base_tokens),
     pending_rollover: asStringOrNull(row.pending_rollover),
     pending_compaction: asStringOrNull(row.pending_compaction),
+    last_context_tokens: asNumberOrNull(row.last_context_tokens),
+    last_context_window_tokens: asNumberOrNull(row.last_context_window_tokens),
     updated_at: asNumber(row.updated_at),
   };
 }
@@ -599,6 +617,41 @@ export function updateBotSessionBaseTokens(
   return requireBotSession(db, botId);
 }
 
+/**
+ * Record the latest worker-reported context occupancy (PR-13): the
+ * estimated current context size and, when known, the model window.
+ * Either figure may be left unchanged by passing null/undefined.
+ */
+export function updateBotSessionContextUsage(
+  db: DatabaseSync,
+  botId: string,
+  input: { contextTokens?: number | null | undefined; windowTokens?: number | null | undefined },
+  now?: number,
+): BotSessionRecord {
+  requireBotSession(db, botId);
+  for (const [label, value] of [
+    ["contextTokens", input.contextTokens],
+    ["windowTokens", input.windowTokens],
+  ] as const) {
+    if (value != null && (!Number.isFinite(value) || value < 0)) {
+      throw new RangeError(`Invalid ${label}: ${value}`);
+    }
+  }
+  db.prepare(
+    `UPDATE bot_sessions
+     SET last_context_tokens = COALESCE(?, last_context_tokens),
+         last_context_window_tokens = COALESCE(?, last_context_window_tokens),
+         updated_at = ?
+     WHERE bot_id = ?`,
+  ).run(
+    input.contextTokens == null ? null : Math.floor(input.contextTokens),
+    input.windowTokens == null ? null : Math.floor(input.windowTokens),
+    resolveNow(now),
+    botId,
+  );
+  return requireBotSession(db, botId);
+}
+
 /** epoch + 1. Compaction and rollover both start a new prefix-cache epoch. */
 export function incrementBotSessionEpoch(
   db: DatabaseSync,
@@ -674,13 +727,17 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     if (!closedPart) throw new Error(`Failed to close part ${current.part} for bot: ${botId}`);
 
     const nextPart = current.part + 1;
+    const baseTokens = input.baseTokens ?? 0;
+    if (!Number.isFinite(baseTokens) || baseTokens < 0) {
+      throw new RangeError(`Invalid baseTokens: ${input.baseTokens}`);
+    }
     db.prepare(
       `UPDATE bot_sessions
        SET session_id = ?, part = ?, epoch = epoch + 1, compactions = 0,
-           base_tokens = 0, state = 'normal', pending_rollover = NULL,
+           base_tokens = ?, state = 'normal', pending_rollover = NULL,
            pending_compaction = NULL, updated_at = ?
        WHERE bot_id = ?`,
-    ).run(sessionId, nextPart, now, botId);
+    ).run(sessionId, nextPart, Math.floor(baseTokens), now, botId);
     db.prepare(
       `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
        VALUES (?, ?, ?, ?, ?)`,
@@ -747,17 +804,64 @@ function leaseExpired(operation: StewardOperationRecord, now: number): boolean {
   return operation.lease_expires_at == null || operation.lease_expires_at <= now;
 }
 
-/** Take (or renew) the lease on an in-flight operation in an implicit transaction step. */
+/**
+ * Release an EXPIRED lease back to a claimable state (QA Round 3
+ * P1 #2): a dead worker's `claimed` row returns to
+ * `pending / owner NULL / lease NULL` so any live worker can claim
+ * it immediately; an `executed` row keeps its executed marker (the
+ * local reset/compact already happened — never re-execute) but
+ * drops owner+lease so bookkeeping takeover is never deadlocked.
+ */
+function releaseExpiredLease(
+  db: DatabaseSync,
+  operation: StewardOperationRecord,
+  now: number,
+): StewardOperationRecord {
+  if (!leaseExpired(operation, now)) return operation;
+  if (operation.state === "claimed") {
+    db.prepare(
+      `UPDATE steward_operations
+       SET state = 'pending', owner_token = NULL, lease_expires_at = NULL
+       WHERE operation_id = ? AND state = 'claimed'`,
+    ).run(operation.operation_id);
+  } else if (operation.state === "executed") {
+    db.prepare(
+      `UPDATE steward_operations
+       SET owner_token = NULL, lease_expires_at = NULL
+       WHERE operation_id = ? AND state = 'executed'`,
+    ).run(operation.operation_id);
+  } else {
+    return operation;
+  }
+  return requireStewardOperation(db, operation.operation_id);
+}
+
+/**
+ * Take (or renew) the lease on an in-flight operation in an implicit
+ * transaction step. An OWNERLESS touch (sweep/recovery without a
+ * worker token) never renews a lease: on an expired row it releases
+ * the dead lease instead (see `releaseExpiredLease`) — renewing via
+ * `COALESCE(NULL, owner_token)` previously kept a dead worker's
+ * token and pushed expiry +5min forever, deadlocking takeover.
+ * A named owner always replaces `owner_token` and refreshes expiry.
+ */
 function acquireLease(
   db: DatabaseSync,
   operation: StewardOperationRecord,
   ownerToken: string | null,
   leaseExpiresAt: number,
+  now: number,
   nextState?: StewardOperationState,
 ): StewardOperationRecord {
+  if (ownerToken === null) {
+    if ((operation.state === "claimed" || operation.state === "executed") && leaseExpired(operation, now)) {
+      return releaseExpiredLease(db, operation, now);
+    }
+    return operation;
+  }
   db.prepare(
     `UPDATE steward_operations
-     SET owner_token = COALESCE(?, owner_token), lease_expires_at = ?, state = ?
+     SET owner_token = ?, lease_expires_at = ?, state = ?
      WHERE operation_id = ?`,
   ).run(ownerToken, leaseExpiresAt, nextState ?? operation.state, operation.operation_id);
   return requireStewardOperation(db, operation.operation_id);
@@ -816,18 +920,27 @@ export function claimStewardOperation(
       }
       if (existing.state === "completed") return { operation: existing, granted: false };
       if (existing.state === "pending") {
+        // Only a named worker takes ownership; an ownerless touch
+        // (sweep/recovery) leaves the intent pending for a worker.
+        if (ownerToken === null) return { operation: existing, granted: false };
         return {
-          operation: acquireLease(db, existing, ownerToken, expires, "claimed"),
+          operation: acquireLease(db, existing, ownerToken, expires, now, "claimed"),
           granted: true,
         };
       }
-      const ownedByCaller =
-        existing.owner_token === null || ownerToken === null || existing.owner_token === ownerToken;
+      if (ownerToken === null) {
+        // Ownerless touch NEVER renews (QA Round 3 P1 #2): an expired
+        // lease is released cleanly instead of being extended forever
+        // under the dead worker's token.
+        return { operation: releaseExpiredLease(db, existing, now), granted: false };
+      }
+      const ownedByCaller = existing.owner_token === null || existing.owner_token === ownerToken;
       if (!ownedByCaller && !leaseExpired(existing, now)) {
         return { operation: existing, granted: false };
       }
-      // Same-owner resume/renew, or takeover of an expired lease.
-      return { operation: acquireLease(db, existing, ownerToken, expires), granted: true };
+      // Same-owner resume/renew, or takeover of an expired lease
+      // (acquireLease replaces owner_token with the new worker's).
+      return { operation: acquireLease(db, existing, ownerToken, expires, now), granted: true };
     }
     const inFlight = db
       .prepare(
@@ -839,16 +952,23 @@ export function claimStewardOperation(
     if (inFlight) {
       const operation = mapStewardOperation(inFlight);
       if (operation.state === "pending") {
-        const adoptable = operation.action === input.action && input.initialState !== "pending";
+        const adoptable =
+          operation.action === input.action && input.initialState !== "pending" && ownerToken !== null;
         if (!adoptable) return { operation, granted: false };
         return {
-          operation: acquireLease(db, operation, ownerToken, expires, "claimed"),
+          operation: acquireLease(db, operation, ownerToken, expires, now, "claimed"),
           granted: true,
         };
       }
+      // claimed/executed with an expired lease: an ownerless touch
+      // (sweep/recovery) releases the dead lease cleanly instead of
+      // renewing it under the dead token (QA Round 3 P1 #2).
+      if (leaseExpired(operation, now) && ownerToken === null) {
+        return { operation: releaseExpiredLease(db, operation, now), granted: false };
+      }
       // claimed/executed: takeover only after lease expiry, same action.
       if (operation.action === input.action && leaseExpired(operation, now)) {
-        return { operation: acquireLease(db, operation, ownerToken, expires), granted: true };
+        return { operation: acquireLease(db, operation, ownerToken, expires, now), granted: true };
       }
       return { operation, granted: false };
     }

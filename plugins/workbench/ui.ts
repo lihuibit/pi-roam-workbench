@@ -27,7 +27,7 @@ import type {
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
+import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
 
 export type { MessageLocale } from "./messages.ts";
 export { resolveWorkbenchLocale } from "./messages.ts";
@@ -384,6 +384,14 @@ export function groupWorkbenchSnapshot(snapshot: WorkbenchSnapshot): WorkbenchWo
     .sort((a, b) => a.workspace.name.localeCompare(b.workspace.name));
 }
 
+/** Compact token count for occupancy labels: `999`, `28K`, `1.2M`. */
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 0) return "0";
+  if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1000)}K`;
+  return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
 /** The header view-model: shown only for a resolved Bot session (`header` present). */
 export interface BotHeaderModel {
   visible: boolean;
@@ -391,6 +399,13 @@ export interface BotHeaderModel {
   epoch: number | null;
   usageLabel: string;
   pendingRollover: boolean;
+  /** Bot sessions are always steward-managed (auto compaction off, PR-13). */
+  stewardManaged: boolean;
+  pendingCompaction: boolean;
+  /** Structured reason code from the header (QA Round 3 P2), or null. */
+  lastRolloverReason: string | null;
+  /** Localized reason label for the current locale ("" when no code). */
+  lastRolloverLabel: string;
 }
 
 /** Reduce a header (or its absence) to what the header item draws. Non-Bot sessions render nothing. */
@@ -399,13 +414,24 @@ export function botHeaderModel(
   locale?: string | null | undefined,
 ): BotHeaderModel {
   if (!header) {
-    return { visible: false, part: null, epoch: null, usageLabel: "", pendingRollover: false };
+    return {
+      visible: false,
+      part: null,
+      epoch: null,
+      usageLabel: "",
+      pendingRollover: false,
+      stewardManaged: false,
+      pendingCompaction: false,
+      lastRolloverReason: null,
+      lastRolloverLabel: "",
+    };
   }
+  const denominator = header.windowTokens ?? header.usableTokens ?? header.contextTokens;
   const usage =
     header.contextTokens === null
       ? messages[resolveWorkbenchLocale(locale)].contextUnknown
-      : header.percent !== null
-        ? `${header.contextTokens} / ${header.usableTokens} tokens (${header.percent}%)`
+      : header.percent !== null && denominator !== null
+        ? `${header.percent}% · ${formatTokenCount(header.contextTokens)} / ${formatTokenCount(denominator)}`
         : `${header.contextTokens} tokens`;
   return {
     visible: true,
@@ -413,6 +439,10 @@ export function botHeaderModel(
     epoch: header.epoch,
     usageLabel: usage,
     pendingRollover: header.pendingRollover,
+    stewardManaged: true,
+    pendingCompaction: header.pendingCompaction ?? false,
+    lastRolloverReason: header.lastRolloverReason ?? null,
+    lastRolloverLabel: rolloverReasonLabel(header.lastRolloverReason ?? null, locale),
   };
 }
 
@@ -774,6 +804,23 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
   ];
   if (model.pendingRollover) {
     children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, m.pendingRolloverNote));
+  }
+  if (model.stewardManaged) {
+    children.push(h("span", { "data-bot-header-steward": "", style: metaStyle }, m.stewardManaged));
+  }
+  if (model.pendingCompaction) {
+    children.push(
+      h("span", { "data-bot-header-pending-compaction": "", style: metaStyle }, m.pendingCompactionNote),
+    );
+  }
+  if (model.lastRolloverLabel) {
+    children.push(
+      h(
+        "span",
+        { "data-bot-header-last-rollover": "", style: metaStyle },
+        `${m.lastRollover}: ${model.lastRolloverLabel}`,
+      ),
+    );
   }
   children.push(
     h(
