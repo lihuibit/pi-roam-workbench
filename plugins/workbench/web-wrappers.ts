@@ -415,19 +415,28 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
             setProfileDrafts({});
             setConvLayer("bot");
           }
-          const [nextLayered, nextCognition, nextSnapshot] = await Promise.all([
+          const [nextLayered, nextCognition] = await Promise.all([
             callUi<LayeredConventionsView>(plain, "readLayeredConventions", { botId }),
             callUi<CognitionPanelView>(plain, "cognitionPanel", { botId }),
-            callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {}),
           ]);
           if (!live) return;
           setLayered(nextLayered);
           setCognition(nextCognition);
-          setBotRecord(
-            nextSnapshot.workspaces
-              .flatMap((group) => group.bots)
-              .find((view) => view.bot.botId === botId)?.bot ?? null,
-          );
+          // The snapshot only supplies the profile editor’s saved
+          // name/profile — fault-tolerant on purpose: a missing or
+          // failing snapshot must never break or hide the conventions
+          // panel (it simply renders without the profile block).
+          try {
+            const nextSnapshot = await callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {});
+            if (!live) return;
+            setBotRecord(
+              nextSnapshot.workspaces
+                .flatMap((group) => group.bots)
+                .find((view) => view.bot.botId === botId)?.bot ?? null,
+            );
+          } catch {
+            // Profile block stays absent; conventions/cognition unaffected.
+          }
         }
       } catch (caught) {
         if (!live) return;

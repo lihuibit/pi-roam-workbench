@@ -130,6 +130,40 @@ describe("PR #11 native identity section", () => {
       tmp.cleanup();
     }
   });
+
+  it("returns undefined (never throws) for a non-Bot session, while genuine failures still propagate", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      await setupPlanner(tmp);
+      // An ordinary workspace/Coding session: this worker facet loads
+      // there too, but no Bot is registered for the session id. The
+      // section must render nothing instead of throwing
+      // "Unknown bot session" into the host on every request.
+      const stranger = new BotWorker({
+        sessionId: "sess-not-a-bot",
+        bridge: tmp.server,
+        harness: new FakeHarness(new FakeConversation("sess-not-a-bot", [SYSTEM, USER])),
+        primaryConversationId: "sess-not-a-bot",
+      });
+      assert.equal(await renderSection(stranger, "sess-not-a-bot"), undefined);
+      // A genuine bridge failure on a real Bot session still propagates
+      // (host keeps the shown section text) — covered above; here the
+      // same worker shape with a failing bridge proves the distinction:
+      // only the Unknown-bot-session refusal is swallowed.
+      const failingStranger = new BotWorker({
+        sessionId: "sess-not-a-bot",
+        bridge: {
+          ...tmp.server,
+          renderContext: () => Promise.reject(new Error("IPC exploded")),
+        } as never,
+        harness: new FakeHarness(new FakeConversation("sess-not-a-bot", [SYSTEM, USER])),
+        primaryConversationId: "sess-not-a-bot",
+      });
+      await assert.rejects(() => renderSection(failingStranger, "sess-not-a-bot"), /IPC exploded/);
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });
 
 describe("PR #11 update_bot_profile tool", () => {

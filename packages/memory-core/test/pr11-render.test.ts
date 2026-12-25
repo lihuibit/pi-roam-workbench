@@ -188,6 +188,20 @@ describe("PR #11 cognition delta add/modify/delete", () => {
     assert.ok(!delta.includes("保留的判断 A"), "unchanged lines are not repeated in the delta");
   });
 
+  it("classifies short edited bullets as modifications, unrelated short lines as delete+add", () => {
+    const edited = buildCognitionDeltaTail("# 认知\n\n- b [#e2]\n- keep\n", "# 认知\n\n- b changed [#e2]\n- keep\n");
+    assert.match(edited, /Modified:/);
+    assert.match(edited, /- - b \[#e2\]/);
+    assert.match(edited, /\+ - b changed \[#e2\]/);
+    assert.ok(!edited.includes("Added:"), "a short-line edit is one modification, not add+delete");
+    assert.ok(!edited.includes("Deleted:"));
+
+    const unrelated = buildCognitionDeltaTail("# 认知\n\n- b [#e2]\n- keep\n", "# 认知\n\n- zzz [#e9]\n- keep\n");
+    assert.match(unrelated, /Deleted:/);
+    assert.match(unrelated, /Added:/);
+    assert.ok(!unrelated.includes("Modified:"), "unrelated short lines must not false-positive as a modification");
+  });
+
   it("surfaces mid-epoch cognition rewrites as a delta while the snapshot stays put", () => {
     const tmp = createTempMemory();
     try {

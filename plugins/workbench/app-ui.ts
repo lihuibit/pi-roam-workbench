@@ -1173,25 +1173,30 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
       h(
         "div",
         { className: "wb-field" },
-        h("label", null, m.botProfile),
+        h("label", null, m.botName),
         h("input", {
           "data-profile-name": "",
           value: nameDraft,
           onChange: (event: { target?: { value?: unknown } } | undefined) =>
             env.onBotNameDraft?.(fieldValue(event)),
         }),
+      ),
+      h(
+        "div",
+        { className: "wb-field" },
+        h("label", null, m.botProfile),
+        h("textarea", {
+          className: "wb-md-edit wb-profile-edit",
+          "data-profile-editor": "",
+          spellCheck: false,
+          rows: 3,
+          placeholder: m.botProfileHint,
+          value: profileDraft,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onBotProfileDraft?.(fieldValue(event)),
+        }),
         h("div", { className: "wb-hint" }, m.botProfileHint),
       ),
-      h("textarea", {
-        className: "wb-md-edit wb-profile-edit",
-        "data-profile-editor": "",
-        spellCheck: false,
-        rows: 3,
-        placeholder: m.botProfileHint,
-        value: profileDraft,
-        onChange: (event: { target?: { value?: unknown } } | undefined) =>
-          env.onBotProfileDraft?.(fieldValue(event)),
-      }),
       h(
         "div",
         { className: "wb-md-foot" },

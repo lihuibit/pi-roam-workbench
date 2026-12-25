@@ -349,8 +349,13 @@ export function buildCognitionDeltaTail(previous: string, current: string): stri
 type LineOp = { kind: "equal" | "delete" | "insert"; line: string };
 
 /**
- * Dice similarity over character bigrams of the normalized line
- * (bullet/heading markers and [#e…] anchors stripped), 0..1.
+ * Similarity of two normalized lines (bullet/heading markers and
+ * [#e…] anchors stripped), 0..1: the max of a character-bigram Dice
+ * coefficient and a token check. The token check covers very short
+ * lines the bigram score cannot judge (`- b` → `- b changed`): when
+ * one line’s token set is a subset of the other’s, the lines are the
+ * same bullet edited — similarity 0.75 — while unrelated short lines
+ * (`- b` → `- zzz`) share no token and stay at 0.
  */
 function lineSimilarity(left: string, right: string): number {
   const normalize = (line: string) =>
@@ -362,7 +367,20 @@ function lineSimilarity(left: string, right: string): number {
   const a = normalize(left);
   const b = normalize(right);
   if (a === b) return 1;
-  if (a.length < 2 || b.length < 2) return 0;
+
+  let tokenSim = 0;
+  const tokensA = new Set(a.split(/\s+/).filter((token) => token.length > 0));
+  const tokensB = new Set(b.split(/\s+/).filter((token) => token.length > 0));
+  if (tokensA.size > 0 && tokensB.size > 0) {
+    let intersection = 0;
+    for (const token of tokensA) {
+      if (tokensB.has(token)) intersection += 1;
+    }
+    const containment = intersection / Math.min(tokensA.size, tokensB.size);
+    tokenSim = containment >= 1 ? 0.75 : intersection / (tokensA.size + tokensB.size - intersection);
+  }
+
+  if (a.length < 2 || b.length < 2) return tokenSim;
   const bigrams = (text: string): Map<string, number> => {
     const counts = new Map<string, number>();
     for (let i = 0; i + 1 < text.length; i += 1) {
@@ -377,7 +395,8 @@ function lineSimilarity(left: string, right: string): number {
   for (const [gram, count] of countsA) {
     shared += Math.min(count, countsB.get(gram) ?? 0);
   }
-  return (2 * shared) / (a.length - 1 + (b.length - 1));
+  const dice = (2 * shared) / (a.length - 1 + (b.length - 1));
+  return Math.max(tokenSim, dice);
 }
 
 function diffLines(previous: string[], current: string[]): LineOp[] {

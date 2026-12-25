@@ -918,7 +918,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
       h(
         "label",
         { style: { ...fieldStyle, marginTop: 6 }, "data-profile-name-field": "" },
-        m.botProfile,
+        m.botName,
         h("input", {
           style: inputStyle,
           "data-profile-name": "",
@@ -929,17 +929,23 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
             }),
         }),
       ),
-      h("textarea", {
-        "data-profile-editor": "",
-        style: { ...editorStyle, minHeight: 56, resize: "vertical" as const, marginTop: 6 },
-        rows: 3,
-        placeholder: m.botProfileHint,
-        value: profileValue,
-        onChange: (event: { target?: { value?: unknown } } | undefined) =>
-          env.onBotProfileDraft?.(props.botId, {
-            profile: typeof event?.target?.value === "string" ? event.target.value : "",
-          }),
-      }),
+      h(
+        "label",
+        { style: { ...fieldStyle, marginTop: 6 }, "data-profile-text-field": "" },
+        m.botProfile,
+        h("textarea", {
+          "data-profile-editor": "",
+          style: { ...editorStyle, minHeight: 56, resize: "vertical" as const },
+          rows: 3,
+          placeholder: m.botProfileHint,
+          value: profileValue,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onBotProfileDraft?.(props.botId, {
+              profile: typeof event?.target?.value === "string" ? event.target.value : "",
+            }),
+        }),
+        h("span", { style: { fontSize: 11, opacity: 0.75 } }, m.botProfileHint),
+      ),
       h(
         "button",
         {

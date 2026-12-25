@@ -506,10 +506,15 @@ export class BotWorker {
    * Native prompt section carrying identity + the three convention
    * layers. The host renders sections before each request and appends
    * a patch only when the text changed, so a profile/convention save
-   * lands on the next request. Bridge failures PROPAGATE on purpose:
-   * the host then keeps the shown section text and reports the error,
-   * whereas returning `undefined` would make the host delete the
-   * section. Non-primary conversations render nothing.
+   * lands on the next request. Genuine bridge failures PROPAGATE on
+   * purpose: the host then keeps the shown section text and reports
+   * the error, whereas returning `undefined` would make the host
+   * delete the section. The one exception is a NON-Bot session (this
+   * worker facet also loads in ordinary workspace/Coding sessions,
+   * where it is not a registered Bot): the server’s
+   * `Unknown bot session` refusal maps to `undefined` (render
+   * nothing, throw nothing on every request), while every other
+   * error still propagates. Non-primary conversations render nothing.
    */
   identitySection(): PromptSection {
     return {
@@ -517,8 +522,13 @@ export class BotWorker {
       render: async (input: PromptInput, context: Context) => {
         this.noteBridgeContext(context);
         if (!(await this.isPrimaryConversation(input.conversationId, context))) return undefined;
-        const rendered = await this.bridge.renderContext(this.sessionId);
-        return rendered.staticPrefix;
+        try {
+          const rendered = await this.bridge.renderContext(this.sessionId);
+          return rendered.staticPrefix;
+        } catch (error) {
+          if (error instanceof Error && /^Unknown bot session\b/.test(error.message)) return undefined;
+          throw error;
+        }
       },
     };
   }
