@@ -276,7 +276,10 @@ describe("delegations table (PR-5)", () => {
       make("cancelled");
 
       const scanned = memory.listDelegationsNeedingReconciliation().map((row) => row.exec_id);
-      assert.deepEqual(scanned, [creating, running, done]);
+      // Coverage is the point here; rows created within the same
+      // millisecond share `created_at`, so scan order between them is
+      // not deterministic (paging/ordering is covered separately).
+      assert.deepEqual([...scanned].sort(), [creating, running, done].sort());
       assert.deepEqual(
         memory.listDelegations({ limit: 10 }).map((row) => row.status).sort(),
         ["cancelled", "creating", "done", "running"],

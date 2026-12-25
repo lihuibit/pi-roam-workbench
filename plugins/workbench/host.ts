@@ -241,6 +241,15 @@ export interface SessionHost {
    * the server skips `setCompaction` rather than casting `sessionId`.
    */
   primaryConversationKey?(sessionId: string): ConversationKey | undefined;
+  /**
+   * Liveness probe for hosts bound to one Served instance's `PartSelf`:
+   * `false` once that instance's handles are released (chord marks them
+   * with a "released" error). The shared server uses it to prune dead
+   * per-instance hosts and fall back to any currently alive instance's
+   * host for background work. Absent means "always usable" (static test
+   * hosts), and a throwing probe counts as not alive.
+   */
+  isAlive?(): boolean;
 }
 
 // ---------------------------------------------------------------------------

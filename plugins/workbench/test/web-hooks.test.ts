@@ -430,6 +430,7 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
         },
       };
       const deps: WebWrapperDeps = {
+        locale: "zh",
         useHeld: () => {
           React.useState(0);
           return { kind: "ready", held: { plain } };
@@ -559,6 +560,7 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
       };
       const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
       const deps: WebWrapperDeps = {
+        locale: "zh",
         useHeld: () => {
           React.useState(0);
           return { kind: "ready", held: { plain } };
@@ -734,6 +736,7 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
       };
       const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
       const deps: WebWrapperDeps = {
+        locale: "zh",
         useHeld: () => {
           React.useState(0);
           return { kind: "ready", held: { plain } };
@@ -835,6 +838,218 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
           "rail section was not remounted",
         );
         assert.match(railBefore.textContent ?? container.textContent ?? "", /Beta Space/);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
+
+  it(
+    "PR #9: Cmd+K Edit conventions binds the draft — Save submits the edited text (never empty)",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root6\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      const saved: Array<Record<string, unknown>> = [];
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => ({
+          workspaces: [
+            {
+              workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/alpha", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
+              bots: [
+                {
+                  bot: { botId: "planner", name: "Planner", role: "", workspaceId: "ws-a", mainModel: null, reflectModel: null, sessionId: "sess-1" },
+                  session: null,
+                  executions: [],
+                },
+              ],
+            },
+          ],
+        }),
+        readConventions: async () => ({ botId: "planner", content: "- old rule\n" }),
+        saveConventions: async (args) => {
+          saved.push(args);
+          return { botId: "planner", content: args["content"], eventId: 3 };
+        },
+      };
+      const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
+      const deps: WebWrapperDeps = {
+        locale: "zh",
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useCommand: (cmd, handler) => {
+          registrations.push({ cmd, handler });
+        },
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const HoldWithDeps = (): unknown => WorkbenchCommandHoldWrapper(undefined, deps);
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root6")!;
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(React.createElement(HoldWithDeps));
+        });
+        const editReg = registrations.find(
+          (entry) => (entry.cmd as { id?: string })?.id === "lihui.workbench.edit-conventions",
+        );
+        assert.ok(editReg, "edit-conventions command mounted at top level");
+        await act(async () => {
+          (editReg.handler as () => void)();
+        });
+        const editor = () =>
+          container.querySelector("[data-conventions-editor]") as unknown as { value: string } | null;
+        assert.ok(editor(), "conventions editor rendered");
+        assert.equal(editor()!.value, "- old rule\n", "textarea initialized from the loaded content");
+        // Type into the textarea (native setter + React onChange fallback, as above).
+        const textarea = editor() as unknown as { focus?: () => void; dispatchEvent: (e: unknown) => void };
+        const setter = Object.getOwnPropertyDescriptor(
+          (win["HTMLTextAreaElement"] as { prototype: object }).prototype,
+          "value",
+        )?.set;
+        assert.ok(setter, "textarea value setter present");
+        textarea.focus?.();
+        setter.call(textarea, "- edited rule\n");
+        await act(async () => {
+          textarea.dispatchEvent(new (win["Event"] as new (type: string, init?: object) => unknown)("keyup", { bubbles: true }));
+        });
+        const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"));
+        const reactProps = propsKey
+          ? (textarea as unknown as Record<string, { onChange?: (event: unknown) => void } | undefined>)[propsKey]
+          : undefined;
+        if (typeof reactProps?.onChange === "function") {
+          const onChange = reactProps.onChange;
+          await act(async () => {
+            onChange({ target: textarea });
+          });
+        }
+        assert.equal(editor()!.value, "- edited rule\n", "controlled textarea shows the edit");
+        await act(async () => {
+          container.querySelector("[data-conventions-save]")!.click();
+        });
+        assert.equal(saved.length, 1);
+        assert.equal(saved[0]?.["content"], "- edited rule\n", "saved exact edited text, never 0 bytes");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
+
+  it(
+    "PR #9: sessionId===null Bot button is clickable — click initializes via bridge and opens the session",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root7\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      const ensured: Array<Record<string, unknown>> = [];
+      const opened: unknown[] = [];
+      let bound = false;
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => ({
+          workspaces: [
+            {
+              workspace: { workspaceId: "ws-a", name: "Alpha", dir: "/tmp/alpha", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
+              bots: [
+                {
+                  bot: {
+                    botId: "unbound",
+                    name: "Unbound",
+                    role: "",
+                    workspaceId: "ws-a",
+                    mainModel: null,
+                    reflectModel: null,
+                    sessionId: bound ? "sess-new" : null,
+                  },
+                  session: null,
+                  executions: [],
+                },
+              ],
+            },
+          ],
+        }),
+        ensureBotSession: async (args) => {
+          ensured.push(args);
+          bound = true;
+          return { bot: { botId: "unbound", sessionId: "sess-new" }, session: null, executions: [] };
+        },
+      };
+      const deps: WebWrapperDeps = {
+        locale: "zh",
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useLinks: () => ({
+          open: (target: unknown) => {
+            opened.push(target);
+          },
+        }),
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const RailWithDeps = (): unknown => WorkbenchRailSectionWrapper(undefined, deps);
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root7")!;
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(React.createElement(RailWithDeps));
+        });
+        const button = container.querySelector("[data-ensure-session]") as unknown as
+          | { disabled: boolean; title: string }
+          | null;
+        assert.ok(button, "unbound Bot renders a clickable ensure button");
+        assert.equal(button.disabled, false, "button is NOT disabled");
+        assert.match(button.title, /点击初始化会话/);
+        await act(async () => {
+          (button as unknown as FakeElement).click();
+        });
+        assert.deepEqual(ensured, [{ botId: "unbound" }], "bridge ensureBotSession called with botId");
+        assert.deepEqual(opened, [{ kind: "workspace", workspace: "sess-new" }], "newly bound session opened");
+        assert.equal(container.querySelector("[data-workbench-error]"), null);
       } finally {
         await act(async () => {
           root.unmount();

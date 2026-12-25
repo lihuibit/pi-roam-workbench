@@ -20,7 +20,10 @@ import type {
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
-import { messages } from "./messages.ts";
+import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
+
+export type { MessageLocale } from "./messages.ts";
+export { resolveWorkbenchLocale } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import type { ElementFactory } from "./web-host.ts";
 
@@ -107,20 +110,24 @@ const SAFE_FORM_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /**
  * Client-side validation mirroring the server store's rules (safe-slug
- * ids, non-empty names, a directory): the first problem as a Chinese
- * message, or `null` when the values may be submitted. RPC errors are
- * surfaced separately by the wrappers.
+ * ids, non-empty names, a directory): the first problem as a message
+ * in the active locale, or `null` when the values may be submitted.
+ * RPC errors are surfaced separately by the wrappers.
  */
-export function validateCreateWorkspaceBotForm(values: CreateWorkspaceBotFormValues): string | null {
-  if (values.workspaceName.trim().length === 0) return messages.zh.workspaceNameRequired;
+export function validateCreateWorkspaceBotForm(
+  values: CreateWorkspaceBotFormValues,
+  locale?: string | null | undefined,
+): string | null {
+  const m = messages[resolveWorkbenchLocale(locale)];
+  if (values.workspaceName.trim().length === 0) return m.workspaceNameRequired;
   const dir = values.workspaceDir.trim();
-  if (dir.length === 0) return messages.zh.workspaceDirRequired;
-  if (!dir.startsWith("/") && dir !== "~" && !dir.startsWith("~/")) return messages.zh.workspaceDirAbsolute;
-  if (values.workspaceId.trim().length === 0) return messages.zh.workspaceIdRequired;
-  if (!SAFE_FORM_ID.test(values.workspaceId.trim())) return messages.zh.workspaceIdInvalid;
-  if (values.botName.trim().length === 0) return messages.zh.botNameRequired;
-  if (values.botId.trim().length === 0) return messages.zh.botIdRequired;
-  if (!SAFE_FORM_ID.test(values.botId.trim())) return messages.zh.botIdInvalid;
+  if (dir.length === 0) return m.workspaceDirRequired;
+  if (!dir.startsWith("/") && dir !== "~" && !dir.startsWith("~/")) return m.workspaceDirAbsolute;
+  if (values.workspaceId.trim().length === 0) return m.workspaceIdRequired;
+  if (!SAFE_FORM_ID.test(values.workspaceId.trim())) return m.workspaceIdInvalid;
+  if (values.botName.trim().length === 0) return m.botNameRequired;
+  if (values.botId.trim().length === 0) return m.botIdRequired;
+  if (!SAFE_FORM_ID.test(values.botId.trim())) return m.botIdInvalid;
   return null;
 }
 
@@ -177,6 +184,24 @@ export interface UiEnv {
   onToggleConventionsPanel?: ((botId: string) => void) | undefined;
   /** Cognition panel collapse/expand toggle. */
   onToggleCognitionPanel?: ((botId: string) => void) | undefined;
+  /**
+   * Active UI locale (`"en"`/`"zh"`): every string a component renders
+   * follows it, matching Pi Roam's `Translations` title language (no
+   * mixed EN/ZH body copy). Absent → browser-detected.
+   */
+  locale?: MessageLocale | undefined;
+  /**
+   * A Bot with no bound session (`sessionId === null`) was clicked:
+   * initialize its session through the UI bridge
+   * (`ensureBotSession`), then open the newly bound session (or show
+   * the failure). Such Bots are never permanently disabled.
+   */
+  onEnsureBotSession?: ((botId: string) => void) | undefined;
+}
+
+/** The locale one component renders in: explicit prop > env > browser-detected. */
+export function workbenchUiLocale(env: UiEnv, explicit?: string | null | undefined): MessageLocale {
+  return resolveWorkbenchLocale(explicit ?? env.locale);
 }
 
 // Inline styles (no stylesheet in this facet): one cohesive set for the
@@ -326,13 +351,16 @@ export interface BotHeaderModel {
 }
 
 /** Reduce a header (or its absence) to what the header item draws. Non-Bot sessions render nothing. */
-export function botHeaderModel(header: BotHeaderView | null | undefined): BotHeaderModel {
+export function botHeaderModel(
+  header: BotHeaderView | null | undefined,
+  locale?: string | null | undefined,
+): BotHeaderModel {
   if (!header) {
     return { visible: false, part: null, epoch: null, usageLabel: "", pendingRollover: false };
   }
   const usage =
     header.contextTokens === null
-      ? messages.zh.contextUnknown
+      ? messages[resolveWorkbenchLocale(locale)].contextUnknown
       : header.percent !== null
         ? `${header.contextTokens} / ${header.usableTokens} tokens (${header.percent}%)`
         : `${header.contextTokens} tokens`;
@@ -409,6 +437,8 @@ export function diffLines(oldText: string, newText: string): DiffLine[] {
 /** The creation form's props: its current values (controlled; the wrapper owns state). */
 export interface CreateWorkspaceBotFormProps {
   readonly values?: CreateWorkspaceBotFormValues | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -421,6 +451,7 @@ export interface CreateWorkspaceBotFormProps {
  */
 export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const values = props.values ?? initialCreateWorkspaceBotFormState().values;
   const field = (
     label: string,
@@ -445,12 +476,12 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
   return h(
     "form",
     { "data-workbench-create": "", style: formStyle },
-    field(messages.zh.workspaceName, "data-create-workspace-name", "workspaceName", messages.zh.workspaceName),
-    field(messages.zh.workspaceDir, "data-create-workspace-dir", "workspaceDir", "/path/to/project"),
-    field(messages.zh.workspaceId, "data-create-workspace-id", "workspaceId", messages.zh.workspaceId),
-    field(messages.zh.botName, "data-create-bot-name", "botName", messages.zh.botName),
-    field(messages.zh.botId, "data-create-bot-id", "botId", messages.zh.botId),
-    field(messages.zh.botModel, "data-create-model", "model", messages.zh.botModel),
+    field(m.workspaceName, "data-create-workspace-name", "workspaceName", m.workspaceName),
+    field(m.workspaceDir, "data-create-workspace-dir", "workspaceDir", "/path/to/project"),
+    field(m.workspaceId, "data-create-workspace-id", "workspaceId", m.workspaceId),
+    field(m.botName, "data-create-bot-name", "botName", m.botName),
+    field(m.botId, "data-create-bot-id", "botId", m.botId),
+    field(m.botModel, "data-create-model", "model", m.botModel),
     h(
       "div",
       { style: { display: "flex", gap: 8, marginTop: 4 } },
@@ -462,7 +493,7 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
           "data-create-submit": "",
           onClick: () => env.onSubmitCreateWorkspaceBot?.(values),
         },
-        messages.zh.create,
+        m.create,
       ),
       ...(env.onCloseCreateWorkspaceBot === undefined
         ? []
@@ -475,7 +506,7 @@ export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: 
                 "data-create-cancel": "",
                 onClick: () => env.onCloseCreateWorkspaceBot?.(),
               },
-              messages.zh.cancel,
+              m.cancel,
             ),
           ]),
     ),
@@ -495,6 +526,7 @@ export interface CreateWorkspaceBotModalProps extends CreateWorkspaceBotFormProp
 
 export function CreateWorkspaceBotModal(props: CreateWorkspaceBotModalProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   return h(
     "div",
     {
@@ -510,21 +542,21 @@ export function CreateWorkspaceBotModal(props: CreateWorkspaceBotModalProps, env
         "data-workbench-create-modal-card": "",
         role: "dialog",
         "aria-modal": "true",
-        "aria-label": messages.zh.newWorkspaceBot,
+        "aria-label": m.newWorkspaceBot,
         style: modalCardStyle,
       },
       h(
         "div",
         { style: modalHeaderStyle },
-        h("span", { style: { fontWeight: 600, fontSize: 15 } }, messages.zh.newWorkspaceBot),
+        h("span", { style: { fontWeight: 600, fontSize: 15 } }, m.newWorkspaceBot),
         h(
           "button",
           {
             type: "button",
             style: closeButtonStyle,
             "data-create-close": "",
-            "aria-label": messages.zh.close,
-            title: messages.zh.close,
+            "aria-label": m.close,
+            title: m.close,
             onClick: () => env.onCloseCreateWorkspaceBot?.(),
           },
           "×",
@@ -543,6 +575,8 @@ export interface WorkbenchRailSectionProps {
   readonly createOpen?: boolean | undefined;
   /** The inline creation form's values (used when `createOpen`). */
   readonly createValues?: CreateWorkspaceBotFormValues | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -560,12 +594,13 @@ export function WorkbenchRailSection(
 ): unknown {
   if (!props.snapshot) return null;
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const groups = groupWorkbenchSnapshot(props.snapshot).map((group) => {
     const bots = group.bots.map((view) => {
       const sessionId = view.bot.sessionId;
       const status = view.session
-        ? `${messages.zh.part} ${view.session.part} · ${messages.zh.epoch} ${view.session.epoch}`
-        : messages.zh.noBotSession;
+        ? `${m.part} ${view.session.part} · ${m.epoch} ${view.session.epoch}`
+        : m.noBotSession;
       const executions = view.executions.map((exec) =>
         h(
           "div",
@@ -586,10 +621,23 @@ export function WorkbenchRailSection(
           {
             type: "button",
             "data-open-session": sessionId ?? "",
-            disabled: sessionId === null,
+            // An unbound Bot stays clickable: clicking initializes its
+            // session (wrapper calls `ensureBotSession`, refreshes,
+            // opens it) instead of a permanently disabled dead button.
+            ...(sessionId === null
+              ? {
+                  "data-ensure-session": view.bot.botId,
+                  "data-session-unbound": "",
+                  title: m.initializeSession,
+                }
+              : {}),
             style: { padding: "3px 6px", border: "none", background: "transparent", color: "inherit", cursor: "pointer", fontSize: 13 },
             onClick: () => {
-              if (sessionId !== null) env.onOpenSession?.(sessionId);
+              if (sessionId !== null) {
+                env.onOpenSession?.(sessionId);
+              } else {
+                env.onEnsureBotSession?.(view.bot.botId);
+              }
             },
           },
           `${view.bot.name} — ${status}`,
@@ -607,7 +655,7 @@ export function WorkbenchRailSection(
   const children: unknown[] = [...groups];
   if (groups.length === 0) {
     children.push(
-      h("div", { "data-workbench-empty": "", style: emptyStateStyle }, messages.zh.emptyWorkspaces),
+      h("div", { "data-workbench-empty": "", style: emptyStateStyle }, m.emptyWorkspaces),
     );
   }
   children.push(
@@ -621,7 +669,7 @@ export function WorkbenchRailSection(
         "aria-expanded": props.createOpen ?? false,
         onClick: () => env.onToggleCreateWorkspaceBot?.(),
       },
-      `+ ${messages.zh.newWorkspaceBot}`,
+      `+ ${m.newWorkspaceBot}`,
     ),
   );
   if (props.createOpen) {
@@ -639,6 +687,8 @@ export interface BotSessionHeaderProps {
   readonly session: string;
   readonly conversation?: string | undefined;
   readonly header?: BotHeaderView | null | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -649,7 +699,9 @@ export interface BotSessionHeaderProps {
  * session gets `null` here.
  */
 export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unknown {
-  const model = botHeaderModel(props.header);
+  const locale = workbenchUiLocale(env, props.locale);
+  const m = messages[locale];
+  const model = botHeaderModel(props.header, locale);
   if (!model.visible || !props.header) return null;
   const { h } = env;
   const metaStyle = { fontSize: 12, opacity: 0.85 } as const;
@@ -657,12 +709,12 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
     h(
       "span",
       { "data-bot-header-part": "", style: metaStyle },
-      `${messages.zh.part} ${model.part} · ${messages.zh.epoch} ${model.epoch}`,
+      `${m.part} ${model.part} · ${m.epoch} ${model.epoch}`,
     ),
     h("span", { "data-bot-header-usage": "", style: metaStyle }, model.usageLabel),
   ];
   if (model.pendingRollover) {
-    children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, messages.zh.pendingRolloverNote));
+    children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, m.pendingRolloverNote));
   }
   children.push(
     h(
@@ -673,7 +725,7 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
         "data-bot-rollover-button": "",
         onClick: () => env.onRollover?.(props.header?.sessionId ?? props.session),
       },
-      messages.zh.rolloverButton,
+      m.rolloverButton,
     ),
   );
   return h(
@@ -702,6 +754,8 @@ export interface ConventionsPanelProps {
   readonly draft?: string | undefined;
   /** Whether the editor body is shown under the toggle header (default: shown). */
   readonly expanded?: boolean | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -713,6 +767,7 @@ export interface ConventionsPanelProps {
  */
 export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unknown {
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const value = props.draft ?? props.content;
   const expanded = props.expanded ?? true;
   const toggle = h(
@@ -724,7 +779,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
       "aria-expanded": expanded,
       onClick: () => env.onToggleConventionsPanel?.(props.botId),
     },
-    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.conventionsTitle}`,
+    `${expanded ? m.collapse : m.expand} ${m.conventionsTitle}`,
   );
   if (!expanded) {
     return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, toggle);
@@ -758,7 +813,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
         "data-conventions-save": "",
         onClick: () => void env.onSaveConventions?.(props.botId, value),
       },
-      messages.zh.save,
+      m.save,
     ),
   );
 }
@@ -769,6 +824,8 @@ export interface CognitionPanelProps {
   readonly selectedHistoryName?: string | undefined;
   /** Whether the panel body is shown under the toggle header (default: shown). */
   readonly expanded?: boolean | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
 }
 
 /**
@@ -782,6 +839,7 @@ export interface CognitionPanelProps {
 export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown {
   if (!props.panel) return null;
   const { h } = env;
+  const m = messages[workbenchUiLocale(env, props.locale)];
   const { panel } = props;
   const expanded = props.expanded ?? true;
   const toggle = h(
@@ -793,7 +851,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
       "aria-expanded": expanded,
       onClick: () => env.onToggleCognitionPanel?.(panel.botId),
     },
-    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.cognitionTitle}`,
+    `${expanded ? m.collapse : m.expand} ${m.cognitionTitle}`,
   );
   if (!expanded) {
     return h("section", { "data-cognition-panel": panel.botId, style: panelStyle }, toggle);
@@ -818,7 +876,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
           "data-cognition-rollback": entry.name,
           onClick: () => void env.onRollbackCognition?.(panel.botId, entry.name),
         },
-        messages.zh.rollback,
+        m.rollback,
       ),
     ),
   );
@@ -863,10 +921,10 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
       },
       panel.current,
     ),
-    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, messages.zh.pendingChecksTitle),
-    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, "(none)")]),
-    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, "history"),
-    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, messages.zh.noHistory)]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.pendingChecksTitle),
+    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.none)]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.historyTitle),
+    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, m.noHistory)]),
     ...(diff === null ? [] : [diff]),
   );
 }

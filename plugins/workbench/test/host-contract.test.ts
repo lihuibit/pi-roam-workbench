@@ -1303,11 +1303,20 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
           /Cannot bind session "PM" to workspace folder .*\(last error: .*host\.root/,
         );
         assert.equal(madeArgs.length, 0, "no session made while the runtime is absent");
+        // PR #9 rollback: the failed create left NO rows behind (the
+        // Bot was never bound), so the same ids can be retried cleanly
+        // instead of dying on "Bot already registered".
+        assert.equal(serverA.store.getBot("pm"), undefined, "failed createWorkspaceBot rolls back the Bot row");
+        assert.equal(serverA.store.getWorkspace("ws-a"), undefined, "…and the workspace row it created");
 
         // Populate the registry handle AFTER factory init: the same
-        // server (same session host) must now resolve and bind.
+        // server (same session host) must now resolve and bind on retry.
         fakeA.setRuntime({ host: new LazyHost() });
-        const bot = await serverA.ensureBotSession("pm");
+        const retried = await serverA.createWorkspaceBot({
+          workspace: { workspaceId: "ws-a", name: "A", dir: projectDirA },
+          bot: { botId: "pm", name: "PM", workspaceId: "ws-a" },
+        });
+        const bot = retried.bot;
         assert.ok(bot.sessionId);
         assert.deepEqual((madeArgs[0]?.["input"] as { location?: unknown })?.location, {
           kind: "folder",
@@ -1324,7 +1333,9 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       // and the Bot session is made+bound to the folder. (The
       // follow-up setCompaction still needs the runtime root and
       // surfaces that failure, but the binding already persisted —
-      // asserted via the store + made args.)
+      // asserted via the store + made args. PR #9: a bound Bot row is
+      // deliberately NOT rolled back — the rail's clickable retry
+      // finishes initialization against this same bound session.)
       fallbackMachine = "machine-fallback-lazy";
       const fakeB = makeFakeSelf(fallbackRef);
       const dataDirB = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-lazy-b-"));

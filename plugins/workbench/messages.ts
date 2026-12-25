@@ -61,6 +61,12 @@ const en = {
   botIdRequired: "Please enter a Bot ID",
   workspaceIdInvalid: "Workspace ID must start with a lowercase letter or digit and contain only lowercase letters, digits, - and _",
   botIdInvalid: "Bot ID must start with a lowercase letter or digit and contain only lowercase letters, digits, - and _",
+  initializeSession: "Click to initialize session",
+  sessionInitFailed: "Could not initialize the Bot session: ",
+  sessionNotBound: "The Bot session is still not bound",
+  historyTitle: "History",
+  none: "(none)",
+  bridgeHoldFailed: "Workbench UI bridge unavailable",
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
@@ -115,9 +121,47 @@ const zh: Record<keyof typeof en, string> = {
   botIdRequired: "请填写 Bot ID",
   workspaceIdInvalid: "工作区 ID 需以小写字母或数字开头，仅含小写字母、数字、- 和 _",
   botIdInvalid: "Bot ID 需以小写字母或数字开头，仅含小写字母、数字、- 和 _",
+  initializeSession: "点击初始化会话",
+  sessionInitFailed: "初始化 Bot 会话失败：",
+  sessionNotBound: "Bot 会话仍未绑定",
+  historyTitle: "历史版本",
+  none: "（无）",
+  bridgeHoldFailed: "工作台 UI 桥不可用",
 };
 
 export const messages = { en, zh } as const;
 
 export type MessageKey = keyof typeof en;
 export type MessageLocale = keyof typeof messages;
+
+/**
+ * The active UI locale: an explicit `"en"`/`"zh"` wins (deterministic
+ * tests, host props); otherwise the browser language
+ * (`navigator.language`, matching Pi Roam's own `Translations`
+ * resolution) — `"zh"` when it starts with `zh`, `"en"` otherwise
+ * (including no browser/navigator at all, and any non-Chinese
+ * language). One source for every UI surface, so the section heading
+ * (host `Translations`) and the body copy never mix locales.
+ */
+export function resolveWorkbenchLocale(explicit?: string | null | undefined): MessageLocale {
+  if (explicit === "en" || explicit === "zh") return explicit;
+  let language: string | undefined;
+  try {
+    language = typeof navigator !== "undefined" ? navigator.language : undefined;
+  } catch {
+    language = undefined;
+  }
+  if (typeof language !== "string" || language.length === 0) {
+    try {
+      language = (globalThis as { navigator?: { language?: unknown } }).navigator?.language as string | undefined;
+    } catch {
+      language = undefined;
+    }
+  }
+  return typeof language === "string" && language.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+/** The message catalog for a locale (explicit or browser-detected). */
+export function workbenchMessagesForLocale(explicit?: string | null | undefined): (typeof messages)[MessageLocale] {
+  return messages[resolveWorkbenchLocale(explicit)];
+}

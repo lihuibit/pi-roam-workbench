@@ -106,18 +106,6 @@ export const Translations: unknown = TranslationsToken;
 export const webPeerLoaded: boolean =
   realCodingRailSections !== undefined && realSessionParts !== undefined;
 
-/** The peer's `command(self, cmd)` registrar, when loaded. */
-export const realCommandFn: ((self: unknown, cmd: unknown) => void) | undefined =
-  typeof webPeerModule?.["command"] === "function"
-    ? (webPeerModule["command"] as (self: unknown, cmd: unknown) => void)
-    : undefined;
-
-/** The peer's `pageHold(self, component)` helper, when loaded. */
-export const realPageHoldFn: ((self: unknown, component: unknown) => void) | undefined =
-  typeof webPeerModule?.["pageHold"] === "function"
-    ? (webPeerModule["pageHold"] as (self: unknown, component: unknown) => void)
-    : undefined;
-
 /** The peer's `useCommand` hook, when loaded (browser only; wrappers call it there). */
 export const realUseCommand: ((cmd: unknown, handler: unknown) => void) | undefined =
   typeof webPeerModule?.["useCommand"] === "function"
@@ -286,10 +274,6 @@ export function registerWebCommand(self: WebContributeSelf, cmd: unknown): void 
     (webPeerModule as { command: (s: unknown, c: unknown) => void })["command"](self, cmd);
     return;
   }
-  if (realCommandFn) {
-    realCommandFn(self, cmd);
-    return;
-  }
   let collected = fallbackCommandCollections.get(self);
   if (collected === undefined) {
     collected = [];
@@ -313,10 +297,6 @@ export function registerPageHold(self: WebContributeSelf, component: unknown): v
   if (webPeerModule && typeof webPeerModule["pageHold"] === "function") {
     // Member call on the peer module namespace (`this` preserved).
     (webPeerModule as { pageHold: (s: unknown, c: unknown) => void })["pageHold"](self, component);
-    return;
-  }
-  if (realPageHoldFn) {
-    realPageHoldFn(self, component);
     return;
   }
   self.contribute(FallbackPageHold, [component]);
