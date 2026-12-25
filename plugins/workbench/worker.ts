@@ -438,7 +438,7 @@ export function extractCapturableEvents(
             ...(ts !== undefined ? { ts } : {}),
             dedupeKey:
               toolCallId !== undefined
-                ? `toolcall:${toolCallId}`
+                ? `toolcall:${sessionId}:${toolCallId}`
                 : `toolcall:${sessionId}:${message.timestamp}:${captureHash(raw)}`,
             meta: {
               ...(toolCallId !== undefined ? { toolCallId } : {}),
@@ -477,7 +477,7 @@ export function extractCapturableEvents(
       ...(ts !== undefined ? { ts } : {}),
       dedupeKey:
         typeof toolCallId === "string" && toolCallId.length > 0
-          ? `toolresult:${toolCallId}`
+          ? `toolresult:${sessionId}:${toolCallId}`
           : `toolresult:${sessionId}:${message.timestamp}:${captureHash(text)}`,
       meta: {
         ...(typeof toolCallId === "string" && toolCallId.length > 0 ? { toolCallId } : {}),

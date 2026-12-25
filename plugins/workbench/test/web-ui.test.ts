@@ -568,7 +568,7 @@ describe("cognition panel (presentational) and line diff", () => {
     const text = textOf(tree);
     assert.match(text, /新条目/);
     assert.match(text, /BR-fix 前先看方案/);
-    assert.match(text, /open/);
+    assert.match(text, /待确认/, "pending status is localized, never the raw enum");
 
     const diffs = findByProp(tree, "data-cognition-diff");
     assert.equal(diffs.length, 1);

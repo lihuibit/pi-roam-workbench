@@ -28,7 +28,7 @@ import type {
   StewardOperationState,
 } from "../../packages/memory-core/src/index.ts";
 
-export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus, EventRecord, ReflectionStatus };
+export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus, EventRecord, PendingCheck, ReflectionStatus };
 
 /** A registered project workspace (M1), as stored. */
 export interface WorkspaceRecord {

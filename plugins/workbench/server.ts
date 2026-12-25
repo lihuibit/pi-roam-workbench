@@ -1049,7 +1049,18 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
 
     const pending = memory.reflectionPendingCounts();
-    if (pending.events === 0 && pending.episodes === 0) {
+    // Automatic (idle) reflection triggers ONLY on a new episode or a
+    // new bookmark past the cursor (QA Round 1 P1): arbitrary raw
+    // chat events and UI-written audit events (cognition saves,
+    // pending-check resolutions) must never wake the reflection
+    // model — segmentation turns chat into episodes first, and one
+    // pass then reflects once per segment instead of once per raw
+    // event. Manual triggers keep the broader any-new-material gate
+    // (the engine itself no-ops when its delta is empty).
+    const hasReflectTrigger = manual
+      ? pending.events > 0 || pending.episodes > 0
+      : pending.episodes > 0 || pending.bookmarks > 0;
+    if (!hasReflectTrigger) {
       return this.reflectionStatusViewFor(bot, memory);
     }
     if (!manual) {

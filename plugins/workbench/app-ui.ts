@@ -22,7 +22,7 @@ import type {
   WorkspaceSessionRecord,
 } from "./contract.ts";
 import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
-import { diffLines, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
+import { diffLines, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
 
@@ -1585,7 +1585,11 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         wbIcon(env, "MenuBookIcon", "wb-ic xs"),
         m.pendingChecksTitle,
         h("span", { className: "wb-sp" }),
-        h("span", { className: "wb-mono" }, String(checks.filter((c) => !props.pendingChecksDone.includes(c.id)).length)),
+        h(
+          "span",
+          { className: "wb-mono", "data-pending-open-count": "" },
+          String(checks.filter((c) => c.status === "open").length),
+        ),
       ),
       checks.length === 0
         ? h("div", { className: "wb-empty-note" }, m.none)
@@ -1660,6 +1664,10 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
                   "data-pending-text": check.id,
                   spellCheck: false,
                   value: textValue,
+                  // QA Round 1 P1: editing the wording must never bubble
+                  // into the card row's done-toggle (green check +
+                  // strikethrough) — only Approve/Dismiss change status.
+                  onClick: (event: { stopPropagation?: () => void } | undefined) => stop(event),
                   onChange: (event: { target?: { value?: unknown } } | undefined) =>
                     env.onPendingDraft?.(check.id, { text: fieldValue(event) }),
                 })
@@ -1693,7 +1701,7 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
                     m.dismissCheck,
                   ),
                 )
-              : h("div", { className: "wb-src mono" }, check.status),
+              : h("div", { className: "wb-src mono" }, pendingCheckStatusLabel(check.status, m)),
           ),
         );
       }),
@@ -1996,8 +2004,12 @@ export function WorkbenchInspector(props: WorkbenchAppProps, env: WorkbenchAppEn
           onClick: () => env.onInspTab?.("session"),
         },
         m.sessionTab,
-        (props.cognition?.pendingChecks.length ?? 0) > 0
-          ? h("span", { className: "wb-n" }, String(props.cognition?.pendingChecks.length))
+        (props.cognition?.pendingChecks.filter((c) => c.status === "open").length ?? 0) > 0
+          ? h(
+              "span",
+              { className: "wb-n", "data-pending-open-count": "" },
+              String(props.cognition?.pendingChecks.filter((c) => c.status === "open").length ?? 0),
+            )
           : null,
       ),
     ),

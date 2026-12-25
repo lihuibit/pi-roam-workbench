@@ -19,12 +19,20 @@ import type {
 import {
   WORKBENCH_BRIDGE_METHODS,
   WORKBENCH_UI_METHODS,
+  type BotHeaderView,
   type CognitionPanelView,
+  type WorkbenchSnapshot,
 } from "../contract.ts";
 import type { GenerationHooks, HookApi, Message, RunEndApi } from "../host.ts";
 import { workbenchUiImplementation, workbenchBridgeImplementation, WorkbenchServer } from "../server.ts";
 import { CognitionPanel, type UiEnv } from "../ui.ts";
 import { descriptorElementFactory, type ElementFactory } from "../web-host.ts";
+import {
+  WorkbenchApp,
+  initialWorkbenchAppModalValues,
+  type WorkbenchAppEnv,
+  type WorkbenchAppProps,
+} from "../app-ui.ts";
 import { BotWorker, extractCapturableEvents } from "../worker.ts";
 import {
   FakeConversation,
@@ -164,8 +172,8 @@ describe("PR-12 event capture (server sole writer)", () => {
         ["bot", "tool_result"],
       ],
     );
-    assert.equal(drafts[1]?.dedupeKey, "toolcall:tc-77");
-    assert.equal(drafts[3]?.dedupeKey, "toolresult:tc-77");
+    assert.equal(drafts[1]?.dedupeKey, "toolcall:sess-x:tc-77");
+    assert.equal(drafts[3]?.dedupeKey, "toolresult:sess-x:tc-77");
     assert.equal(drafts[3]?.meta?.toolName, "memory_search");
     assert.match(drafts[1]?.content ?? "", /memory_search/);
     assert.equal(drafts[0]?.ts, new Date(3).toISOString());
@@ -210,8 +218,8 @@ describe("PR-12 worker capture hooks", () => {
       await gen.beforeRequest({ messages: conversation.active }, api, {});
       let seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
       try {
-        assert.ok(seed.findEventByDedupeKey("toolcall:tc-hook"), "tool call captured");
-        assert.ok(seed.findEventByDedupeKey("toolresult:tc-hook"), "tool result captured");
+        assert.ok(seed.findEventByDedupeKey(`toolcall:${sessionId}:tc-hook`), "tool call captured");
+        assert.ok(seed.findEventByDedupeKey(`toolresult:${sessionId}:tc-hook`), "tool result captured");
         const userHits = seed.memory_search({ query: "zzhook12" }).filter((h) => h.kind === "event");
         assert.equal(userHits.length, 2, "repeated beforeRequest did not duplicate (user msg + tool result carry the marker)");
       } finally {
@@ -469,18 +477,19 @@ describe("PR-12 skipped reflection + idle gating", () => {
     }
   });
 
-  it("idle sweep reflects only past the idle threshold and only with new material", async () => {
-    let nowMs = Date.parse("2026-12-25T00:05:00.000Z");
+  it("idle reflection triggers ONLY on a new episode or bookmark — never on raw/UI audit events (QA P1)", async () => {
+    const t0 = Date.now();
+    let nowMs = t0;
     let calls = 0;
-    const anchor = { id: 0 };
     const reflectionModelCaller: ReflectionModelCaller = async (input) => {
       calls += 1;
-      const firstId = input.events[0]?.id ?? anchor.id;
-      anchor.id = firstId;
+      const firstId = input.events[0]?.id ?? 1;
       return `# 认知\n\n- 条目 [#e${firstId}]\n`;
     };
     const tmp = createTempWorkbench({
       reflectionModelCaller,
+      // Deterministic segmentation only: never spawn the one-shot host path here.
+      segmentModelCaller: async () => null,
       clock: () => nowMs,
       reflectionIdleMs: 120_000,
       chatSegmentIdleMs: 600_000,
@@ -492,42 +501,69 @@ describe("PR-12 skipped reflection + idle gating", () => {
           {
             actor: "user",
             kind: "message",
-            content: "空闲门槛事件 zzidle12",
-            ts: "2026-12-25T00:00:00.000Z",
-            dedupeKey: "msg:idle:1",
+            content: "空闲门槛事件 zzidlegate12",
+            ts: new Date(t0).toISOString(),
+            dedupeKey: "msg:idle-gate:1",
           },
         ],
       });
-      // 5 minutes idle: past the 2-minute reflection threshold,
-      // before the 10-minute segment threshold — reflect directly.
-      const first = await tmp.server.sweepIdleMemory(nowMs);
-      assert.equal(calls, 1);
-      assert.equal(first[0]?.status, "succeeded");
 
-      // Nothing new: a second sweep must not call the model again.
-      await tmp.server.sweepIdleMemory(nowMs);
+      // (a) Raw chat event only, idle past the reflection threshold but
+      // before the segment threshold: NO reflection (no episode, no bookmark).
+      nowMs = t0 + 5 * 60_000;
+      let views = await tmp.server.sweepIdleMemory(nowMs);
+      assert.equal(calls, 0, "raw non-bookmark events alone never trigger idle reflection");
+      assert.equal(views[0]?.pendingEvents, 1);
+      assert.equal(views[0]?.pendingBookmarks, 0);
+      assert.equal(views[0]?.pendingEpisodes, 0);
+
+      // (b) A UI-written audit event (manual cognition save) adds another
+      // raw event but still no episode/bookmark: still no reflection.
+      await tmp.server.saveCognition("planner", "# 认知\n\n- 手写条目 zzidlegate12\n");
+      nowMs = Date.now() + 3 * 60_000;
+      views = await tmp.server.sweepIdleMemory(nowMs);
+      assert.equal(calls, 0, "UI audit/state events never trigger idle reflection");
+      assert.equal(views[0]?.pendingEvents, 2);
+
+      // (c) A new BOOKMARK past the cursor DOES trigger idle reflection
+      // once the Bot has been idle past the reflection threshold.
+      const bookmarkAt = Date.now();
+      await tmp.server.memoryTool(sessionId, "memory_bookmark", {
+        note: "记住：验收口径以三条检查为准 zzidlegate12",
+      });
+      nowMs = bookmarkAt + 3 * 60_000;
+      views = await tmp.server.sweepIdleMemory(nowMs);
+      assert.equal(calls, 1, "a new bookmark triggers idle reflection");
+      assert.equal(views[0]?.status, "succeeded");
+      assert.equal(views[0]?.pendingBookmarks, 0);
+
+      // (d) Nothing new: no further model calls.
+      views = await tmp.server.sweepIdleMemory(nowMs);
       assert.equal(calls, 1, "no new material, no model call");
 
-      // New event 1 minute ago: below the reflection idle threshold.
-      nowMs = Date.parse("2026-12-25T00:06:00.000Z");
+      // (e) A new ordinary turn reflects exactly once, after segmentation
+      // turns it into an episode (past the 10-minute segment threshold) —
+      // not once per raw event at the 2-minute reflection threshold.
+      const turnAt = Date.now();
       await tmp.server.captureEvents(sessionId, {
         events: [
           {
             actor: "user",
             kind: "message",
-            content: "刚说的话 zzidle12",
-            ts: "2026-12-25T00:05:00.000Z",
-            dedupeKey: "msg:idle:2",
+            content: "新一轮讨论 zzidlegate12",
+            ts: new Date(turnAt).toISOString(),
+            dedupeKey: "msg:idle-gate:2",
           },
         ],
       });
-      const gated = await tmp.server.sweepIdleMemory(nowMs);
-      assert.equal(calls, 1, "not idle long enough yet");
-      assert.equal(gated[0]?.pendingEvents, 1);
-
-      nowMs = Date.parse("2026-12-25T00:10:00.000Z");
+      nowMs = turnAt + 3 * 60_000;
       await tmp.server.sweepIdleMemory(nowMs);
-      assert.equal(calls, 2, "past the threshold it reflects again");
+      assert.equal(calls, 1, "raw turn at +3m: still no reflection before segmentation");
+      nowMs = turnAt + 11 * 60_000;
+      views = await tmp.server.sweepIdleMemory(nowMs);
+      assert.equal(calls, 2, "the segmented episode triggers exactly one reflection");
+      assert.equal(views[0]?.status, "succeeded");
+      assert.equal(views[0]?.pendingEpisodes, 0);
     } finally {
       tmp.cleanup();
     }
@@ -689,6 +725,19 @@ describe("PR-12 cognition panel controls (presentational)", () => {
           status: "dismissed",
           createdAt: "2026-12-25T00:00:00.000Z",
         },
+        {
+          id: "pc_ok",
+          scope: "bot",
+          type: "proposal",
+          suggestedLayer: "bot",
+          suggestedText: "已批准的约定 zz",
+          conventionEventId: null,
+          conventionExcerpt: "已批准的约定 zz",
+          suspicion: "已批准",
+          evidenceEventIds: [44],
+          status: "confirmed",
+          createdAt: "2026-12-25T00:00:00.000Z",
+        },
       ],
       episodes: [
         {
@@ -764,6 +813,10 @@ describe("PR-12 cognition panel controls (presentational)", () => {
     assert.match(text, /批准写入约定/);
     assert.match(text, /忽略\/驳回/);
     assert.match(text, /证据来源.*\[#e41\]/);
+    assert.match(text, /已批准/, "confirmed renders localized in Chinese mode");
+    assert.match(text, /已忽略/, "dismissed renders localized in Chinese mode");
+    assert.doesNotMatch(text, /\bconfirmed\b/, "raw enum never leaks into zh UI");
+    assert.doesNotMatch(text, /\bdismissed\b/, "raw enum never leaks into zh UI");
 
     const approveButtons = findByProp(tree, "data-pending-approve");
     assert.equal(approveButtons.length, 2, "both open checks can be approved; the dismissed one cannot");
@@ -800,5 +853,280 @@ describe("PR-12 cognition panel controls (presentational)", () => {
     (saveButtons[0]?.props["onClick"] as () => void)();
     assert.deepEqual(saved, [["planner", "# 认知\n\n- 当前条目 [#e41]\n"]]);
     assert.ok(findByProp(tree, "data-cognition-editor").length === 1);
+  });
+});
+
+
+// -- QA Round 1 regressions ---------------------------------------------------
+
+describe("QA Round 1 P2: session-scoped tool dedupe keys", () => {
+  it("identical toolCallId in two sessions captures cleanly on both", async () => {
+    const messages: Message[] = [
+      { role: "system", content: "SYS", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc-same", name: "memory_search", arguments: { query: "x" } }],
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "tc-same",
+        toolName: "memory_search",
+        content: [{ type: "text", text: "结果 zzqa1" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ] as Message[];
+    const draftsA = extractCapturableEvents(messages, "sess-a");
+    const draftsB = extractCapturableEvents(messages, "sess-b");
+    assert.equal(draftsA.find((d) => d.kind === "tool_call")?.dedupeKey, "toolcall:sess-a:tc-same");
+    assert.equal(draftsB.find((d) => d.kind === "tool_call")?.dedupeKey, "toolcall:sess-b:tc-same");
+    assert.equal(draftsA.find((d) => d.kind === "tool_result")?.dedupeKey, "toolresult:sess-a:tc-same");
+
+    const tmp = createTempWorkbench();
+    try {
+      const a = await setupBot(tmp, "planner");
+      const b = await setupBot(tmp, "reviewer");
+      const capA = await tmp.server.captureEvents(a.sessionId, {
+        events: extractCapturableEvents(messages, a.sessionId),
+      });
+      const capB = await tmp.server.captureEvents(b.sessionId, {
+        events: extractCapturableEvents(messages, b.sessionId),
+      });
+      assert.equal(capA.captured, 2);
+      assert.equal(capB.captured, 2, "same toolCallId in another session is not a duplicate");
+      assert.ok(!capA.eventIds.some((id) => capB.eventIds.includes(id)), "distinct rows written");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("QA Round 1 P2: pending-check resolution is UI-only", () => {
+  it("no model-side tool or worker-bridge method can confirm/dismiss pending checks", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { sessionId } = await setupBot(tmp);
+      const worker = new BotWorker({
+        sessionId,
+        bridge: tmp.server,
+        harness: new FakeHarness(
+          new FakeConversation(sessionId, [{ role: "system", content: "SYS", timestamp: 1 }]),
+        ),
+      });
+      const toolNames = worker.extension().tools?.map((tool) => tool.name) ?? [];
+      assert.ok(
+        !toolNames.some((name) => /pending|approve|dismiss|confirm|resolve/i.test(name)),
+        `model tools must not expose pending-check resolution: ${toolNames.join(",")}`,
+      );
+      assert.ok(!(WORKBENCH_BRIDGE_METHODS as readonly string[]).includes("resolvePendingCheck"));
+      assert.ok(!(WORKBENCH_BRIDGE_METHODS as readonly string[]).includes("saveCognition"));
+      assert.ok(WORKBENCH_UI_METHODS.includes("resolvePendingCheck"));
+      const workerSide = workbenchBridgeImplementation(tmp.server);
+      assert.deepEqual(Object.keys(workerSide).sort(), [...WORKBENCH_BRIDGE_METHODS].sort());
+      assert.ok(!("resolvePendingCheck" in workerSide));
+      await assert.rejects(
+        () => tmp.server.memoryTool(sessionId, "resolve_pending_check" as never, {} as never),
+        /Unknown memory tool/,
+      );
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+
+// -- QA Round 1 P1: standalone app pending-check card + badges ----------------
+
+describe("QA Round 1 P1: standalone app pending checks", () => {
+  const HEADER: BotHeaderView = {
+    botId: "pm",
+    workspaceId: "ws-a",
+    sessionId: "sess-pm",
+    part: 2,
+    epoch: 3,
+    contextTokens: 100,
+    usableTokens: 1000,
+    percent: 10,
+    pendingRollover: false,
+  };
+  const SNAPSHOT: WorkbenchSnapshot = {
+    workspaces: [
+      {
+        workspace: {
+          workspaceId: "ws-a",
+          name: "Alpha",
+          dir: "/home/me/proj-a",
+          defaultDevModel: "dev-model",
+          defaultReviewModel: null,
+          agentsMdPath: null,
+        },
+        bots: [
+          {
+            bot: {
+              botId: "pm",
+              name: "PM",
+              role: "steward",
+              workspaceId: "ws-a",
+              mainModel: "main-model",
+              reflectModel: null,
+              sessionId: "sess-pm",
+            },
+            session: null,
+            executions: [],
+          },
+        ],
+        agentSessions: [],
+      },
+    ],
+  };
+  const PANEL: CognitionPanelView = {
+    botId: "pm",
+    current: "# 认知\n- 条目 [#e41]\n",
+    history: [],
+    pendingChecks: [
+      {
+        id: "pc_prop",
+        scope: "bot",
+        type: "proposal",
+        suggestedLayer: "workspace",
+        suggestedText: "不要 force push。",
+        conventionEventId: null,
+        conventionExcerpt: "不要 force push。",
+        suspicion: "硬规矩书签",
+        evidenceEventIds: [41],
+        status: "open",
+        createdAt: "2026-12-25T00:00:00.000Z",
+      },
+      {
+        id: "pc_ok",
+        scope: "bot",
+        type: "conflict",
+        conventionEventId: 9,
+        conventionExcerpt: "已批准条目",
+        suspicion: "已批准",
+        evidenceEventIds: [42],
+        status: "confirmed",
+        createdAt: "2026-12-25T00:00:00.000Z",
+      },
+      {
+        id: "pc_no",
+        scope: "bot",
+        type: "conflict",
+        conventionEventId: 9,
+        conventionExcerpt: "已忽略条目",
+        suspicion: "已忽略",
+        evidenceEventIds: [43],
+        status: "dismissed",
+        createdAt: "2026-12-25T00:00:00.000Z",
+      },
+    ],
+  };
+
+  function appProps(overrides: Partial<WorkbenchAppProps> = {}): WorkbenchAppProps {
+    return {
+      snapshot: SNAPSHOT,
+      selection: { kind: "bot", botId: "pm" },
+      search: "",
+      wsFilter: null,
+      showBotSessions: true,
+      expandedBots: [],
+      mode: "chat",
+      inspTab: "session",
+      memTab: "cog",
+      inspectorOpen: true,
+      theme: "light",
+      header: HEADER,
+      conventions: { botId: "pm", content: "- be kind" },
+      conventionsDraft: null,
+      cognition: PANEL,
+      selectedHistoryName: "",
+      pendingChecksDone: [],
+      handoffBotId: "",
+      nativeView: null,
+      homeHref: "/",
+      error: null,
+      notice: null,
+      rolloverNotice: null,
+      paletteOpen: false,
+      paletteQuery: "",
+      paletteHighlight: 0,
+      paletteItems: [],
+      modal: null,
+      modalValues: initialWorkbenchAppModalValues,
+      locale: "zh",
+      ...overrides,
+    };
+  }
+
+  it("badges count only open checks; resolved statuses are localized in zh", () => {
+    const tree = WorkbenchApp(appProps(), {
+      h: descriptorElementFactory satisfies ElementFactory,
+      locale: "zh",
+      icons: {},
+    });
+    const badges = findByProp(tree, "data-pending-open-count");
+    assert.ok(badges.length >= 2, "inspector tab badge + session card count both render");
+    for (const badge of badges) {
+      assert.equal(textOf(badge).trim(), "1", "only the single open check is counted");
+    }
+    const text = textOf(tree);
+    assert.match(text, /已批准/);
+    assert.match(text, /已忽略/);
+    assert.doesNotMatch(text, /\bconfirmed\b/);
+    assert.doesNotMatch(text, /\bdismissed\b/);
+  });
+
+  it("clicking the proposal textarea stops propagation and never toggles completion", () => {
+    const toggled: string[] = [];
+    const approved: unknown[] = [];
+    const env: WorkbenchAppEnv = {
+      h: descriptorElementFactory satisfies ElementFactory,
+      locale: "zh",
+      icons: {},
+      onTogglePendingCheck: (checkId) => void toggled.push(checkId),
+      onApprovePendingCheck: (botId, checkId, layer, text) => void approved.push([botId, checkId, layer, text]),
+      onDismissPendingCheck: () => {},
+      onPendingDraft: () => {},
+    };
+    const tree = WorkbenchApp(appProps(), env);
+
+    const textarea = findByProp(tree, "data-pending-text").find(
+      (entry) => entry.props["data-pending-text"] === "pc_prop",
+    );
+    assert.ok(textarea, "proposal text editor renders for the open proposal");
+    const onClick = textarea.props["onClick"];
+    assert.equal(typeof onClick, "function", "textarea swallows clicks before they bubble to the card row");
+    let stopped = 0;
+    (onClick as (event: { stopPropagation?: () => void }) => void)({
+      stopPropagation: () => {
+        stopped += 1;
+      },
+    });
+    assert.equal(stopped, 1, "textarea click stops propagation");
+    assert.deepEqual(toggled, [], "editing the wording never toggles the card done state");
+    assert.deepEqual(approved, [], "editing the wording never approves");
+
+    // The row's own click still toggles the local done marker (unchanged),
+    // and Approve remains the only path that changes check status.
+    const row = findByProp(tree, "data-pending-check").find(
+      (entry) => entry.props["data-pending-check"] === "pc_prop",
+    );
+    assert.ok(row);
+    (row.props["onClick"] as () => void)();
+    assert.deepEqual(toggled, ["pc_prop"]);
+
+    const approve = findByProp(tree, "data-pending-approve").find(
+      (entry) => entry.props["data-pending-approve"] === "pc_prop",
+    );
+    assert.ok(approve);
+    let approveStopped = 0;
+    (approve.props["onClick"] as (event: { stopPropagation?: () => void }) => void)({
+      stopPropagation: () => {
+        approveStopped += 1;
+      },
+    });
+    assert.equal(approveStopped, 1);
+    assert.deepEqual(approved, [["pm", "pc_prop", "workspace", "不要 force push。"]]);
   });
 });

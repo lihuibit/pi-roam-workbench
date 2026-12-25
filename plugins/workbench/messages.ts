@@ -190,7 +190,7 @@ const en = {
   currentVersion: "Current",
   rollbackToVersion: "Roll back to this version",
   rolledBackMsg: "Rolled back",
-  rollbackNote: "Rollback creates a new Epoch; history is kept",
+  rollbackNote: "Rollback archives the current cognition and restores the selected version, effective on the next turn",
   currentSegment: "Current segment",
   compactionThreshold: "Compaction threshold",
   autoCompaction: "Auto compaction",
@@ -223,6 +223,9 @@ const en = {
   reflectModelLabel: "Reflection model",
   noEventsInEpisode: "No raw events in this range",
   cognitionSavedMsg: "Cognition saved",
+  pendingOpen: "Open",
+  pendingConfirmed: "Approved",
+  pendingDismissed: "Dismissed",
 } as const;
 
 const zh: Record<keyof typeof en, string> = {
@@ -400,7 +403,7 @@ const zh: Record<keyof typeof en, string> = {
   currentVersion: "当前",
   rollbackToVersion: "回滚到此版本",
   rolledBackMsg: "已回滚",
-  rollbackNote: "回滚会生成新的 Epoch，历史不会删除",
+  rollbackNote: "回滚会先归档当前认知，再恢复所选版本，下一轮生效",
   currentSegment: "当前段",
   compactionThreshold: "压缩阈值",
   autoCompaction: "自动压缩",
@@ -432,6 +435,9 @@ const zh: Record<keyof typeof en, string> = {
   reflectModelLabel: "整理模型",
   noEventsInEpisode: "该区间无原始事件",
   cognitionSavedMsg: "认知已保存",
+  pendingOpen: "待确认",
+  pendingConfirmed: "已批准",
+  pendingDismissed: "已忽略",
 };
 
 export const messages = { en, zh } as const;

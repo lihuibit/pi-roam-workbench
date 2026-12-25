@@ -22,6 +22,7 @@ import type {
   CreateWorkspaceBotInput,
   EventRecord,
   LayeredConventionsView,
+  PendingCheck,
   ReflectionStatusView,
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
@@ -1051,6 +1052,21 @@ export function reflectionStatusLabel(
   }
 }
 
+/** Localized label for a pending-check status (raw enum strings never reach the UI). */
+export function pendingCheckStatusLabel(
+  status: PendingCheck["status"],
+  m: (typeof messages)[MessageLocale],
+): string {
+  switch (status) {
+    case "confirmed":
+      return m.pendingConfirmed;
+    case "dismissed":
+      return m.pendingDismissed;
+    default:
+      return m.pendingOpen;
+  }
+}
+
 /** Per-check editor drafts (PR-12): chosen layer and/or tweaked convention text. */
 export interface PendingCheckDraft {
   readonly layer?: ConventionLayer | undefined;
@@ -1287,7 +1303,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
         ),
       );
     }
-    parts.push(h("div", { style: smallLabelStyle }, check.status));
+    parts.push(h("div", { style: smallLabelStyle }, pendingCheckStatusLabel(check.status, m)));
     return h("div", { "data-pending-check": check.id, key: check.id, style: { marginBottom: 8 } }, ...parts);
   });
 
