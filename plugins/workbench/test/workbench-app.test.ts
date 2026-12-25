@@ -33,8 +33,8 @@ import {
   type WorkbenchAppProps,
 } from "../app-ui.ts";
 import { registerWorkbenchApp, registerWorkbenchWeb } from "../ui.ts";
-import { ComposerPartsToken, SessionPartsToken, buildSidePartEntry, descriptorElementFactory } from "../web-host.ts";
-import { BotComposerBadgeWrapper, WorkbenchAppWrapper, notifyWorkbenchRefresh, type WebWrapperDeps } from "../web-wrappers.ts";
+import { ComposerPartsToken, SessionPartsToken, WorkbenchStandaloneProvider, buildSidePartEntry, descriptorElementFactory } from "../web-host.ts";
+import { BotComposerBadgeWrapper, BotSessionHeaderWrapper, WorkbenchAppWrapper, notifyWorkbenchRefresh, type WebWrapperDeps } from "../web-wrappers.ts";
 
 // ---------------------------------------------------------------------------
 // Descriptor walking
@@ -589,6 +589,10 @@ function fakeDeps(hooks: FakeHooks, plain: Plain, extra: Partial<WebWrapperDeps>
     useState: hooks.useState,
     useEffect: hooks.useEffect,
     useCommand: () => undefined,
+    // Coding-App default: not inside the standalone Workbench App.
+    // (Without this injection the real React useContext would fire
+    // outside a React render in descriptor suites under the peer.)
+    useContext: () => false,
     createElement: descriptorElementFactory,
     ...extra,
   };
@@ -1019,6 +1023,164 @@ describe("PR #10 QA: conventionsDraft preserved across background refresh; reset
       saveCalls.map((call) => call.args),
       [{ botId: "qa", content: "- qa edit" }],
     );
+  });
+});
+
+
+
+// ---------------------------------------------------------------------------
+// QA round 2: standalone context suppression, Elanor-scoped dark theme,
+// titlebar-end clearance, placed-frame chrome hiding, toast copy.
+// ---------------------------------------------------------------------------
+
+describe("PR #10 QA R2: WorkbenchStandaloneContext suppresses duplicated Coding panels", () => {
+  const r2plain = (): Plain => ({
+    botHeader: async () => HEADER,
+    readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+    cognitionPanel: async () => COGNITION,
+    workbenchSnapshot: async () => SNAPSHOT,
+  });
+
+  it("BotSessionHeaderWrapper and BotComposerBadgeWrapper render null when the context is true", async () => {
+    const hooks = new FakeHooks();
+    const deps = fakeDeps(hooks, r2plain(), {
+      locale: "en",
+      useContext: () => true,
+      useSessionSide: () => ({ open: () => undefined }),
+      useRegistry: () => [],
+    });
+    hooks.beginRender();
+    const header = BotSessionHeaderWrapper({ session: "sess-pm", conversation: "conv-1" }, deps);
+    assert.equal(header, null, "Bot header item suppressed inside the standalone app");
+    hooks.beginRender();
+    const badge = BotComposerBadgeWrapper({ where: { session: "sess-pm" } }, deps);
+    assert.equal(badge, null, "composer badge suppressed inside the standalone app");
+  });
+
+  it("both wrappers still render normally when the context is false (Coding App)", async () => {
+    const hooks = new FakeHooks();
+    const deps = fakeDeps(hooks, r2plain(), {
+      locale: "en",
+      useContext: () => false,
+      useSessionSide: () => ({ open: () => undefined }),
+      useRegistry: () => [],
+    });
+    hooks.beginRender();
+    BotSessionHeaderWrapper({ session: "sess-pm", conversation: "conv-1" }, deps);
+    hooks.runEffects();
+    await flush();
+    hooks.beginRender();
+    const header = BotSessionHeaderWrapper({ session: "sess-pm", conversation: "conv-1" }, deps);
+    assert.ok(findByData(header, "data-bot-header"), "Bot header renders in Coding App context");
+
+    hooks.beginRender();
+    BotComposerBadgeWrapper({ where: { session: "sess-pm" } }, deps);
+    hooks.runEffects();
+    await flush();
+    hooks.beginRender();
+    const badge = BotComposerBadgeWrapper({ where: { session: "sess-pm" } }, deps);
+    assert.ok(findByData(badge, "data-bot-composer-badge"), "badge renders in Coding App context");
+  });
+
+  it("WorkbenchAppWrapper-rooted tree carries the standalone provider with value true", async () => {
+    const hooks = new FakeHooks();
+    const deps = fakeDeps(hooks, r2plain(), { locale: "en", useRegistry: () => [] });
+    hooks.beginRender();
+    const tree = WorkbenchAppWrapper({}, deps) as Descriptor;
+    assert.equal(tree.type, WorkbenchStandaloneProvider, "app tree root is the standalone provider");
+    assert.equal(tree.props["value"], true, "provider value is true");
+    assert.ok(findByData(tree, "data-workbench-app"), "app renders below the provider");
+  });
+});
+
+describe("PR #10 QA R2: stylesheet scopes Elanor themes, reserves titlebar end, hides frame chrome", () => {
+  it("workbench-app.css carries the round-2 rules", () => {
+    const cssPath = join(dirname(fileURLToPath(import.meta.url)), "..", "workbench-app.css");
+    const css = readFileSync(cssPath, "utf8");
+    // Elanor semantic tokens scoped to BOTH Workbench themes so the
+    // embedded placed SessionFrame (transcript, fades, composer)
+    // follows the app theme, with native color-scheme to match.
+    assert.match(css, /\.wb-app\[data-theme="dark"\]\{color-scheme:dark;[^}]*--semantic-color-text-primary:/);
+    assert.match(css, /\.wb-app\[data-theme="light"\]\{color-scheme:light;[^}]*--semantic-color-text-primary:/);
+    assert.ok(css.includes("--semantic-color-background-canvas"), "canvas/background tokens scoped");
+    // Titlebar-end clearance for host chrome (Box pill/window controls).
+    assert.ok(css.includes("padding-right:calc(var(--titlebar-end-inset,128px) + 12px)"), "titlebar end clearance");
+    assert.ok(css.includes(".wb-titlebar"), "clearance applies to the app titlebar");
+    // Placed-frame chrome: its own header row (raw session names) and our
+    // memory pane cell are hidden inside the frame host.
+    assert.ok(css.includes(".wb-session-frame-host [data-coding-session-header]"), "placed frame header hidden");
+    assert.ok(css.includes(".wb-session-frame-host [data-coding-header-item]"), "frame header items hidden");
+    assert.ok(
+      css.includes('.wb-session-frame-host [data-coding-view="lihui.workbench.memory"]'),
+      "memory pane cell hidden inside the standalone frame",
+    );
+  });
+
+  it("app root carries wb-root alias and the native host carries wb-session-frame-host", () => {
+    const tree = WorkbenchApp(baseProps({ nativeView: "native-stub" }), baseEnv());
+    const root = findByData(tree, "data-workbench-app");
+    assert.ok(root);
+    assert.match(String(root.props["className"]), /(^| )wb-root( |$)/, "wb-root class present for theme scoping");
+    const host = findByData(tree, "data-native-view-host");
+    assert.ok(host);
+    assert.match(String(host.props["className"]), /wb-session-frame-host/, "frame host class present");
+  });
+});
+
+describe("PR #10 QA R2: created-session toast copy never duplicates 会话/Session", () => {
+  async function submitNewAgentSession(locale: "zh" | "en", title: string | null): Promise<string> {
+    const hooks = new FakeHooks();
+    const plain: Plain = {
+      workbenchSnapshot: async () => SNAPSHOT,
+      createWorkspaceAgentSession: async () => ({
+        sessionRecordId: "as-new",
+        workspaceId: "ws-a",
+        sessionId: "sess-new",
+        title,
+        status: "active",
+        createdAt: 1_700_000_100_000,
+        handedOffToBotId: null,
+      }),
+      readConventions: async () => ({ botId: "pm", content: "- be kind" }),
+      cognitionPanel: async () => COGNITION,
+      botHeader: async () => HEADER,
+    };
+    const deps = fakeDeps(hooks, plain, { locale, useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    render();
+    hooks.runEffects();
+    await flush();
+    let tree = render();
+    click(findByData(tree, "data-new-agent-session", "ws-a"));
+    tree = render();
+    click(findByData(tree, "data-modal-submit"));
+    await flush();
+    tree = render();
+    hooks.runEffects();
+    await flush();
+    tree = render();
+    return textOf(tree);
+  }
+
+  it("zh untitled: 已新建 Agent 会话 with no 会话 会话 duplication", async () => {
+    const text = await submitNewAgentSession("zh", null);
+    assert.ok(text.includes("已新建 Agent 会话"), "zh toast uses the Agent Session phrasing");
+    assert.ok(!text.includes("会话 会话"), "no duplicated 会话 in the toast");
+  });
+
+  it("en untitled: Created Agent Session with no Session Session duplication", async () => {
+    const text = await submitNewAgentSession("en", null);
+    assert.ok(text.includes("Created Agent Session"), "en toast uses the Agent Session phrasing");
+    assert.ok(!text.includes("Session Session"), "no duplicated Session in the toast");
+  });
+
+  it("titled sessions append the user title once", async () => {
+    const zhText = await submitNewAgentSession("zh", "Fix login");
+    assert.ok(zhText.includes("已新建 Agent 会话: Fix login"), "zh toast carries the title once");
+    assert.ok(!zhText.includes("会话 会话"), "no duplication with a title either");
   });
 });
 

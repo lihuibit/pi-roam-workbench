@@ -149,6 +149,10 @@ function fakeDeps(
     useState: hooks.useState,
     useEffect: hooks.useEffect,
     useCommand: () => undefined,
+    // Coding-App default: not inside the standalone Workbench App.
+    // (Without this injection the real React useContext would fire
+    // outside a React render in descriptor suites under the peer.)
+    useContext: () => false,
     createElement: descriptorElementFactory,
     ...extra,
   };

@@ -937,7 +937,7 @@ export function WorkbenchCenter(props: WorkbenchAppProps, env: WorkbenchAppEnv):
     { className: "wb-center", "data-workbench-center": "" },
     h("div", { className: "wb-ctx-h", "data-workbench-ctx": "" }, ...headChildren),
     body !== null
-      ? h("div", { className: "wb-native-view", "data-native-view-host": props.mode }, body)
+      ? h("div", { className: "wb-native-view wb-session-frame-host", "data-native-view-host": props.mode }, body)
       : h(
           "div",
           { className: "wb-stream", "data-workbench-fallback": "" },
@@ -1823,7 +1823,7 @@ export function WorkbenchApp(props: WorkbenchAppProps, env: WorkbenchAppEnv): un
   return h(
     "div",
     {
-      className: "wb-app",
+      className: "wb-app wb-root",
       "data-workbench-app": "",
       "data-theme": props.theme,
       "data-locale": resolveWorkbenchLocale(props.locale ?? env.locale),

@@ -272,6 +272,47 @@ export const elementFactory: ElementFactory =
     ? (reactPeer["createElement"] as ElementFactory)
     : descriptorElementFactory;
 
+/** React's `useContext` when the host React loaded (wrappers only). */
+export const realUseContext: ((context: unknown) => unknown) | undefined =
+  typeof reactPeer?.["useContext"] === "function"
+    ? (reactPeer["useContext"] as (context: unknown) => unknown)
+    : undefined;
+
+/**
+ * Headless stand-in for the standalone-app context provider (descriptor
+ * tests never invoke function components; a real React page always has
+ * `createContext`).
+ */
+export function FallbackStandaloneProvider(props: { children?: unknown }): unknown {
+  return props?.children ?? null;
+}
+
+/**
+ * Whether the mounting surface is the standalone Workbench App (QA round
+ * 2): inside it, the Coding App's Bot header item, memory side pane and
+ * composer badge must NOT mount — the app's own right inspector already
+ * shows that state, and the placed `SessionFrame` would otherwise crush
+ * the transcript with duplicate panels. Provided `true` only by
+ * `WorkbenchAppWrapper`; `false` (default) in the Coding App, where all
+ * three wrappers render normally. Created once from the host React
+ * (member call, `this` preserved); headlessly a structural fallback.
+ */
+export const WorkbenchStandaloneContext: { Provider: unknown } = ((): { Provider: unknown } => {
+  const createContext = (reactPeer as { createContext?: unknown } | undefined)?.createContext;
+  if (typeof createContext === "function") {
+    const created = (reactPeer as { createContext: (value: boolean) => unknown }).createContext(false) as {
+      Provider?: unknown;
+    } | null;
+    if (created !== null && typeof created === "object" && "Provider" in created) {
+      return { Provider: created.Provider };
+    }
+  }
+  return { Provider: FallbackStandaloneProvider };
+})();
+
+/** The standalone context's provider component (see above). */
+export const WorkbenchStandaloneProvider: unknown = WorkbenchStandaloneContext.Provider;
+
 /** React's `useState`/`useEffect` when the host React loaded (wrappers only). */
 export const reactHooks: {
   useState?: (initial: unknown) => [unknown, (next: unknown) => void];

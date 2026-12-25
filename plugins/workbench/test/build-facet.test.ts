@@ -163,6 +163,10 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
       assert.ok(/\[data-theme="?dark"?\]/.test(cssText), "css asset carries the dark theme rules (minified or not)");
       assert.ok(cssText.includes(".wb-langseg"), "css asset carries the locale segment styles");
       assert.ok(
+        cssText.includes("--semantic-color-text-primary") && cssText.includes("color-scheme:dark"),
+        "css asset carries the Elanor semantic dark scope for embedded native views",
+      );
+      assert.ok(
         !String(built.source ?? "").includes("<style"),
         "built web script contains no inline <style> (CSP-safe)",
       );

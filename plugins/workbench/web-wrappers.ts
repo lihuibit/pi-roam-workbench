@@ -56,7 +56,10 @@ import {
   SessionPartsToken,
   TerminalsPanePart,
   WorkbenchMemorySideToken,
+  WorkbenchStandaloneContext,
+  WorkbenchStandaloneProvider,
   realMainConversationOf,
+  realUseContext,
   realUseRegistry,
   workbenchHomeHref,
   workbenchWebIcon,
@@ -90,6 +93,20 @@ import {
 const workbenchRefreshListeners = new Set<() => void>();
 
 /** Subscribe to workbench refreshes; returns the unsubscribe function. */
+/**
+ * Whether this mount sits inside the standalone Workbench App (see
+ * `WorkbenchStandaloneContext` in `web-host.ts`): the Bot header item,
+ * the memory side pane and the composer badge render `null` there
+ * (the app's inspector owns that state; the placed frame must stay a
+ * clean transcript + composer). The context value is stable for a
+ * mount's lifetime, so reading it top-level and returning `null` when
+ * true keeps hook order consistent within the instance.
+ */
+function readStandaloneContext(deps: WebWrapperDeps): boolean {
+  const useContextHook = deps.useContext ?? realUseContext;
+  return useContextHook === undefined ? false : useContextHook(WorkbenchStandaloneContext) === true;
+}
+
 export function subscribeWorkbenchRefresh(listener: () => void): () => void {
   workbenchRefreshListeners.add(listener);
   return () => {
@@ -115,6 +132,8 @@ export interface WebWrapperDeps {
   useHeld?: ((contract: unknown, params: unknown, read: readonly string[]) => unknown) | undefined;
   useCommand?: ((cmd: unknown, handler: unknown) => void) | undefined;
   useLinks?: (() => { open?: (target: unknown) => void } | undefined) | undefined;
+  /** `useContext` override (tests); production uses the host React hook. */
+  useContext?: ((context: unknown) => unknown) | undefined;
   /** `useSessionSide` override (tests); production uses the peer hook. */
   useSessionSide?: (() => { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined) | undefined;
   useState?: (<T>(initial: T) => [T, (next: T) => void]) | undefined;
@@ -355,6 +374,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   if (hooks === null) return null;
   const { h, useStateHook, useEffectHook } = hooks;
   const locale = resolveWorkbenchLocale(props.locale ?? deps.locale);
+  if (readStandaloneContext(deps)) return null;
   // Top-level `useHeld` (host hook presence is a module constant in a
   // real page, so this runs unconditionally in the same order on every
   // render): `[]` subscribes no state members up front; the ready hold's
@@ -772,6 +792,7 @@ export function BotComposerBadgeWrapper(props: BotComposerBadgeWrapperProps, dep
   if (hooks === null) return null;
   const { h, useStateHook, useEffectHook } = hooks;
   const locale = resolveWorkbenchLocale(props.locale ?? deps.locale);
+  if (readStandaloneContext(deps)) return null;
   const sessionId = props.where?.session ?? props.session;
   // Top-level hooks (see the file head): `useHeld` first with `[]`
   // subscribed members, then the session-area opener.
@@ -1248,7 +1269,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         input: { workspaceId, title: title === "" ? null : title },
       })) as CreatedWorkspaceAgentSession | null;
       if (created !== null) {
-        setNotice(`${m.createdSession} ${created.title ?? m.sessionDefaultPrefix}`);
+        setNotice(created.title !== null ? `${m.createdSession}: ${created.title}` : m.createdSession);
         setSelection({ kind: "agent", workspaceId, sessionRecordId: created.sessionRecordId });
       }
       setModal(null);
@@ -1470,7 +1491,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     if (icon !== undefined) icons[name] = icon;
   }
 
-  return WorkbenchApp(
+  const renderedTree = WorkbenchApp(
     {
       locale,
       theme,
@@ -1579,4 +1600,8 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onCloseModal: () => setModal(null),
     },
   );
+  // Everything mounted below this root (the placed SessionFrame's Bot
+  // header item, memory side pane and composer badge) reads this
+  // context and stands down; the app's own inspector owns that state.
+  return h(WorkbenchStandaloneProvider as never, { value: true }, renderedTree);
 }
