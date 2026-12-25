@@ -27,6 +27,7 @@
 // the send succeeds). `cancelled` is a lock reconciliation never breaks.
 
 import {
+  MAX_COGNITION_HISTORY,
   openMemory,
   type BotSessionRecord,
   type DelegationRecord,
@@ -46,7 +47,17 @@ import {
 } from "../../packages/memory-core/src/index.ts";
 import {
   MEMORY_TOOL_NAMES,
+  WorkbenchUiContract,
+  type BotHeaderView,
   type BotRecord,
+  type CognitionPanelView,
+  type CognitionRollbackResult,
+  type ConventionsView,
+  type CreateWorkspaceBotInput,
+  type SaveConventionsResult,
+  type WorkbenchBotView,
+  type WorkbenchSnapshot,
+  type WorkbenchUiMethodName,
   type CancelDelegationInput,
   type CheckDelegationInput,
   type CheckDelegationResult,
@@ -114,6 +125,12 @@ export const DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS = 1_000;
  * that simply has not begun processing yet.
  */
 export const DEFAULT_DELEGATION_STARTUP_GRACE_MS = 30_000;
+
+/** Recent executions per Bot carried in one sidebar snapshot. */
+export const SNAPSHOT_EXECUTIONS_PER_BOT = 20;
+
+/** History versions shown (and kept) in the cognition panel. */
+export const MAX_HISTORY_SHOWN = MAX_COGNITION_HISTORY;
 
 export interface WorkbenchServerOptions {
   /** Defaults to `~/.config/pi/workbench/` (see `WorkbenchStore`). */
@@ -860,6 +877,155 @@ export class WorkbenchServer implements WorkbenchBridge {
     return this.delegationView(memory, current, error);
   }
 
+  // -- Browser UI bridge (PR-6, sole writer) --------------------------------
+  // Reached ONLY through `WorkbenchUiContract` (a separate remote contract
+  // from the model-side `WorkbenchBridge`): these methods are never
+  // exposed to Bot workers or their tools, which is what keeps
+  // `conventions.md` user-writable-only. The server stays the sole
+  // writer of both databases; the browser never opens a file directly.
+
+  /** The sidebar snapshot: workspaces grouped with their Bots, steward sessions, and recent executions. */
+  async workbenchSnapshot(): Promise<WorkbenchSnapshot> {
+    const workspaces = this.store.listWorkspaces().map((workspace) => {
+      const bots = this.store
+        .listBots()
+        .filter((bot) => bot.workspaceId === workspace.workspaceId)
+        .map((bot) => this.workbenchBotView(bot));
+      return { workspace, bots };
+    });
+    return { workspaces };
+  }
+
+  private workbenchBotView(bot: BotRecord): WorkbenchBotView {
+    const { memory } = this.memoryFor(bot.botId);
+    const executions = memory
+      .listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT })
+      .map((row) => ({
+        execId: row.exec_id,
+        execSession: row.exec_session,
+        role: row.role,
+        status: row.status,
+        delivered: row.delivered !== 0,
+        createdAt: row.created_at,
+      }));
+    return { bot, session: memory.getBotSession() ?? null, executions };
+  }
+
+  /**
+   * The session header for one Bot session (reverse-resolved by
+   * `sessionId`; a non-Bot session throws, so the header renders
+   * nothing there). Context usage comes from the injected host source
+   * when present, else the steward's last recorded base; unknown
+   * figures stay `null`, never fabricated zeroes.
+   */
+  async botHeader(sessionId: string): Promise<BotHeaderView> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const session = this.requireBotSession(memory, bot.botId);
+    let contextTokens: number | null = null;
+    if (this.contextUsage) {
+      try {
+        contextTokens = (await this.contextUsage(bot)) ?? null;
+      } catch {
+        contextTokens = null;
+      }
+    }
+    if (contextTokens === null && session.base_tokens > 0) contextTokens = session.base_tokens;
+    const usableTokens: number | null = null;
+    return {
+      botId: bot.botId,
+      workspaceId: bot.workspaceId,
+      sessionId: bot.sessionId ?? sessionId,
+      part: session.part,
+      epoch: session.epoch,
+      contextTokens,
+      usableTokens,
+      percent:
+        contextTokens !== null && usableTokens !== null && usableTokens > 0
+          ? Math.min(100, Math.round((contextTokens / usableTokens) * 100))
+          : null,
+      pendingRollover: session.pending_rollover != null,
+    };
+  }
+
+  /**
+   * UI rollover request, scoped by the Bot's session: persists
+   * `pending_rollover` only. The Bot's worker executes the rollover at
+   * its next run-end/idle boundary — never mid-turn, never from here.
+   */
+  requestBotRolloverForSession(sessionId: string, reason = "manual"): BotSessionRecord {
+    const { bot } = this.memoryForSession(sessionId);
+    return this.requestBotRollover(bot.botId, reason && reason.trim().length > 0 ? reason : "manual");
+  }
+
+  /** The Bot's verbatim conventions text, for the user-only editor. */
+  async readConventions(botId: string): Promise<ConventionsView> {
+    const { memory } = this.memoryFor(botId);
+    return { botId, content: memory.readConventions() };
+  }
+
+  /**
+   * Save the user's conventions verbatim (UI bridge ONLY — there is
+   * deliberately no equivalent on the model-side worker bridge, and no
+   * memory/reflection path writes this file). An audit event records
+   * the save; the text itself lives only in `conventions.md`.
+   */
+  async saveConventions(botId: string, content: string): Promise<SaveConventionsResult> {
+    if (typeof content !== "string") throw new TypeError("saveConventions requires string content");
+    const { bot, memory } = this.memoryFor(botId);
+    memory.saveConventions(content);
+    const event = memory.append({
+      actor: "user",
+      kind: "conventions_saved",
+      content: `Conventions saved by the user (${content.length} chars)`,
+      sessionId: bot.sessionId ?? botId,
+      meta: { botId },
+    });
+    return { botId, content: memory.readConventions(), eventId: event.id };
+  }
+
+  /** The cognition panel: current text, the newest 5 history versions, and pending checks. */
+  async cognitionPanel(botId: string): Promise<CognitionPanelView> {
+    const { memory } = this.memoryFor(botId);
+    const names = memory.listCognitionHistory().slice(-MAX_HISTORY_SHOWN).reverse();
+    return {
+      botId,
+      current: memory.readCognition(),
+      history: names.map((name) => ({ name, content: memory.readCognitionHistoryEntry(name) })),
+      pendingChecks: memory.readPendingChecks(),
+    };
+  }
+
+  /**
+   * One-click rollback to a history version (UI bridge only): the
+   * replaced current cognition is snapshotted into history first
+   * (newest 5 kept), then the target becomes current. No epoch bump:
+   * the running epoch sees a delta tail, the next epoch the snapshot.
+   * Unknown/traversal names are refused by the files layer.
+   */
+  async rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult> {
+    const { memory } = this.memoryFor(botId);
+    memory.rollbackCognition(historyName);
+    return { botId, name: historyName, panel: await this.cognitionPanel(botId) };
+  }
+
+  /**
+   * The "新建工作区 / 新建 Bot" command's server half: register the
+   * workspace (reusing it when already registered) and its Bot, then
+   * create/bind the Bot's long-lived session exactly once.
+   */
+  async createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView> {
+    if (!input || typeof input !== "object" || !input.workspace || !input.bot) {
+      throw new TypeError("createWorkspaceBot requires { workspace, bot }");
+    }
+    const workspaceId = input.workspace.workspaceId;
+    if (!this.store.getWorkspace(workspaceId)) {
+      this.store.registerWorkspace(input.workspace);
+    }
+    this.store.registerBot({ ...input.bot, workspaceId });
+    const bot = await this.ensureBotSession(input.bot.botId);
+    return this.workbenchBotView(bot);
+  }
+
   /**
    * One serialized reconciliation sweep (directly callable in tests,
    * run on startup, and driven by `startDelegationReconciler`).
@@ -1576,12 +1742,66 @@ export function serveWorkbenchBridge(host: FacetHost, bridge: WorkbenchBridge): 
   host.serve(WorkbenchBridgeContract, () => workbenchBridgeImplementation(bridge));
 }
 
-/** The server facet (one per Pi): builds the server and serves its bridge contract. */
+/**
+ * The server surface behind the browser UI contract. `WorkbenchServer`
+ * satisfies it structurally; the one naming adaptation is rollover:
+ * the UI method is session-scoped (`requestBotRollover(sessionId)`),
+ * the server's own record-by-bot method keeps its PR-4 name/signature.
+ */
+export interface WorkbenchUiServer {
+  workbenchSnapshot(): Promise<WorkbenchSnapshot>;
+  botHeader(sessionId: string): Promise<BotHeaderView>;
+  requestBotRolloverForSession(sessionId: string, reason?: string): BotSessionRecord;
+  readConventions(botId: string): Promise<ConventionsView>;
+  saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
+  cognitionPanel(botId: string): Promise<CognitionPanelView>;
+  rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
+  createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
+}
+
+/** The UI bridge implementation served on `WorkbenchUiContract`, dispatching wire args to the server. */
+export function workbenchUiImplementation(
+  server: WorkbenchUiServer,
+): Record<WorkbenchUiMethodName, (args: Record<string, unknown>, context: object) => Promise<unknown>> {
+  return {
+    workbenchSnapshot: async () => server.workbenchSnapshot(),
+    botHeader: async (args) => server.botHeader(args.sessionId as string),
+    requestBotRollover: async (args) =>
+      server.requestBotRolloverForSession(
+        args.sessionId as string,
+        typeof args.reason === "string" && args.reason.length > 0 ? args.reason : "manual",
+      ),
+    readConventions: async (args) => server.readConventions(args.botId as string),
+    saveConventions: async (args) => server.saveConventions(args.botId as string, args.content as string),
+    cognitionPanel: async (args) => server.cognitionPanel(args.botId as string),
+    rollbackCognition: async (args) =>
+      server.rollbackCognition(args.botId as string, args.historyName as string),
+    createWorkspaceBot: async (args) =>
+      server.createWorkspaceBot(args.input as CreateWorkspaceBotInput),
+  };
+}
+
+/** Serve the UI bridge contract on this server host (browser UI only; never the worker bridge). */
+export function serveWorkbenchUi(host: FacetHost, server: WorkbenchUiServer): void {
+  host.serve(WorkbenchUiContract, () => workbenchUiImplementation(server));
+}
+
+/**
+ * The server facet (one per Pi): builds the server and serves its
+ * bridges — the worker bridge always, and the browser UI bridge when
+ * the built server exposes the UI surface (the production
+ * `WorkbenchServer` always does; bare test stubs may not).
+ */
 export function createServerFacet(
   makeServer: () => WorkbenchBridge = () => new WorkbenchServer(),
 ): Facet {
   return defineFacet((host, _self) => {
-    serveWorkbenchBridge(host, makeServer());
+    const bridge = makeServer();
+    serveWorkbenchBridge(host, bridge);
+    const candidate = bridge as Partial<WorkbenchUiServer>;
+    if (typeof candidate.workbenchSnapshot === "function") {
+      serveWorkbenchUi(host, candidate as WorkbenchUiServer);
+    }
   });
 }
 
@@ -1650,7 +1870,7 @@ export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}
     // Remote factory args are (params, principal, self) — or (params,
     // principal, admitted, self) for admitted contracts — so locate
     // the PartSelf among them instead of assuming a position.
-    host.serve(WorkbenchBridgeContract, (...args: unknown[]) => {
+    const ours = (...args: unknown[]): WorkbenchServer => {
       const self = args.find(
         (candidate): candidate is PartSelf =>
           candidate !== null &&
@@ -1659,8 +1879,12 @@ export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}
           typeof (candidate as PartSelf).get === "function",
       );
       server ??= buildProductionWorkbenchServer(self, options);
-      return workbenchBridgeImplementation(server);
-    });
+      return server;
+    };
+    host.serve(WorkbenchBridgeContract, (...args: unknown[]) =>
+      workbenchBridgeImplementation(ours(...args)),
+    );
+    host.serve(WorkbenchUiContract, (...args: unknown[]) => workbenchUiImplementation(ours(...args)));
   });
 }
 

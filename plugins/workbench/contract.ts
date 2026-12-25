@@ -4,6 +4,7 @@
 
 import { markDeclaredContract } from "./host.ts";
 import type {
+  PendingCheck,
   BotSessionRecord,
   DelegationRecord,
   DelegationRole,
@@ -505,5 +506,216 @@ export function createWorkbenchBridgeClient(
     delegateToAgent: (sessionId, input) => call("delegateToAgent", { sessionId, input }),
     checkDelegation: (sessionId, input) => call("checkDelegation", { sessionId, input }),
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Browser UI <-> server bridge (PR-6). The web facet talks to the server
+// ONLY through this contract (`lihui.workbench.ui`, v1, singleton on the
+// server host): sidebar snapshot, Bot session header, the conventions
+// editor, the cognition panel, manual rollover requests, and the
+// create-workspace/Bot command. It is deliberately a SEPARATE contract
+// from `WorkbenchBridge`: the model-side worker bridge has no
+// `saveConventions` (or any conventions write) at all, so an agent can
+// never write `conventions.md` — only the user's browser UI, through
+// this contract, may. Every method takes one args object; results are
+// JSON values. `botId`-scoped reads/writes are for the trusted user UI
+// (the same trust as editing the file by hand); `sessionId`-scoped
+// methods reverse-resolve the owning Bot in the registry, exactly like
+// the worker bridge.
+// ---------------------------------------------------------------------------
+
+/** One execution Agent session as the sidebar shows it. */
+export interface WorkbenchExecView {
+  execId: string;
+  execSession: string | null;
+  role: DelegationRole;
+  status: DelegationStatus;
+  delivered: boolean;
+  createdAt: number;
+}
+
+/** One Bot as the sidebar shows it: registry record, steward session, recent executions. */
+export interface WorkbenchBotView {
+  bot: BotRecord;
+  session: BotSessionRecord | null;
+  executions: WorkbenchExecView[];
+}
+
+/** One workspace group of the sidebar snapshot: the workspace plus its Bots. */
+export interface WorkbenchWorkspaceGroup {
+  workspace: WorkspaceRecord;
+  bots: WorkbenchBotView[];
+}
+
+/** The full sidebar snapshot: every registered workspace with its Bots and executions. */
+export interface WorkbenchSnapshot {
+  workspaces: WorkbenchWorkspaceGroup[];
+}
+
+/** The Bot session header's data (PR-6 `SessionParts` header item). */
+export interface BotHeaderView {
+  botId: string;
+  workspaceId: string;
+  sessionId: string;
+  part: number;
+  epoch: number;
+  /** Current context size in tokens, when the host can report it; else null. */
+  contextTokens: number | null;
+  /** Usable budget the percentage is computed against, when known. */
+  usableTokens: number | null;
+  /** 0-100 context utilisation, when both figures are known. */
+  percent: number | null;
+  /** A manual rollover is persisted and waiting for the worker's next boundary. */
+  pendingRollover: boolean;
+}
+
+/** The conventions editor's data for one Bot (user-authored verbatim text). */
+export interface ConventionsView {
+  botId: string;
+  content: string;
+}
+
+/** The result of a UI conventions save: the verbatim text now stored, plus its audit event. */
+export interface SaveConventionsResult extends ConventionsView {
+  eventId: number;
+}
+
+/** One historical cognition version (newest first in the panel, at most 5). */
+export interface CognitionHistoryView {
+  name: string;
+  content: string;
+}
+
+/** The cognition panel's data: current text, recent versions, pending checks. */
+export interface CognitionPanelView {
+  botId: string;
+  current: string;
+  history: CognitionHistoryView[];
+  pendingChecks: PendingCheck[];
+}
+
+/** The result of a one-click cognition rollback: the panel as it stands after. */
+export interface CognitionRollbackResult {
+  botId: string;
+  /** The history version that was restored. */
+  name: string;
+  panel: CognitionPanelView;
+}
+
+/** Input of the "新建工作区 / 新建 Bot" command: register a workspace and its first Bot. */
+export interface CreateWorkspaceBotInput {
+  workspace: RegisterWorkspaceInput;
+  bot: RegisterBotInput & { botId: string; name: string; workspaceId: string };
+}
+
+/** The typed browser-UI -> server bridge; implemented by `WorkbenchServer`. */
+export interface WorkbenchUiBridge {
+  workbenchSnapshot(): Promise<WorkbenchSnapshot>;
+  botHeader(sessionId: string): Promise<BotHeaderView>;
+  /** Persist `pending_rollover` for the Bot owning `sessionId`; the worker executes it at its next boundary. */
+  requestBotRollover(sessionId: string, reason?: string | null | undefined): Promise<BotSessionRecord>;
+  readConventions(botId: string): Promise<ConventionsView>;
+  saveConventions(botId: string, content: string): Promise<SaveConventionsResult>;
+  cognitionPanel(botId: string): Promise<CognitionPanelView>;
+  rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
+  createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
+}
+
+/** The UI bridge contract's method names, in interface order. */
+export const WORKBENCH_UI_METHODS = [
+  "workbenchSnapshot",
+  "botHeader",
+  "requestBotRollover",
+  "readConventions",
+  "saveConventions",
+  "cognitionPanel",
+  "rollbackCognition",
+  "createWorkspaceBot",
+] as const;
+
+export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
+
+/**
+ * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
+ * the server host). Declared through the real peer when present —
+ * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
+ * hostAddress: () => Server(), methods: { …all 8 } })` — so real chord
+ * `setUp`/`contractData` accept it; headlessly the marked structural
+ * fallback below (function `hostAddress`, all 8 methods) is used.
+ */
+export interface WorkbenchUiContractShape {
+  readonly kind: "remote";
+  readonly name: "lihui.workbench.ui";
+  readonly version: 1;
+  readonly params: Record<string, never>;
+  readonly hostAddress: (params: Record<string, never>) => unknown;
+  readonly methods: Readonly<Record<WorkbenchUiMethodName, unknown>>;
+}
+
+function declareUiContract(): WorkbenchUiContractShape {
+  if (piRoamPeer) {
+    const { method, obj, opt, str, unknown } = piRoamPeer;
+    const args = (): unknown => obj({ botId: opt(str()), sessionId: opt(str()), content: opt(str()), input: opt(unknown()) });
+    const methods = {
+      workbenchSnapshot: method(args()),
+      botHeader: method(args()),
+      requestBotRollover: method(args()),
+      readConventions: method(args()),
+      saveConventions: method(args()),
+      cognitionPanel: method(args()),
+      rollbackCognition: method(args()),
+      createWorkspaceBot: method(args()),
+    };
+    return piRoamPeer.plugin("lihui.workbench").remote("ui", {
+      version: 1,
+      params: {},
+      hostAddress: () => piRoamPeer.Server(),
+      methods,
+    }) as WorkbenchUiContractShape;
+  }
+  const methods = Object.fromEntries(
+    WORKBENCH_UI_METHODS.map((name) => [name, { args: { botId: "string" }, result: "unknown" }]),
+  ) as Record<WorkbenchUiMethodName, unknown>;
+  return markDeclaredContract({
+    kind: "remote",
+    name: "lihui.workbench.ui",
+    version: 1,
+    params: {},
+    hostAddress: () => ({ kind: "server", params: {}, key: "server" }),
+    methods,
+  });
+}
+
+export const WorkbenchUiContract: WorkbenchUiContractShape = declareUiContract();
+
+/** One UI bridge call's wire args: method fields only (no session scoping beyond the named method). */
+export type WorkbenchUiCallArgs = { [field: string]: unknown };
+
+/** A contract reference's call shape for the UI bridge (see `createWorkbenchUiClient`). */
+export type WorkbenchUiReference = Record<
+  WorkbenchUiMethodName,
+  (args: WorkbenchUiCallArgs, context: object) => Promise<unknown>
+>;
+
+/**
+ * Build a `WorkbenchUiBridge` client over a contract reference: each
+ * method becomes one remote call `reference.<method>(args, context())`.
+ */
+export function createWorkbenchUiClient(
+  reference: WorkbenchUiReference,
+  context: () => object,
+): WorkbenchUiBridge {
+  const call = async <T,>(method: WorkbenchUiMethodName, args: WorkbenchUiCallArgs): Promise<T> =>
+    (await reference[method](args, context())) as T;
+  return {
+    workbenchSnapshot: () => call("workbenchSnapshot", {}),
+    botHeader: (sessionId) => call("botHeader", { sessionId }),
+    requestBotRollover: (sessionId, reason) => call("requestBotRollover", { sessionId, reason }),
+    readConventions: (botId) => call("readConventions", { botId }),
+    saveConventions: (botId, content) => call("saveConventions", { botId, content }),
+    cognitionPanel: (botId) => call("cognitionPanel", { botId }),
+    rollbackCognition: (botId, historyName) => call("rollbackCognition", { botId, historyName }),
+    createWorkspaceBot: (input) => call("createWorkspaceBot", { input }),
   };
 }

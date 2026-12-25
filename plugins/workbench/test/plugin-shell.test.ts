@@ -38,7 +38,7 @@ describe("pi-roam 1.11.0 plugin shell", () => {
     assert.equal(workbenchPlugin.id("counter"), "lihui.workbench.counter");
   });
 
-  it("server and worker facets are defineFacet setups; web.tsx is a JSX-free skeleton", () => {
+  it("server and worker facets are defineFacet setups; web.tsx is the real PR-6 facet", () => {
     assert.equal(typeof serverFacet.setup, "function");
     assert.equal(typeof workerFacet.setup, "function");
     // Server facet with an injected bridge serves the bridge CONTRACT via
@@ -53,9 +53,13 @@ describe("pi-roam 1.11.0 plugin shell", () => {
     workerFacet.setup({ serve: () => {} }, new FakeFacetSelf());
     const web = readFileSync(`${pluginDir}web.tsx`, "utf8");
     assert.match(web, /export default defineFacet\(/);
-    assert.ok(!web.includes("react"), "web.tsx must not import React");
-    assert.ok(!/<[A-Z]/.test(web), "web.tsx skeleton carries no JSX components yet");
+    assert.match(web, /registerWorkbenchWeb/, "web facet registers through ui.ts (additive extensions only)");
+    assert.ok(!web.includes("RailView"), "web facet must never mention, register, or replace the rail view token");
+    assert.ok(!/from\s+["']react["']/.test(web), "web.tsx still avoids a static React import (peer-resolved in web-host.ts)");
     assert.equal(messages.en.title, "Workbench");
+    assert.equal(messages.zh.newWorkspaceBot, "新建工作区 / 新建 Bot");
+    assert.equal(messages.zh.editConventions, "编辑约定");
+    assert.equal(messages.zh.rollover, "换新段");
   });
 
   it("declares zero external runtime dependencies", () => {

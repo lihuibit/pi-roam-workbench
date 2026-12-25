@@ -2,12 +2,22 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   WorkbenchBridgeContract,
+  WorkbenchUiContract,
   WORKBENCH_BRIDGE_METHODS,
   type WorkbenchBridge,
 } from "../contract.ts";
+import { registerWorkbenchWeb } from "../ui.ts";
+import {
+  CodingRailSectionsToken,
+  SessionPartsToken,
+  registerPageHold,
+  registerWebCommand,
+  webMessageTitle,
+} from "../web-host.ts";
 import {
   CompactionTask,
   GenerationTask,
+  defineFacet,
   HarnessPlugins,
   SessionHarness,
   WorkerRuntime,
@@ -399,6 +409,11 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
 
       // contractData refuses hand-built/spread copies in an internal WeakMap.
       assert.equal(contractData(WorkbenchBridgeContract).name, "lihui.workbench.bridge");
+      assert.equal(contractData(WorkbenchUiContract).name, "lihui.workbench.ui");
+      assert.throws(
+        () => contractData({ ...(WorkbenchUiContract as object) }),
+        /not a declared contract/,
+      );
       assert.equal(
         (contractData(BotSessionObject) as { name: string }).name,
         "lihui.workbench.bot-session-object",
@@ -428,6 +443,34 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       for (const entry of defaultUp.served) {
         if (entry.contract) contractData(entry.contract);
       }
+    },
+  );
+
+  it(
+    "web registration passes real chord setUp with the real CodingRailSections/SessionParts tokens (PR-6)",
+    { skip: realChord === null || piRoamPeer === null, timeout: 30_000 },
+    async () => {
+      const { setUp } = (await import(realChord!.facetUrl)) as {
+        setUp: (name: string, facet: unknown, host: unknown) => { served: Array<{ contract?: unknown }> };
+      };
+      // The same registration `web.tsx` performs (Node cannot import
+      // `.tsx`; plugin check covers the file itself). Real tokens +
+      // real `command()`/`pageHold()` registrars must pass setUp.
+      const webFacet = defineFacet((_host, self) => {
+        registerWorkbenchWeb(self, {
+          CodingRailSections: CodingRailSectionsToken,
+          SessionParts: SessionPartsToken,
+          commandFn: registerWebCommand,
+          pageHoldFn: registerPageHold,
+          titleFor: webMessageTitle,
+          railSectionComponent: () => null,
+          botHeaderComponent: () => null,
+          commandHoldComponent: () => null,
+        });
+      });
+      const stubHost = { references: () => ({ value: [] }), principalKey: () => "test-principal" };
+      const up = setUp("lihui.workbench.web", webFacet as never, stubHost);
+      assert.ok(up !== null && typeof up === "object", "web facet setUp accepted the registration");
     },
   );
 

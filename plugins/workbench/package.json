@@ -4,6 +4,9 @@
   "private": true,
   "description": "Pi Roam workbench plugin (lihui.workbench): plugin shell, workspace registry, and bot registry.",
   "type": "module",
+  "exports": {
+    "./contract": "./contract.ts"
+  },
   "engines": {
     "node": ">=24.0.0"
   },

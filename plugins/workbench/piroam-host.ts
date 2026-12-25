@@ -336,9 +336,18 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
         let placed = { machine, folder: input.location };
         if (placedLocationFn) {
           try {
-            placed = (await placedLocationFn(pi, placed, ctx())) ?? placed;
+            // Real `placedLocation(workspace, location, ctx)` takes a
+            // chord `Ctx` (it calls `ctx.get(MachineKeeper, {})`), NOT a
+            // bare `Context`: passing `ctx()` here made every real call
+            // throw on `.get` and silently fall back to the raw folder.
+            // Run the placement inside the runtime root scope so the
+            // helper receives that scope's Ctx, exactly as server code
+            // with only a `ctx` does.
+            placed =
+              (await rootFn(async (root) => placedLocationFn(pi, placed, root))) ?? placed;
           } catch {
-            // Unplaced folder: the make commit still binds the raw folder.
+            // No root scope reachable, or placement refused: the make
+            // commit still binds the raw folder on the local machine.
           }
         }
         sessionInput.location = { kind: "folder", location: placed };
