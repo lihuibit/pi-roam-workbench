@@ -212,6 +212,15 @@ export interface SessionControl {
 export interface SessionHost {
   makeWorkspace(input: MakeWorkspaceInput): Promise<{ sessionId: string }>;
   /**
+   * Find an existing session by its exact workspace name, when the host
+   * can list sessions. Delegation dispatch names every execution
+   * session deterministically (`workbench-exec-<execId>`), so after a
+   * crash between `makeWorkspace` succeeding and the session id being
+   * persisted, recovery reuses the found session instead of creating
+   * a duplicate orphan. `undefined` means "not found" (make a new one).
+   */
+  findSessionByName?(name: string): Promise<string | undefined> | string | undefined;
+  /**
    * The `SessionControl` for a bound session (execution sessions and
    * Bot sessions alike). Optional so minimal hosts (and PR-3 fakes)
    * without session control still work; delegation dispatch,

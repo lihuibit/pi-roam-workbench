@@ -472,8 +472,8 @@ export class Memory {
   }
 
   /** In-flight plus undelivered-terminal delegations for this Bot, oldest first. */
-  listDelegationsNeedingReconciliation(limit?: number): DelegationRecord[] {
-    return listDelegationsNeedingReconciliation(this.db, { botId: this.botId, limit });
+  listDelegationsNeedingReconciliation(limit?: number, offset?: number): DelegationRecord[] {
+    return listDelegationsNeedingReconciliation(this.db, { botId: this.botId, limit, offset });
   }
 
   setDelegationExecSession(execId: string, execSession: string, now?: number): DelegationRecord {

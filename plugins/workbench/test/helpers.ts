@@ -152,6 +152,8 @@ export interface FakeSessionHost {
   agents: Map<string, FakeSessionAgent>;
   controls: Map<string, FakeSessionControl>;
   makeWorkspaceCalls: MakeWorkspaceInput[];
+  /** Sessions created by `makeWorkspace`, by their exact workspace name. */
+  sessionsByName: Map<string, string>;
   /** When set, `makeWorkspace` records the call then throws it (crash-before-create simulation). */
   makeWorkspaceError: Error | null;
   agentFor(sessionId: string): FakeSessionAgent;
@@ -180,10 +182,12 @@ export function createFakeSessionHost(
     }
     return control;
   };
+  const sessionsByName = new Map<string, string>();
   const fake: FakeSessionHost = {
     agents,
     controls,
     makeWorkspaceCalls,
+    sessionsByName,
     makeWorkspaceError: null,
     agentFor,
     controlFor,
@@ -191,7 +195,12 @@ export function createFakeSessionHost(
       async makeWorkspace(input: MakeWorkspaceInput): Promise<{ sessionId: string }> {
         makeWorkspaceCalls.push(input);
         if (fake.makeWorkspaceError) throw fake.makeWorkspaceError;
-        return { sessionId: `sess-${makeWorkspaceCalls.length}` };
+        const sessionId = `sess-${makeWorkspaceCalls.length}`;
+        sessionsByName.set(input.name, sessionId);
+        return { sessionId };
+      },
+      findSessionByName(name: string): string | undefined {
+        return sessionsByName.get(name);
       },
       sessionControl(sessionId: string): SessionControl {
         return controlFor(sessionId);

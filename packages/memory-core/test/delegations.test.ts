@@ -285,4 +285,47 @@ describe("delegations table (PR-5)", () => {
       tmp.cleanup();
     }
   });
+
+  it("reconciliation scan: bot filter covers in-flight rows and paging lifts the old 100-row cap", () => {
+    const tmp = createTempMemory();
+    try {
+      const briefId = briefFor(tmp.memory);
+      const plannerIds: string[] = [];
+      for (let i = 0; i < 105; i += 1) {
+        const row = tmp.memory.createDelegation({
+          botId: "planner",
+          botSession: "sess-planner",
+          workspaceId: "ws-a",
+          role: "dev",
+          briefEvent: briefId,
+          dispatchedPart: 1,
+        });
+        plannerIds.push(row.exec_id);
+      }
+      for (let i = 0; i < 10; i += 1) {
+        // Other Bot's in-flight rows must never leak into planner's scan
+        // (the WHERE … OR … needs its parentheses around the bot filter).
+        tmp.memory.createDelegation({
+          botId: "other-bot",
+          botSession: "sess-other",
+          workspaceId: "ws-a",
+          role: "dev",
+          briefEvent: briefId,
+          dispatchedPart: 1,
+        });
+      }
+
+      const all = tmp.memory.listDelegationsNeedingReconciliation();
+      assert.equal(all.length, 105, "default scan is no longer capped at 100 rows");
+      assert.ok(all.every((row) => row.bot_id === "planner"), "bot filter applies to creating/running rows too");
+
+      const page1 = tmp.memory.listDelegationsNeedingReconciliation(100, 0);
+      const page2 = tmp.memory.listDelegationsNeedingReconciliation(100, 100);
+      assert.equal(page1.length, 100);
+      assert.equal(page2.length, 5);
+      assert.deepEqual(new Set([...page1, ...page2].map((row) => row.exec_id)), new Set(plannerIds));
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });

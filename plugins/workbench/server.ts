@@ -74,11 +74,19 @@ import {
   defineFacet,
   type Facet,
   type FacetHost,
+  type PartSelf,
   type SessionControlAnswerRecord,
   type SessionControlAnswerResult,
   type SessionControlAuthor,
   type SessionHost,
 } from "./host.ts";
+import {
+  createPiRoamSessionHost,
+  piRoamServerPeer,
+  piRoamSessionsPeer,
+  ServerRuntimeToken,
+  type PiRoamServerRuntimeValue,
+} from "./piroam-host.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import { WorkbenchStore } from "./store.ts";
 
@@ -90,11 +98,26 @@ export type BotContextUsageSource = (
   bot: BotRecord,
 ) => Promise<number | undefined> | number | undefined;
 
+/**
+ * The production delegation-reconciler interval (`setInterval` ms):
+ * finished execution sessions are noticed, completed and delivered on
+ * this cadence, so a Bot never waits forever on a `running` row.
+ */
+export const DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS = 1_000;
+
 export interface WorkbenchServerOptions {
   /** Defaults to `~/.config/pi/workbench/` (see `WorkbenchStore`). */
   dataDir?: string;
   /** Host session creation; required only to create a not-yet-bound Bot session. */
   sessionHost?: SessionHost;
+  /**
+   * When set (> 0), the delegation reconciler timer starts with the
+   * server and stops on `close()`/`dispose()` — the production default
+   * facet always sets it. Left unset (direct construction in tests),
+   * `reconcileDelegations()` runs only on manual/startup sweeps.
+   * `0` explicitly disables it.
+   */
+  delegationReconcileIntervalMs?: number;
   /** Optional lightweight steward model, consulted only in the gray zone. */
   stewardModelCallback?: StewardModelCallback;
   /** Real context-usage source for the idle sweep; absent results skip evaluation. */
@@ -171,23 +194,26 @@ export function conciseDelegationSummary(text: string, max = 500): string {
 /**
  * Whether a `SessionControl.answer` record is the final answer to OUR
  * dispatched brief. Real answers carry the author of the input they
- * followed: a plugin author for `lihui.workbench` matches outright.
- * With no author, the timestamp must not precede the delegation's
- * creation (an answer stamped earlier belongs to an earlier input).
+ * followed and its message time. BOTH signals are checked strictly:
+ * a present timestamp must never precede the delegation's creation
+ * (an earlier stamp belongs to an earlier input, even when the author
+ * is this plugin — a stale prior answer must not be misattributed),
+ * a present author must be this plugin, and an answer with NEITHER
+ * author nor timestamp proves nothing about our brief, so it never
+ * matches.
  */
 export function delegationAnswerMatches(
   answer: SessionControlAnswerRecord,
   delegation: Pick<DelegationRecord, "created_at">,
 ): boolean {
   if (!answer || typeof answer.text !== "string" || answer.text.trim().length === 0) return false;
+  const hasTimestamp = typeof answer.at === "number" && answer.at > 0;
+  if (hasTimestamp && delegation.created_at > 0 && answer.at < delegation.created_at) return false;
   const author = answer.author;
   if (author != null) {
     return author.kind === "plugin" && author.plugin === workbenchPlugin.name;
   }
-  if (typeof answer.at === "number" && answer.at > 0 && delegation.created_at > 0) {
-    return answer.at >= delegation.created_at;
-  }
-  return true;
+  return hasTimestamp;
 }
 
 /** The newest answer belonging to the delegation's brief, if any (answers are oldest-first). */
@@ -226,6 +252,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   /** Last `onBotIdle` notification per pending-operation key (timer dedup). */
   private readonly notifiedSweepKeys = new Map<string, number>();
   private delegationTimer: ReturnType<typeof setInterval> | null = null;
+  /** In-flight dispatch per delegation; concurrent delegate/sweep calls for one `exec_id` coalesce onto it. */
+  private readonly dispatchInFlight = new Map<string, Promise<string | null>>();
   /** In-flight reconciliation sweep; concurrent callers coalesce onto it (serialized sweeps). */
   private reconcileInFlight: Promise<ReconcileDelegationsResult> | null = null;
   /** Last dispatch/delivery failure per delegation (pending rows awaiting recovery). */
@@ -245,6 +273,13 @@ export class WorkbenchServer implements WorkbenchBridge {
     // Failures are isolated per Bot inside the recovery summary.
     this.startupRecovery = this.recoverBotSessionsOnStartup();
     this.startupRecovery.catch(() => {});
+    // Production servers pass an interval and reconcile on a timer for
+    // their whole lifetime (a finished execution session must reach
+    // its Bot without anyone remembering to sweep); `close()` stops it.
+    const reconcileIntervalMs = options.delegationReconcileIntervalMs;
+    if (reconcileIntervalMs !== undefined && reconcileIntervalMs !== 0) {
+      this.startDelegationReconciler(reconcileIntervalMs);
+    }
   }
 
   close(): void {
@@ -836,14 +871,21 @@ export class WorkbenchServer implements WorkbenchBridge {
       } catch {
         continue;
       }
-      let pending: DelegationRecord[];
-      try {
-        pending = memory.listDelegationsNeedingReconciliation();
-      } catch {
-        continue;
-      }
-      for (const delegation of pending) {
-        outcomes.push(await this.reconcileOne(memory, delegation));
+      // Page through EVERY row needing reconciliation (oldest first):
+      // a fixed small cap would let old stuck rows starve newer
+      // delegations behind them forever.
+      const pageSize = 100;
+      for (let offset = 0; ; offset += pageSize) {
+        let pending: DelegationRecord[];
+        try {
+          pending = memory.listDelegationsNeedingReconciliation(pageSize, offset);
+        } catch {
+          pending = [];
+        }
+        for (const delegation of pending) {
+          outcomes.push(await this.reconcileOne(memory, delegation));
+        }
+        if (pending.length < pageSize) break;
       }
     }
     const firstError = outcomes.find((outcome) => outcome.error !== null);
@@ -864,14 +906,21 @@ export class WorkbenchServer implements WorkbenchBridge {
     try {
       if (current.status === "cancelled") return outcome("unchanged", null);
 
+      let dispatchedThisSweep = false;
       if (current.status === "creating" || (current.status === "running" && current.exec_session === null)) {
         const dispatchError = await this.dispatchDelegation(memory, current);
         current = memory.getDelegation(current.exec_id) ?? current;
         if (current.status === "cancelled") return outcome("unchanged", null);
         if (dispatchError !== null) return outcome("unchanged", dispatchError);
         if (current.status === "creating") return outcome("unchanged", "dispatch did not reach running");
-        // Dispatched this sweep: fall through and reconcile the run now.
+        dispatchedThisSweep = true;
       }
+      // A row dispatched on THIS tick must not be classified in the same
+      // sweep: its execution session may not have started processing
+      // yet (still idle, no answer), which would falsely fail it and
+      // deliver "ended idle without a final answer". The next sweep
+      // sees the run as it settles.
+      if (dispatchedThisSweep) return outcome("dispatched", null);
 
       if (current.status === "running") {
         if (current.exec_session === null) return outcome("unchanged", "running delegation has no execution session");
@@ -992,7 +1041,36 @@ export class WorkbenchServer implements WorkbenchBridge {
    * next sweep resumes with the SAME idempotency key — no duplicate
    * session, no duplicate send.
    */
+  /**
+   * Serialized dispatch per `exec_id`: `delegateToAgent` and a
+   * concurrent reconciliation sweep must never race into two
+   * `makeWorkspace` calls for one delegation. The second caller
+   * awaits the single in-flight dispatch and shares its outcome.
+   */
   private async dispatchDelegation(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
+    const inFlight = this.dispatchInFlight.get(delegation.exec_id);
+    if (inFlight) return inFlight;
+    const run = this.runDispatchDelegation(memory, delegation);
+    this.dispatchInFlight.set(delegation.exec_id, run);
+    try {
+      return await run;
+    } finally {
+      if (this.dispatchInFlight.get(delegation.exec_id) === run) {
+        this.dispatchInFlight.delete(delegation.exec_id);
+      }
+    }
+  }
+
+  /** Stop a just-created session whose delegation was cancelled mid-make (best effort). */
+  private async stopSessionQuietly(sessionId: string): Promise<void> {
+    try {
+      await this.sessionHost?.sessionControl?.(sessionId)?.stop();
+    } catch {
+      // Best effort: the row is already locked cancelled either way.
+    }
+  }
+
+  private async runDispatchDelegation(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
     let current = delegation;
     try {
       if (current.status === "cancelled" || current.status === "done" || current.status === "failed" || current.status === "stopped") {
@@ -1005,19 +1083,43 @@ export class WorkbenchServer implements WorkbenchBridge {
         const bot = this.store.getBot(current.bot_id);
         const workspace = this.store.getWorkspace(current.workspace_id);
         if (!workspace) throw new Error(`Unknown workspace: ${current.workspace_id}`);
-        const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
-        const made = await this.sessionHost.makeWorkspace({
-          name: current.exec_id,
-          model,
-          location: workspace.dir,
-          shared: false,
-        });
-        const execSession: unknown = made?.sessionId;
-        if (typeof execSession !== "string" || execSession.trim().length === 0) {
-          throw new Error(`Session host returned an invalid (empty) session id for delegation: ${current.exec_id}`);
+        // Deterministic execution-session name: after a crash between
+        // `makeWorkspace` succeeding and `exec_session` persisting, the
+        // next dispatch finds and reuses that session by name instead
+        // of creating a duplicate orphan.
+        const execName = `workbench-exec-${current.exec_id}`;
+        let execSession: string | undefined;
+        const findByName = this.sessionHost.findSessionByName;
+        if (findByName) {
+          execSession = (await findByName.call(this.sessionHost, execName)) || undefined;
+        }
+        if (execSession === undefined) {
+          const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
+          const made = await this.sessionHost.makeWorkspace({
+            name: execName,
+            model,
+            location: workspace.dir,
+            shared: false,
+          });
+          const madeSessionId: unknown = made?.sessionId;
+          if (typeof madeSessionId !== "string" || madeSessionId.trim().length === 0) {
+            throw new Error(`Session host returned an invalid (empty) session id for delegation: ${current.exec_id}`);
+          }
+          execSession = madeSessionId;
+        }
+        // Cancelled while the session was being made/found: stop the
+        // new session immediately and never send the brief or bind it.
+        const fresh = memory.getDelegation(current.exec_id) ?? current;
+        if (fresh.status === "cancelled") {
+          await this.stopSessionQuietly(execSession);
+          return null;
         }
         current = memory.setDelegationExecSession(current.exec_id, execSession);
-        if (current.exec_session === null || current.status === "cancelled") return null;
+        if (current.status === "cancelled") {
+          await this.stopSessionQuietly(execSession);
+          return null;
+        }
+        if (current.exec_session === null) return null;
       }
       const control = this.sessionHost?.sessionControl?.(current.exec_session);
       if (!control) throw new Error(`No session control for execution session: ${current.exec_session}`);
@@ -1396,4 +1498,83 @@ export function createServerFacet(
   });
 }
 
-export default createServerFacet();
+/** Knobs for the production server facet (data directory + reconciler cadence only). */
+export interface DefaultServerFacetOptions {
+  dataDir?: string;
+  /** Reconciler interval; defaults to `DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS`. */
+  delegationReconcileIntervalMs?: number;
+}
+
+/**
+ * The production server the default facet builds: a real Pi Roam
+ * `SessionHost` (`createPiRoamSessionHost`) over this object's own
+ * facet self — `ServerRuntime`/`Things` reads happen at use time
+ * through the served factory's `PartSelf` — plus the always-on
+ * delegation reconciler timer. Headlessly (no peer modules, or no
+ * self), it degrades to a hostless server whose delegations stay
+ * `creating` with a recorded error instead of throwing at startup.
+ */
+export function buildProductionWorkbenchServer(
+  self: PartSelf | undefined,
+  options: DefaultServerFacetOptions = {},
+): WorkbenchServer {
+  // Real chord: `self.get` is valid ONLY inside the served factory, so
+  // capture the Things reference and the ServerRuntime value NOW (the
+  // factory window) and hand them to the adapter as plain references.
+  let sessionHost: SessionHost | undefined;
+  if (self !== undefined && piRoamServerPeer !== null && piRoamSessionsPeer !== null) {
+    let things: ReturnType<PartSelf["get"]> | undefined;
+    let runtime: PiRoamServerRuntimeValue | undefined;
+    try {
+      things = self.get(piRoamServerPeer.Things, {});
+    } catch {
+      things = undefined;
+    }
+    try {
+      runtime = self.registry<PiRoamServerRuntimeValue>(ServerRuntimeToken).value;
+    } catch {
+      runtime = undefined;
+    }
+    sessionHost = createPiRoamSessionHost({
+      self,
+      ...(things !== undefined ? { things } : {}),
+      ...(runtime !== undefined ? { runtime } : {}),
+    });
+  }
+  return new WorkbenchServer({
+    ...(options.dataDir !== undefined ? { dataDir: options.dataDir } : {}),
+    ...(sessionHost !== undefined ? { sessionHost } : {}),
+    delegationReconcileIntervalMs:
+      options.delegationReconcileIntervalMs ?? DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS,
+  });
+}
+
+/**
+ * The default (production) server facet: serves the bridge contract
+ * with a factory that builds the production server ONCE, from the
+ * factory's `PartSelf` (where `ServerRuntime` and `Things` live in a
+ * real host). This — not a bare `new WorkbenchServer()` — is what
+ * `export default` serves, so `delegate_to_agent` can create and
+ * reach real execution sessions under Pi Roam.
+ */
+export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}): Facet {
+  return defineFacet((host, _self) => {
+    let server: WorkbenchServer | undefined;
+    // Remote factory args are (params, principal, self) — or (params,
+    // principal, admitted, self) for admitted contracts — so locate
+    // the PartSelf among them instead of assuming a position.
+    host.serve(WorkbenchBridgeContract, (...args: unknown[]) => {
+      const self = args.find(
+        (candidate): candidate is PartSelf =>
+          candidate !== null &&
+          typeof candidate === "object" &&
+          typeof (candidate as PartSelf).registry === "function" &&
+          typeof (candidate as PartSelf).get === "function",
+      );
+      server ??= buildProductionWorkbenchServer(self, options);
+      return workbenchBridgeImplementation(server);
+    });
+  });
+}
+
+export default createDefaultServerFacet();

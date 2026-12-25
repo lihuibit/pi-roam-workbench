@@ -20,7 +20,8 @@ import {
   type SetCompactionInput,
   type ToolRegistration,
 } from "../host.ts";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -30,7 +31,13 @@ import {
   resolveBridgeContext,
   type WorkbenchBridgeContractShape,
 } from "../contract.ts";
-import { createServerFacet } from "../server.ts";
+import {
+  ServerRuntimeToken,
+  piRoamServerPeer,
+  piRoamSessionsPeer,
+} from "../piroam-host.ts";
+import serverFacetDefault, { createDefaultServerFacet, createServerFacet } from "../server.ts";
+import { WorkbenchStore } from "../store.ts";
 import {
   BotSessionObject,
   BotWorker,
@@ -44,6 +51,7 @@ import {
   FakeConversation,
   FakeFacetHost,
   FakeHarness,
+  FakeSessionControl,
   openSeedMemory,
   writeBotFile,
 } from "./helpers.ts";
@@ -413,6 +421,13 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       for (const entry of workerUp.served) {
         if (entry.contract) contractData(entry.contract);
       }
+
+      // The DEFAULT production server facet (`export default`) passes too.
+      const defaultUp = setUp("lihui.workbench.server.default", serverFacetDefault, stubHost);
+      assert.equal(defaultUp.served.length >= 1, true);
+      for (const entry of defaultUp.served) {
+        if (entry.contract) contractData(entry.contract);
+      }
     },
   );
 
@@ -747,6 +762,349 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         await hostB?.close().catch(() => undefined);
         await hostA?.close().catch(() => undefined);
         tmp.cleanup();
+      }
+    },
+  );
+
+  it(
+    "MF1: the DEFAULT server facet wires a real Pi Roam SessionHost from ServerRuntime/SessionControl providers",
+    {
+      skip:
+        realChord === null || piRoamPeer === null || piRoamServerPeer === null || piRoamSessionsPeer === null,
+      timeout: 30_000,
+    },
+    async () => {
+      const chord = (await import(realChord!.indexUrl)) as {
+        createHost(options: Record<string, unknown>): {
+          load(facets: unknown[], context: unknown): Promise<{ failed: Array<{ plugin: string }> }>;
+          get(type: unknown, params: unknown, context: unknown): Promise<unknown>;
+          registry(token: unknown, context: unknown): Promise<{ value: unknown }>;
+          accept(link: unknown, options: unknown, context: unknown): void;
+          connect(link: unknown, options: unknown, context: unknown): void;
+          close(): Promise<void>;
+        };
+        memoryLinkPair(): [unknown, unknown];
+        defineFacet(setup: (host: { serve(type: unknown, impl: unknown): void }, self: unknown) => void): {
+          setup: (host: never, self: never) => void;
+        };
+      };
+      const peer = piRoamPeer as unknown as {
+        Server(): unknown;
+        BACKGROUND_CONTEXT: object;
+        constant(value: unknown): unknown;
+        plugin(name: string): {
+          table(name: string, declaration: Record<string, unknown>): unknown;
+        };
+        str(): unknown;
+        query(table: unknown): { where(predicate: (row: any) => unknown): unknown };
+        eq(left: unknown, right: unknown): unknown;
+        openStore(backend: unknown, context: unknown): Promise<{ close(context: unknown): Promise<void> }>;
+        sqliteBackend(database: unknown): unknown;
+        openNodeSqliteDatabase(path: string): Promise<unknown>;
+      };
+      const BG = peer.BACKGROUND_CONTEXT;
+      assert.equal(typeof peer.constant, "function", "peer constant() watchable factory present");
+
+      interface CapturedExtension {
+        tools?: Array<{
+          name: string;
+          execute(
+            args: Record<string, unknown>,
+            api: object,
+            context: unknown,
+          ): Promise<{ isError?: boolean; structuredOutput?: unknown }>;
+        }>;
+      }
+      interface DelegationToolView {
+        status: string;
+        execId: string;
+        execSession: string | null;
+        delivered: boolean;
+      }
+
+      // Seed the registry the DEFAULT facet's own server will open: the
+      // facet constructs its WorkbenchServer itself (no injected mock).
+      const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-mf1-"));
+      const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-mf1-proj-"));
+      const BOT_SESSION = "bot-session-mf1";
+      const seedStore = new WorkbenchStore({ dataDir });
+      seedStore.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: projectDir });
+      seedStore.registerBot({ botId: "planner", name: "planner", workspaceId: "ws-a", mainModel: "acme/dev-1" });
+      seedStore.bindBotSessionId("planner", BOT_SESSION);
+      seedStore.close();
+
+      // Real-shaped providers on the server host: a ServerRuntime value
+      // whose host.root reaches SessionControl/Workspace by contract
+      // name, and a Things object whose makeWorkspace makes sessions.
+      const controls = new Map<string, FakeSessionControl>();
+      const controlFor = (sessionId: string): FakeSessionControl => {
+        let control = controls.get(sessionId);
+        if (!control) {
+          control = new FakeSessionControl(sessionId);
+          controls.set(sessionId, control);
+        }
+        return control;
+      };
+      const madeArgs: Array<Record<string, unknown>> = [];
+      const madeSessions = new Map<string, { id: string; name: string }>();
+      // Real chord validates the whole Things implementation at raise
+      // time (every declared method a function, state members present),
+      // so enumerate the installed contract's methods from its shipped
+      // .d.ts and stub them, overriding pi/makeWorkspace with the fake.
+      const thingsImpl: Record<string, unknown> = {
+        restoring: peer.constant(false),
+        stuckRestore: peer.constant(null),
+      };
+      // The Things contract's `kept` queries member must come from
+      // self.queries over a declared table (chord raises otherwise):
+      // declare a minimal kept-rows table for the fake.
+      const KeptRows = peer.plugin("lihui.workbench.mf1-test").table("kept", {
+        version: 1,
+        columns: {
+          thing: peer.str(),
+          kind: peer.str(),
+          keeper: peer.str(),
+          layer: peer.str(),
+          file: peer.str(),
+        },
+        key: ["thing"],
+      });
+      {
+        const entry = realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-roam/v1/server")));
+        const dts = readFileSync(join(dirname(entry), "..", "..", "things", "contract.server.d.ts"), "utf8");
+        const start = dts.indexOf("export declare const Things:");
+        const rest = dts.slice(start);
+        const end = rest.indexOf("\nexport declare const", 1);
+        const slice = end > 0 ? rest.slice(0, end) : rest;
+        const methodNames = [
+          ...slice.matchAll(/readonly (\w+): import\("@earendil-works\/pi-roam\/v1"\)\.Method/g),
+        ].map((match) => match[1]);
+        assert.ok(methodNames.length > 10, "Things contract methods enumerated from the installed peer");
+        for (const name of methodNames) {
+          if (name === undefined) continue;
+          thingsImpl[name] = async () => {
+            throw new Error(`fake Things.${name} not implemented`);
+          };
+        }
+      }
+      const fakeThings = {
+        ...thingsImpl,
+        pi: async () => "pi-ws-mf1",
+        makeWorkspace: async (args: Record<string, unknown>) => {
+          madeArgs.push(args);
+          const id = `exec-session-${madeArgs.length}`;
+          madeSessions.set(String(args.name), { id, name: String(args.name) });
+          return { workspace: id };
+        },
+      };
+      const fakeRoot = {
+        get: async (contract: unknown, params: Record<string, string>) => {
+          const name = (contract as { name?: unknown })?.name;
+          if (name === "pi.sessions.control") {
+            const control = controlFor(params.session ?? "");
+            return {
+              send: (args: never) => control.send(args),
+              answer: (args: never) => control.answer(args),
+              stop: (args: never) => control.stop(args),
+            };
+          }
+          if (name === "pi.things.workspace") {
+            return {
+              children: {
+                watch: async () => ({
+                  value: {
+                    rows: [...madeSessions.values()].map((session) => ({
+                      workspace: session.id,
+                      name: session.name,
+                      kind: "pi.sessions.session",
+                      leaf: true,
+                      presence: { kind: "inert" },
+                    })),
+                  },
+                  stop: () => undefined,
+                }),
+              },
+            };
+          }
+          throw new Error(`unexpected root contract ${String(name)}`);
+        },
+      };
+      const fakeRuntime = {
+        host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(fakeRoot) },
+        dataDir,
+        machine: { user: "tester", hostname: "mf1-host" },
+      };
+
+      const hostErrors: string[] = [];
+      const onError = (error: { error?: { message?: string }; message?: string }): void => {
+        hostErrors.push(error.error?.message ?? error.message ?? "host error");
+      };
+      let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let hostB: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let chordStore: { close(context: unknown): Promise<void> } | undefined;
+      try {
+        // A real chord store, so the fake Things table can persist (as
+        // pi-roam's own test hosts provide).
+        const openNodeSqliteDatabase = (
+          piRoamServerPeer as unknown as { openNodeSqliteDatabase?: (path: string) => Promise<unknown> }
+        ).openNodeSqliteDatabase;
+        assert.equal(typeof openNodeSqliteDatabase, "function", "peer openNodeSqliteDatabase present");
+        chordStore = await peer.openStore(
+          peer.sqliteBackend(await openNodeSqliteDatabase!(join(dataDir, "chord-store.sqlite"))),
+          BG,
+        );
+        hostA = chord.createHost({
+          address: peer.Server(),
+          principal: { kind: "host-a" },
+          onError,
+          readyTimeout: 5000,
+          store: chordStore,
+        });
+        const providersFacet = chord.defineFacet((host) => {
+          host.serve(ServerRuntimeToken, { compose: () => fakeRuntime });
+          host.serve(piRoamServerPeer!.Things, (_params: unknown, self: any) => {
+            const rows = self.table(KeptRows);
+            return {
+              ...fakeThings,
+              kept: self.queries(
+                rows,
+                {
+                  map: (row: { thing: string; kind: string; keeper: string; layer: string; file: string }) => ({
+                    thing: row.thing,
+                    kind: row.kind,
+                    kept: { keeper: row.keeper, layer: row.layer, file: row.file },
+                  }),
+                },
+                {
+                  ofKeeper: ({ keeper }: { keeper: string }) =>
+                    peer.query(KeptRows).where((row: any) => peer.eq(row.keeper, keeper)),
+                },
+              ),
+            };
+          });
+        });
+        const serverLoad = await hostA.load(
+          [
+            { name: "lihui.workbench.providers", facet: providersFacet },
+            {
+              name: "lihui.workbench.server",
+              facet: createDefaultServerFacet({ dataDir, delegationReconcileIntervalMs: 25 }),
+            },
+          ],
+          BG,
+        );
+        assert.deepEqual(serverLoad.failed, []);
+
+        const conversation = new FakeConversation(BOT_SESSION, [
+          { role: "system", content: "You are Planner.", timestamp: 1 },
+          { role: "user", content: "delegate via the default facet", timestamp: 2 },
+        ]);
+        const harness = new FakeHarness(conversation);
+        let captured: CapturedExtension[] = [];
+        const captureFacet = chord.defineFacet((host) => {
+          host.serve(HarnessPlugins, {
+            compose: (table: Array<{ value: unknown }>) => {
+              captured = table.flatMap((entry) =>
+                Array.isArray(entry.value) ? (entry.value as CapturedExtension[]) : [entry.value as CapturedExtension],
+              );
+              return captured;
+            },
+          });
+          host.serve(WorkerRuntime, { compose: () => ({ session: BOT_SESSION }) });
+        });
+        const workerRealFacet = chord.defineFacet((host, _self) => {
+          setupWorkerFacet(host as never, { harness, sessionId: BOT_SESSION, primaryConversationId: BOT_SESSION });
+        });
+        hostB = chord.createHost({ principal: { kind: "host-b" }, onError, readyTimeout: 5000 });
+        const [linkA, linkB] = chord.memoryLinkPair();
+        hostA.accept(linkA, { principal: { kind: "host-b" }, trusted: true }, BG);
+        hostB.connect(linkB, { principal: { kind: "host-a" }, trusted: true }, BG);
+        const workerLoad = await hostB.load(
+          [
+            { name: "lihui.workbench.capture", facet: captureFacet },
+            { name: "lihui.workbench.worker", facet: workerRealFacet },
+          ],
+          BG,
+        );
+        assert.deepEqual(workerLoad.failed, []);
+        await hostB.get(BotSessionObject, {}, BG);
+        const registryValue = await hostB.registry(HarnessPlugins, BG);
+        assert.equal(Array.isArray(registryValue.value), true);
+        assert.equal(captured.length, 1, "worker facet must contribute exactly one extension");
+        const extension = captured[0];
+        assert.ok(extension);
+        const api = { conversationId: BOT_SESSION, now: () => 0 };
+        const toolOf = (name: string) => {
+          const tool = extension.tools?.find((candidate) => candidate.name === name);
+          assert.ok(tool, `tool ${name} must be registered across the link`);
+          return tool;
+        };
+
+        // delegate_to_agent through the DEFAULT facet: real makeWorkspace
+        // on the fake Things, brief via SessionControl root.
+        const delegatedResult = await toolOf("delegate_to_agent").execute(
+          { role: "dev", brief: "MF1 default facet brief" },
+          api,
+          BG,
+        );
+        assert.equal(delegatedResult.isError, undefined, "delegate_to_agent must not throw across the link");
+        const delegated = delegatedResult.structuredOutput as DelegationToolView & { error?: string | null };
+        assert.equal(
+          delegated.status,
+          "running",
+          `default facet dispatched instead of leaving the row creating (error=${JSON.stringify(delegated.error)})`,
+        );
+        assert.ok(delegated.execSession);
+        assert.equal(madeArgs.length, 1, "exactly one session made on the host");
+        assert.equal(madeArgs[0]?.name, `workbench-exec-${delegated.execId}`);
+        assert.equal(madeArgs[0]?.kind, "pi.sessions.session");
+        assert.equal(madeArgs[0]?.workspace, "pi-ws-mf1");
+        assert.deepEqual((madeArgs[0]?.input as { model?: unknown })?.model, {
+          provider: "acme",
+          model: "dev-1",
+          thinking: "medium",
+        });
+        assert.deepEqual(madeArgs[0]?.by, { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" });
+        const execControl = controlFor(delegated.execSession ?? "");
+        assert.equal(execControl.inputsWithRequestId(delegated.execId).length, 1, "brief placed once via SessionControl");
+
+        // The facet's own reconciler timer (25ms) finishes + delivers —
+        // the test never calls reconcileDelegations (it cannot: the
+        // server is facet-internal), proving MF1 + MF2 together.
+        execControl.setAnswerText("Finished via the default facet");
+        const deadline = Date.now() + 10_000;
+        let checked: DelegationToolView | null = null;
+        while (Date.now() < deadline) {
+          const result = await toolOf("check_delegation").execute({ execId: delegated.execId }, api, BG);
+          assert.equal(result.isError, undefined);
+          checked = (result.structuredOutput as { delegation: DelegationToolView | null }).delegation;
+          if (checked?.delivered === true) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(checked?.status, "done");
+        assert.equal(checked?.delivered, true, "timer reconciler delivered without any manual sweep");
+        assert.equal(controlFor(BOT_SESSION).inputsWithRequestId(`result:${delegated.execId}`).length, 1);
+
+        // cancel_delegation through the default facet stops the exec session.
+        const secondResult = await toolOf("delegate_to_agent").execute(
+          { role: "research", brief: "Second brief to cancel" },
+          api,
+          BG,
+        );
+        const second = secondResult.structuredOutput as DelegationToolView;
+        assert.equal(second.status, "running");
+        const cancelledResult = await toolOf("cancel_delegation").execute({ execId: second.execId }, api, BG);
+        assert.equal(cancelledResult.isError, undefined);
+        assert.equal((cancelledResult.structuredOutput as DelegationToolView).status, "cancelled");
+        assert.equal(controlFor(second.execSession ?? "").stopCalls.length, 1);
+
+        assert.deepEqual(hostErrors, []);
+      } finally {
+        await hostB?.close().catch(() => undefined);
+        await hostA?.close().catch(() => undefined);
+        await chordStore?.close(BG).catch(() => undefined);
+        rmSync(dataDir, { recursive: true, force: true });
+        rmSync(projectDir, { recursive: true, force: true });
       }
     },
   );

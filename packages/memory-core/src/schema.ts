@@ -1134,19 +1134,27 @@ export function listDelegations(db: DatabaseSync, input: ListDelegationsInput = 
  */
 export function listDelegationsNeedingReconciliation(
   db: DatabaseSync,
-  input: { botId?: string | undefined; limit?: number | undefined } = {},
+  input: {
+    botId?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  } = {},
 ): DelegationRecord[] {
-  const bounded = Math.max(1, Math.min(1000, Math.floor(input.limit ?? 100) || 100));
+  const bounded = Math.max(1, Math.min(1000, Math.floor(input.limit ?? 1000) || 1000));
+  const offset = Math.max(0, Math.floor(input.offset ?? 0) || 0);
   const params: Array<string | number> = [];
+  // The Bot filter must parenthesize the whole OR: without parens AND
+  // binds only to the second branch and other Bots' in-flight rows leak
+  // into this Bot's scan.
   let where =
-    "WHERE status IN ('creating', 'running') OR (status IN ('done', 'failed', 'stopped') AND delivered = 0)";
+    "WHERE (status IN ('creating', 'running') OR (status IN ('done', 'failed', 'stopped') AND delivered = 0))";
   if (input.botId !== undefined) {
     where += " AND bot_id = ?";
     params.push(input.botId);
   }
   const rows = db
-    .prepare(`SELECT * FROM delegations ${where} ORDER BY created_at ASC, exec_id ASC LIMIT ?`)
-    .all(...params, bounded) as Array<Record<string, unknown>>;
+    .prepare(`SELECT * FROM delegations ${where} ORDER BY created_at ASC, exec_id ASC LIMIT ? OFFSET ?`)
+    .all(...params, bounded, offset) as Array<Record<string, unknown>>;
   return rows.map(mapDelegation);
 }
 

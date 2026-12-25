@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import type { DelegationView } from "../contract.ts";
-import { WorkbenchServer } from "../server.ts";
+import type { SessionHost } from "../host.ts";
+import { createPiRoamSessionHost, piRoamSessionsPeer } from "../piroam-host.ts";
+import { WorkbenchServer, delegationAnswerMatches } from "../server.ts";
 import { BotWorker } from "../worker.ts";
 import {
   FakeConversation,
   FakeHarness,
+  FakeSessionControl,
   callTool,
   createTempWorkbench,
   extensionTool,
@@ -59,7 +63,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
 
       // makeWorkspace bound to the target workspace dir with the role-default model.
       assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls[1], {
-        name: view.execId,
+        name: `workbench-exec-${view.execId}`,
         model: "dev-model",
         location: tmp.projectDir,
         shared: false,
@@ -422,7 +426,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
       });
       assert.equal(view.workspaceId, "ws-b");
       assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls.at(-1), {
-        name: view.execId,
+        name: `workbench-exec-${view.execId}`,
         model: "b-dev",
         location: otherDir,
         shared: false,
@@ -521,5 +525,340 @@ describe("bot-to-agent delegation (PR-5)", () => {
     } finally {
       tmp.cleanup();
     }
+  });
+
+  it("MF3: a creating row dispatched on the recovery sweep is not classified failed on that same sweep", async () => {
+    const tmp = createTempWorkbench();
+    let restarted: WorkbenchServer | undefined;
+    try {
+      const { botSession } = await setupBot(tmp);
+      tmp.fakeHost.makeWorkspaceError = new Error("host down");
+      const stuck = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "recover idle" });
+      assert.equal(stuck.status, "creating");
+      tmp.fakeHost.makeWorkspaceError = null;
+
+      tmp.server.close();
+      // On recovery the exec session exists but has not started (idle, no answer).
+      const scriptingHost: SessionHost = {
+        ...tmp.fakeHost.host,
+        makeWorkspace: async (input) => {
+          const made = await tmp.fakeHost.host.makeWorkspace(input);
+          tmp.fakeHost.controlFor(made.sessionId).setAnswerResult({ state: "idle", answers: [] });
+          return made;
+        },
+      };
+      restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: scriptingHost });
+      await restarted.startupRecovery;
+
+      const afterSweep = (await restarted.checkDelegation(botSession, { execId: stuck.execId })).delegation;
+      assert.equal(afterSweep?.status, "running", "just-dispatched row stays running, not failed");
+      assert.equal(afterSweep?.delivered, false);
+      assert.equal(
+        tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${stuck.execId}`).length,
+        0,
+        "nothing delivered on the dispatching sweep",
+      );
+
+      tmp.fakeHost.controlFor(afterSweep?.execSession ?? "").setAnswerText("recovered answer");
+      await restarted.reconcileDelegations();
+      const done = (await restarted.checkDelegation(botSession, { execId: stuck.execId })).delegation;
+      assert.equal(done?.status, "done");
+      assert.equal(done?.delivered, true);
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${stuck.execId}`).length, 1);
+    } finally {
+      restarted?.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("MF4: delegate and a concurrent sweep coalesce onto exactly one makeWorkspace per exec", async () => {
+    const tmp = createTempWorkbench();
+    let server: WorkbenchServer | undefined;
+    try {
+      const { botSession } = await setupBot(tmp);
+      tmp.server.close();
+      let releaseMake!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseMake = resolve;
+      });
+      let enteredMake!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enteredMake = resolve;
+      });
+      let execMakes = 0;
+      const gatedHost: SessionHost = {
+        ...tmp.fakeHost.host,
+        makeWorkspace: async (input) => {
+          if (input.name.startsWith("workbench-exec-")) {
+            execMakes += 1;
+            enteredMake();
+            await gate;
+          }
+          return tmp.fakeHost.host.makeWorkspace(input);
+        },
+      };
+      server = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: gatedHost });
+      await server.startupRecovery;
+
+      const pDelegate = server.delegateToAgent(botSession, { role: "dev", brief: "race me" });
+      await entered;
+      const pSweep = server.reconcileDelegations();
+      releaseMake();
+      const [view, sweep] = await Promise.all([pDelegate, pSweep]);
+
+      assert.equal(execMakes, 1, "exactly one makeWorkspace attempt for the exec");
+      assert.equal(
+        tmp.fakeHost.makeWorkspaceCalls.filter((call) => call.name === `workbench-exec-${view.execId}`).length,
+        1,
+      );
+      assert.equal(view.status, "running");
+      assert.equal(sweep.outcomes.find((outcome) => outcome.execId === view.execId)?.action, "dispatched");
+      assert.equal(tmp.fakeHost.controlFor(view.execSession ?? "").inputsWithRequestId(view.execId).length, 1);
+    } finally {
+      server?.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("MF5: crash after make-before-persist reuses the deterministic-name session on recovery", async () => {
+    const tmp = createTempWorkbench();
+    let restarted: WorkbenchServer | undefined;
+    try {
+      const { botSession } = await setupBot(tmp);
+      const execControl = tmp.fakeHost.controlFor("sess-2");
+      execControl.sendError = new Error("send down");
+      const stuck = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "lost persist" });
+      assert.equal(stuck.execSession, "sess-2");
+      const makesBefore = tmp.fakeHost.makeWorkspaceCalls.length;
+      execControl.sendError = null;
+
+      tmp.server.close();
+      // Simulate the crash window: makeWorkspace succeeded, but the
+      // exec_session binding never committed to SQLite.
+      const db = new DatabaseSync(join(tmp.dataDir, "events.sqlite"));
+      try {
+        db.prepare("UPDATE delegations SET exec_session = NULL WHERE exec_id = ?").run(stuck.execId);
+      } finally {
+        db.close();
+      }
+
+      restarted = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: tmp.fakeHost.host });
+      await restarted.startupRecovery;
+
+      const recovered = (await restarted.checkDelegation(botSession, { execId: stuck.execId })).delegation;
+      assert.equal(recovered?.execSession, "sess-2", "existing session found by deterministic name");
+      assert.equal(recovered?.status, "running");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, makesBefore, "no duplicate orphan session created");
+      assert.equal(execControl.inputsWithRequestId(stuck.execId).length, 1);
+    } finally {
+      restarted?.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("Nice-2: cancel during in-flight makeWorkspace stops the new session and never sends the brief", async () => {
+    const tmp = createTempWorkbench();
+    let server: WorkbenchServer | undefined;
+    try {
+      const { botSession } = await setupBot(tmp);
+      tmp.server.close();
+      let releaseMake!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseMake = resolve;
+      });
+      let enteredMake!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enteredMake = resolve;
+      });
+      const gatedHost: SessionHost = {
+        ...tmp.fakeHost.host,
+        makeWorkspace: async (input) => {
+          if (input.name.startsWith("workbench-exec-")) {
+            enteredMake();
+            await gate;
+          }
+          return tmp.fakeHost.host.makeWorkspace(input);
+        },
+      };
+      server = new WorkbenchServer({ dataDir: tmp.dataDir, sessionHost: gatedHost });
+      await server.startupRecovery;
+
+      const pDelegate = server.delegateToAgent(botSession, { role: "dev", brief: "cancel mid-make" });
+      await entered;
+      const listed = await server.checkDelegation(botSession, {});
+      const execId = listed.delegations[0]?.execId ?? "";
+      assert.ok(execId.length > 0);
+      const cancelled = await server.cancelDelegation(botSession, { execId });
+      assert.equal(cancelled.status, "cancelled");
+      assert.equal(cancelled.execSession, null);
+
+      releaseMake();
+      const view = await pDelegate;
+      assert.equal(view.status, "cancelled");
+      const createdId = tmp.fakeHost.sessionsByName.get(`workbench-exec-${execId}`);
+      assert.ok(createdId, "the session was created after the cancel landed");
+      const execControl = tmp.fakeHost.controlFor(createdId);
+      assert.equal(execControl.stopCalls.length, 1, "new session stopped immediately once make resolved");
+      assert.equal(execControl.sendCalls.length, 0, "brief never sent");
+      assert.equal(execControl.inputs.length, 0);
+
+      await server.reconcileDelegations();
+      assert.equal((await server.checkDelegation(botSession, { execId })).delegation?.status, "cancelled");
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${execId}`).length, 0);
+    } finally {
+      server?.close();
+      tmp.cleanup();
+    }
+  });
+
+  it("Nice-1: delegationAnswerMatches requires a fresh timestamp and some proof of origin", () => {
+    const plugin = { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" } as const;
+    const delegation = { created_at: 1000 };
+    assert.equal(delegationAnswerMatches({ text: "x", at: 1000, author: plugin }, delegation), true);
+    assert.equal(
+      delegationAnswerMatches({ text: "x", at: 999, author: plugin }, delegation),
+      false,
+      "a stale plugin answer predating the delegation never matches",
+    );
+    assert.equal(delegationAnswerMatches({ text: "x", at: 1001, author: null }, delegation), true);
+    assert.equal(
+      delegationAnswerMatches({ text: "x", at: 0, author: null }, delegation),
+      false,
+      "neither author nor timestamp proves nothing",
+    );
+    assert.equal(
+      delegationAnswerMatches(
+        { text: "x", at: 1001, author: { kind: "plugin", plugin: "someone.else", name: "Other" } },
+        delegation,
+      ),
+      false,
+    );
+    assert.equal(delegationAnswerMatches({ text: "   ", at: 1001, author: plugin }, delegation), false);
+  });
+
+  it("MF2: constructor interval auto-reconciles on the timer without manual sweeps, close stops it", async () => {
+    const tmp = createTempWorkbench({ delegationReconcileIntervalMs: 10 });
+    try {
+      const { botSession } = await setupBot(tmp);
+      const view = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "auto timer" });
+      tmp.fakeHost.controlFor(view.execSession ?? "").setAnswerText("auto done");
+      const deadline = Date.now() + 2_000;
+      let delivered = false;
+      while (Date.now() < deadline && !delivered) {
+        delivered =
+          (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation?.delivered === true;
+        if (!delivered) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(delivered, true, "timer sweep finished and delivered with no manual reconcileDelegations()");
+      assert.equal((await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation?.status, "done");
+    } finally {
+      tmp.server.close();
+      assert.equal(
+        (tmp.server as unknown as { delegationTimer: unknown }).delegationTimer,
+        null,
+        "close() stops the reconciler timer",
+      );
+      tmp.cleanup();
+    }
+  });
+
+  it("MF1 adapter: createPiRoamSessionHost maps make/control/find onto peer-shaped providers", async () => {
+    const controls = new Map<string, FakeSessionControl>();
+    const controlFor = (sessionId: string): FakeSessionControl => {
+      let control = controls.get(sessionId);
+      if (!control) {
+        control = new FakeSessionControl(sessionId);
+        controls.set(sessionId, control);
+      }
+      return control;
+    };
+    const madeArgs: Array<Record<string, unknown>> = [];
+    const sessions = new Map<string, string>();
+    const things = {
+      pi: async () => "pi-ws",
+      makeWorkspace: async (args: Record<string, unknown>) => {
+        madeArgs.push(args);
+        const id = `made-${madeArgs.length}`;
+        sessions.set(String(args.name), id);
+        return { workspace: id };
+      },
+    };
+    const root = {
+      get: async (contract: { name: string }, params: Record<string, string>) => {
+        if (contract.name === "pi.sessions.control") {
+          const control = controlFor(params.session ?? "");
+          return {
+            send: (args: never) => control.send(args),
+            answer: (args: never) => control.answer(args),
+            stop: (args: never) => control.stop(args),
+          };
+        }
+        if (contract.name === "pi.things.workspace") {
+          return {
+            children: {
+              watch: async () => ({
+                value: {
+                  rows: [...sessions].map(([name, workspace]) => ({
+                    workspace,
+                    name,
+                    kind: "pi.sessions.session",
+                  })),
+                },
+                stop: () => undefined,
+              }),
+            },
+          };
+        }
+        throw new Error(`unexpected contract ${contract.name}`);
+      },
+    };
+    const host = createPiRoamSessionHost({
+      things: things as never,
+      runtime: { host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(root) } },
+      sessionControlContract: { name: "pi.sessions.control" },
+      sessionWorkspaceKind: { name: "pi.sessions.session" },
+      workspaceContract: { name: "pi.things.workspace" },
+      context: () => ({}),
+    });
+
+    const made = await host.makeWorkspace({
+      name: "workbench-exec-exec-1",
+      model: "acme/dev-1",
+      location: "/proj",
+      shared: false,
+    });
+    assert.equal(made.sessionId, "made-1");
+    assert.deepEqual(madeArgs[0], {
+      kind: "pi.sessions.session",
+      workspace: "pi-ws",
+      name: "workbench-exec-exec-1",
+      input: {
+        model: { provider: "acme", model: "dev-1", thinking: "medium" },
+        location: null,
+        shared: false,
+      },
+      by: { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" },
+    });
+    assert.equal(await host.findSessionByName?.("workbench-exec-exec-1"), "made-1");
+    assert.equal(await host.findSessionByName?.("nope"), undefined);
+
+    const control = host.sessionControl?.("made-1");
+    assert.ok(control);
+    await control.send({
+      text: "brief",
+      author: { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" },
+      requestId: "r1",
+      whenBusy: "followUp",
+    });
+    controlFor("made-1").setAnswerText("the answer");
+    const answer = await control.answer({ entries: 10 });
+    assert.equal(answer.state, "idle");
+    assert.equal(answer.answers[0]?.text, "the answer");
+    await control.stop();
+    assert.equal(controlFor("made-1").stopCalls.length, 1);
+    assert.equal(
+      host.primaryConversationKey?.("made-1"),
+      typeof piRoamSessionsPeer?.ROOT_MAIN === "string" ? piRoamSessionsPeer.ROOT_MAIN : undefined,
+    );
   });
 });
