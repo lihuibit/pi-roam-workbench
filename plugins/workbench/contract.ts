@@ -448,27 +448,32 @@ export interface WorkbenchBridgeContractShape {
 
 function declareBridgeContract(): WorkbenchBridgeContractShape {
   if (piRoamPeer) {
-    const { method, obj, opt, str, unknown } = piRoamPeer;
+    // Member calls on the peer maker (never destructured/detached):
+    // peer factories may be class methods with `#private` state.
     const args = (): unknown =>
-      obj({ sessionId: str(), tool: opt(str()), input: opt(unknown()) });
+      piRoamPeer.obj({
+        sessionId: piRoamPeer.str(),
+        tool: piRoamPeer.opt(piRoamPeer.str()),
+        input: piRoamPeer.opt(piRoamPeer.unknown()),
+      });
     const methods = {
-      resolveBot: method(args()),
-      botSession: method(args()),
-      renderContext: method(args()),
-      memoryTool: method(args()),
-      evaluateSteward: method(args()),
-      claimStewardOperation: method(args()),
-      markStewardOperationExecuted: method(args()),
-      releaseStewardOperation: method(args()),
-      completeCompaction: method(args()),
-      completeRollover: method(args()),
-      delegateToAgent: method(args()),
-      checkDelegation: method(args()),
-      cancelDelegation: method(args()),
+      resolveBot: piRoamPeer.method(args()),
+      botSession: piRoamPeer.method(args()),
+      renderContext: piRoamPeer.method(args()),
+      memoryTool: piRoamPeer.method(args()),
+      evaluateSteward: piRoamPeer.method(args()),
+      claimStewardOperation: piRoamPeer.method(args()),
+      markStewardOperationExecuted: piRoamPeer.method(args()),
+      releaseStewardOperation: piRoamPeer.method(args()),
+      completeCompaction: piRoamPeer.method(args()),
+      completeRollover: piRoamPeer.method(args()),
+      delegateToAgent: piRoamPeer.method(args()),
+      checkDelegation: piRoamPeer.method(args()),
+      cancelDelegation: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
-      params: { session: str() },
+      params: { session: piRoamPeer.str() },
       hostAddress: () => piRoamPeer.Server(),
       methods,
     }) as WorkbenchBridgeContractShape;
@@ -675,7 +680,7 @@ export interface WorkbenchUiContractShape {
 
 function declareUiContract(): WorkbenchUiContractShape {
   if (piRoamPeer) {
-    const { method, obj, opt, str, unknown } = piRoamPeer;
+    // Member calls on the peer maker (never destructured/detached).
     // Every argument key any UI method sends must be admitted here, or
     // real chord rejects the call (`args/<key>: unknown field`):
     // workbenchSnapshot {}, botHeader {sessionId}, requestBotRollover
@@ -683,23 +688,23 @@ function declareUiContract(): WorkbenchUiContractShape {
     // {botId, content}, cognitionPanel {botId}, rollbackCognition
     // {botId, historyName}, createWorkspaceBot {input}.
     const args = (): unknown =>
-      obj({
-        botId: opt(str()),
-        sessionId: opt(str()),
-        reason: opt(str()),
-        content: opt(str()),
-        historyName: opt(str()),
-        input: opt(unknown()),
+      piRoamPeer.obj({
+        botId: piRoamPeer.opt(piRoamPeer.str()),
+        sessionId: piRoamPeer.opt(piRoamPeer.str()),
+        reason: piRoamPeer.opt(piRoamPeer.str()),
+        content: piRoamPeer.opt(piRoamPeer.str()),
+        historyName: piRoamPeer.opt(piRoamPeer.str()),
+        input: piRoamPeer.opt(piRoamPeer.unknown()),
       });
     const methods = {
-      workbenchSnapshot: method(args()),
-      botHeader: method(args()),
-      requestBotRollover: method(args()),
-      readConventions: method(args()),
-      saveConventions: method(args()),
-      cognitionPanel: method(args()),
-      rollbackCognition: method(args()),
-      createWorkspaceBot: method(args()),
+      workbenchSnapshot: piRoamPeer.method(args()),
+      botHeader: piRoamPeer.method(args()),
+      requestBotRollover: piRoamPeer.method(args()),
+      readConventions: piRoamPeer.method(args()),
+      saveConventions: piRoamPeer.method(args()),
+      cognitionPanel: piRoamPeer.method(args()),
+      rollbackCognition: piRoamPeer.method(args()),
+      createWorkspaceBot: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,

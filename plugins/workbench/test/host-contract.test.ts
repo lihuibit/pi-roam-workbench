@@ -45,10 +45,15 @@ import {
 } from "../contract.ts";
 import {
   ServerRuntimeToken,
+  piRoamEnvironmentsPeer,
   piRoamServerPeer,
   piRoamSessionsPeer,
 } from "../piroam-host.ts";
-import serverFacetDefault, { createDefaultServerFacet, createServerFacet } from "../server.ts";
+import serverFacetDefault, {
+  buildProductionWorkbenchServer,
+  createDefaultServerFacet,
+  createServerFacet,
+} from "../server.ts";
 import { WorkbenchStore } from "../store.ts";
 import {
   BotSessionObject,
@@ -1019,6 +1024,10 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         });
         const providersFacet = chord.defineFacet((host) => {
           host.serve(ServerRuntimeToken, { compose: () => fakeRuntime });
+          // PR #8: the default facet now captures `OneThing` in its
+          // factory window (as real Pi serves it); serve it here too
+          // or chord leaves the bridge factory waiting on it.
+          host.serve(piRoamServerPeer!.OneThing, () => ({ thing: peer.constant("this-device-mf1") }));
           host.serve(piRoamServerPeer!.Things, (_params: unknown, self: any) => {
             const rows = self.table(KeptRows);
             return {
@@ -1159,6 +1168,461 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         assert.equal(cancelledResult.isError, undefined);
         assert.equal((cancelledResult.structuredOutput as DelegationToolView).status, "cancelled");
         assert.equal(controlFor(second.execSession ?? "").stopCalls.length, 1);
+
+        assert.deepEqual(hostErrors, []);
+      } finally {
+        await hostB?.close().catch(() => undefined);
+        await hostA?.close().catch(() => undefined);
+        await chordStore?.close(BG).catch(() => undefined);
+        rmSync(dataDir, { recursive: true, force: true });
+        rmSync(projectDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "PR #8: buildProductionWorkbenchServer reads ServerRuntime lazily and captures OneThing in the factory window",
+    {
+      skip: piRoamServerPeer === null || piRoamSessionsPeer === null,
+      timeout: 30_000,
+    },
+    async () => {
+      // A factory-window fake self: `registry` returns a LIVE handle
+      // whose `.value` starts undefined (runtime not yet composed)
+      // and is populated later; `get` records the factory captures.
+      interface FakeSelfHandle {
+        getCalls: Array<{ type: unknown; params: unknown }>;
+        setRuntime(value: unknown): void;
+        self: unknown;
+      }
+      const makeFakeSelf = (fallbackRef: unknown): FakeSelfHandle => {
+        let runtimeValue: unknown;
+        const handle = {
+          get value(): unknown {
+            return runtimeValue;
+          },
+        };
+        const getCalls: FakeSelfHandle["getCalls"] = [];
+        const things = {
+          pi: async () => "pi-ws-lazy",
+          makeWorkspace: async (args: Record<string, unknown>) => {
+            madeArgs.push(args);
+            return { workspace: `sess-${madeArgs.length}` };
+          },
+        };
+        const self = {
+          registry: (_token: unknown) => handle,
+          get: (type: unknown, params: unknown) => {
+            getCalls.push({ type, params });
+            if (type === piRoamServerPeer!.Things) return things;
+            if (type === piRoamServerPeer!.OneThing) return fallbackRef;
+            throw new Error(`unexpected self.get type ${String((type as { name?: unknown })?.name)}`);
+          },
+          contribute: () => undefined,
+        };
+        return {
+          getCalls,
+          setRuntime(value: unknown) {
+            runtimeValue = value;
+          },
+          self,
+        };
+      };
+
+      const madeArgs: Array<Record<string, unknown>> = [];
+      const agentCalls: Array<Record<string, unknown>> = [];
+      class LazyHost {
+        #hostState = {
+          root: {
+            get: async (_contract: unknown, params: Record<string, unknown>) => {
+              if ("session" in params) {
+                return {
+                  send: async () => null,
+                  answer: async () => ({ state: "idle", answers: [] }),
+                  stop: async () => ({ stopped: false }),
+                };
+              }
+              if ("from" in params) {
+                return {
+                  list: {
+                    watch: async () => ({
+                      value: { rows: [{ thing: "agent-1", hidden: false }] },
+                      stop: () => undefined,
+                    }),
+                  },
+                };
+              }
+              if ("thing" in params) {
+                return {
+                  setCompaction: async (args: Record<string, unknown>) => {
+                    agentCalls.push(args);
+                  },
+                };
+              }
+              if (typeof params["kind"] === "string") return { thing: { value: "machine-root-lazy" } };
+              throw new Error("unexpected root get params");
+            },
+          },
+        };
+        async root(fn: (root: unknown) => Promise<unknown>): Promise<unknown> {
+          return fn(this.#hostState.root);
+        }
+      }
+
+      // Case A: fallback machine empty + runtime absent at factory time.
+      let fallbackMachine = "";
+      const fallbackRef = {
+        get thing() {
+          return { value: fallbackMachine };
+        },
+      };
+      const fakeA = makeFakeSelf(fallbackRef);
+      const dataDirA = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-lazy-a-"));
+      const projectDirA = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-lazy-proj-a-"));
+      const serverA = buildProductionWorkbenchServer(fakeA.self as never, {
+        dataDir: dataDirA,
+        delegationReconcileIntervalMs: 0,
+      });
+      try {
+        assert.ok(
+          fakeA.getCalls.some((call) => call.type === piRoamServerPeer!.OneThing),
+          "OneThing captured in the factory window via self.get",
+        );
+        const capturedKind = fakeA.getCalls.find((call) => call.type === piRoamServerPeer!.OneThing)?.params as {
+          kind?: unknown;
+        };
+        const expectedKind = (piRoamEnvironmentsPeer?.ThisDevice as { name?: unknown } | undefined)?.name;
+        if (typeof expectedKind === "string") assert.equal(capturedKind?.kind, expectedKind);
+
+        await assert.rejects(
+          () =>
+            serverA.createWorkspaceBot({
+              workspace: { workspaceId: "ws-a", name: "A", dir: projectDirA },
+              bot: { botId: "pm", name: "PM", workspaceId: "ws-a" },
+            }),
+          /Cannot bind session "PM" to workspace folder .*\(last error: .*host\.root/,
+        );
+        assert.equal(madeArgs.length, 0, "no session made while the runtime is absent");
+
+        // Populate the registry handle AFTER factory init: the same
+        // server (same session host) must now resolve and bind.
+        fakeA.setRuntime({ host: new LazyHost() });
+        const bot = await serverA.ensureBotSession("pm");
+        assert.ok(bot.sessionId);
+        assert.deepEqual((madeArgs[0]?.["input"] as { location?: unknown })?.location, {
+          kind: "folder",
+          location: { machine: "machine-root-lazy", folder: projectDirA },
+        });
+      } finally {
+        serverA.close();
+        rmSync(dataDirA, { recursive: true, force: true });
+        rmSync(projectDirA, { recursive: true, force: true });
+      }
+
+      // Case B: runtime never populated — the factory-captured
+      // OneThing fallback alone resolves the machine (dynamically)
+      // and the Bot session is made+bound to the folder. (The
+      // follow-up setCompaction still needs the runtime root and
+      // surfaces that failure, but the binding already persisted —
+      // asserted via the store + made args.)
+      fallbackMachine = "machine-fallback-lazy";
+      const fakeB = makeFakeSelf(fallbackRef);
+      const dataDirB = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-lazy-b-"));
+      const projectDirB = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-lazy-proj-b-"));
+      const serverB = buildProductionWorkbenchServer(fakeB.self as never, {
+        dataDir: dataDirB,
+        delegationReconcileIntervalMs: 0,
+      });
+      try {
+        const madeBefore = madeArgs.length;
+        await assert.rejects(
+          () =>
+            serverB.createWorkspaceBot({
+              workspace: { workspaceId: "ws-a", name: "A", dir: projectDirB },
+              bot: { botId: "pm", name: "PM", workspaceId: "ws-a" },
+            }),
+          /no ServerRuntime host\.root/,
+        );
+        assert.deepEqual((madeArgs[madeBefore]?.["input"] as { location?: unknown })?.location, {
+          kind: "folder",
+          location: { machine: "machine-fallback-lazy", folder: projectDirB },
+        });
+        assert.ok(serverB.store.getBot("pm")?.sessionId, "session bound via the fallback machine");
+      } finally {
+        serverB.close();
+        rmSync(dataDirB, { recursive: true, force: true });
+        rmSync(projectDirB, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "PR #8: default server facet creates a Bot session bound to a local workspace folder (real chord)",
+    {
+      skip:
+        realChord === null || piRoamPeer === null || piRoamServerPeer === null || piRoamSessionsPeer === null,
+      timeout: 30_000,
+    },
+    async () => {
+      const chord = (await import(realChord!.indexUrl)) as {
+        createHost(options: Record<string, unknown>): {
+          load(facets: unknown[], context: unknown): Promise<{ failed: Array<{ plugin: string }> }>;
+          get(type: unknown, params: unknown, context: unknown): Promise<unknown>;
+          accept(link: unknown, options: unknown, context: unknown): void;
+          connect(link: unknown, options: unknown, context: unknown): void;
+          close(): Promise<void>;
+        };
+        memoryLinkPair(): [unknown, unknown];
+      };
+      const peer = piRoamPeer as unknown as {
+        BACKGROUND_CONTEXT: object;
+        constant(value: unknown): unknown;
+        plugin(name: string): {
+          table(name: string, declaration: Record<string, unknown>): unknown;
+        };
+        str(): unknown;
+        query(table: unknown): { where(predicate: (row: any) => unknown): unknown };
+        eq(left: unknown, right: unknown): unknown;
+        openStore(backend: unknown, context: unknown): Promise<{ close(context: unknown): Promise<void> }>;
+        sqliteBackend(database: unknown): unknown;
+        openNodeSqliteDatabase(path: string): Promise<unknown>;
+      };
+      const BG = peer.BACKGROUND_CONTEXT;
+
+      const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-bot-"));
+      const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-pr8-bot-proj-"));
+
+      const controls = new Map<string, FakeSessionControl>();
+      const controlFor = (sessionId: string): FakeSessionControl => {
+        let control = controls.get(sessionId);
+        if (!control) {
+          control = new FakeSessionControl(sessionId);
+          controls.set(sessionId, control);
+        }
+        return control;
+      };
+      const madeArgs: Array<Record<string, unknown>> = [];
+      const madeSessions = new Map<string, { id: string; name: string }>();
+      const agentCalls: Array<Record<string, unknown>> = [];
+
+      // Real `#private`-field chord shapes for the runtime root: a
+      // detached `host.root(...)` or `ctx.get(...)` throws TypeError
+      // through the REAL adapter + default facet below.
+      class PeerCtx {
+        #ctxState = { getCalls: 0 };
+        async get(_contract: unknown, params: Record<string, unknown>): Promise<unknown> {
+          this.#ctxState.getCalls += 1;
+          if ("session" in params) {
+            const control = controlFor(String(params["session"] ?? ""));
+            return {
+              send: (args: never) => control.send(args),
+              answer: (args: never) => control.answer(args),
+              stop: (args: never) => control.stop(args),
+            };
+          }
+          if ("from" in params) {
+            return {
+              list: {
+                watch: async () => ({
+                  value: { rows: [{ thing: "agent-thing-1", hidden: false }] },
+                  stop: () => undefined,
+                }),
+              },
+            };
+          }
+          if ("thing" in params) {
+            return {
+              setCompaction: async (args: Record<string, unknown>) => {
+                agentCalls.push(args);
+              },
+            };
+          }
+          if ("workspace" in params) {
+            return {
+              children: {
+                watch: async () => ({
+                  value: {
+                    rows: [...madeSessions.values()].map((session) => ({
+                      workspace: session.id,
+                      name: session.name,
+                      kind: "pi.sessions.session",
+                      leaf: true,
+                      presence: { kind: "inert" },
+                    })),
+                  },
+                  stop: () => undefined,
+                }),
+              },
+            };
+          }
+          if (typeof params["kind"] === "string") return { thing: { value: "this-device-pr8" } };
+          throw new Error("unexpected root get params");
+        }
+      }
+      class PeerHost {
+        #hostState: { rootCtx: PeerCtx };
+        constructor(rootCtx: PeerCtx) {
+          this.#hostState = { rootCtx };
+        }
+        async root(fn: (root: PeerCtx) => Promise<unknown>, _ctx: unknown): Promise<unknown> {
+          return fn(this.#hostState.rootCtx);
+        }
+      }
+      const fakeRuntime = {
+        host: new PeerHost(new PeerCtx()),
+        dataDir,
+        machine: { user: "tester", hostname: "pr8-host" },
+      };
+
+      // Real chord validates the whole Things implementation at raise
+      // time, so enumerate the installed contract's methods from its
+      // shipped .d.ts and stub them (same as MF1).
+      const thingsImpl: Record<string, unknown> = {
+        restoring: peer.constant(false),
+        stuckRestore: peer.constant(null),
+      };
+      const KeptRows = peer.plugin("lihui.workbench.pr8-test").table("kept", {
+        version: 1,
+        columns: {
+          thing: peer.str(),
+          kind: peer.str(),
+          keeper: peer.str(),
+          layer: peer.str(),
+          file: peer.str(),
+        },
+        key: ["thing"],
+      });
+      {
+        const entry = realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-roam/v1/server")));
+        const dts = readFileSync(join(dirname(entry), "..", "..", "things", "contract.server.d.ts"), "utf8");
+        const start = dts.indexOf("export declare const Things:");
+        const rest = dts.slice(start);
+        const end = rest.indexOf("\nexport declare const", 1);
+        const slice = end > 0 ? rest.slice(0, end) : rest;
+        const methodNames = [
+          ...slice.matchAll(/readonly (\w+): import\("@earendil-works\/pi-roam\/v1"\)\.Method/g),
+        ].map((match) => match[1]);
+        assert.ok(methodNames.length > 10, "Things contract methods enumerated from the installed peer");
+        for (const name of methodNames) {
+          if (name === undefined) continue;
+          thingsImpl[name] = async () => {
+            throw new Error(`fake Things.${name} not implemented`);
+          };
+        }
+      }
+      const fakeThings = {
+        ...thingsImpl,
+        pi: async () => "pi-ws-pr8",
+        makeWorkspace: async (args: Record<string, unknown>) => {
+          madeArgs.push(args);
+          const id = `bot-session-pr8-${madeArgs.length}`;
+          madeSessions.set(String(args.name), { id, name: String(args.name) });
+          return { workspace: id };
+        },
+      };
+
+      const hostErrors: string[] = [];
+      const onError = (error: { error?: { message?: string }; message?: string }): void => {
+        hostErrors.push(error.error?.message ?? error.message ?? "host error");
+      };
+      let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let hostB: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let chordStore: { close(context: unknown): Promise<void> } | undefined;
+      try {
+        const openNodeSqliteDatabase = (
+          piRoamServerPeer as unknown as { openNodeSqliteDatabase?: (path: string) => Promise<unknown> }
+        ).openNodeSqliteDatabase;
+        assert.equal(typeof openNodeSqliteDatabase, "function", "peer openNodeSqliteDatabase present");
+        chordStore = await peer.openStore(
+          peer.sqliteBackend(await openNodeSqliteDatabase!(join(dataDir, "chord-store.sqlite"))),
+          BG,
+        );
+        hostA = chord.createHost({
+          address: (piRoamPeer as unknown as { Server(): unknown }).Server(),
+          principal: { kind: "host-a" },
+          onError,
+          readyTimeout: 5000,
+          store: chordStore,
+        });
+        const providersFacet = (chord as unknown as {
+          defineFacet(setup: (host: { serve(type: unknown, impl: unknown): void }) => void): unknown;
+        }).defineFacet((host) => {
+          host.serve(ServerRuntimeToken, { compose: () => fakeRuntime });
+          // PR #8: serve OneThing too (the default facet captures it
+          // in its factory window, as real Pi serves it).
+          host.serve(piRoamServerPeer!.OneThing, () => ({ thing: peer.constant("this-device-pr8") }));
+          host.serve(piRoamServerPeer!.Things, (_params: unknown, self: any) => {
+            const rows = self.table(KeptRows);
+            return {
+              ...fakeThings,
+              kept: self.queries(
+                rows,
+                {
+                  map: (row: { thing: string; kind: string; keeper: string; layer: string; file: string }) => ({
+                    thing: row.thing,
+                    kind: row.kind,
+                    kept: { keeper: row.keeper, layer: row.layer, file: row.file },
+                  }),
+                },
+                {
+                  ofKeeper: ({ keeper }: { keeper: string }) =>
+                    peer.query(KeptRows).where((row: any) => peer.eq(row.keeper, keeper)),
+                },
+              ),
+            };
+          });
+        });
+        const serverLoad = await hostA.load(
+          [
+            { name: "lihui.workbench.providers", facet: providersFacet },
+            {
+              name: "lihui.workbench.server",
+              facet: createDefaultServerFacet({ dataDir, delegationReconcileIntervalMs: 25 }),
+            },
+          ],
+          BG,
+        );
+        assert.deepEqual(serverLoad.failed, []);
+
+        hostB = chord.createHost({ principal: { kind: "host-b" }, onError, readyTimeout: 5000 });
+        const [linkA, linkB] = chord.memoryLinkPair();
+        hostA.accept(linkA, { principal: { kind: "host-b" }, trusted: true }, BG);
+        hostB.connect(linkB, { principal: { kind: "host-a" }, trusted: true }, BG);
+        // Chord requires load() before get(), even with no facets (the
+        // worker-side facets are not needed to call the UI bridge).
+        assert.deepEqual(await hostB.load([], BG), { failed: [] });
+
+        // Create the workspace + Bot through the UI bridge served by
+        // the DEFAULT facet: the Bot's long-lived session is made via
+        // the real adapter and bound to the local workspace folder.
+        const uiRef = (await hostB.get(WorkbenchUiContract, {}, BG)) as Record<
+          string,
+          (args: Record<string, unknown>, ctx: object) => Promise<unknown>
+        >;
+        assert.equal(typeof uiRef["createWorkspaceBot"], "function");
+        const created = (await uiRef["createWorkspaceBot"]!(
+          {
+            input: {
+              workspace: { workspaceId: "ws-a", name: "A", dir: projectDir },
+              bot: { botId: "pm", name: "PM", workspaceId: "ws-a", mainModel: "acme/dev-1" },
+            },
+          },
+          BG,
+        )) as { bot?: { sessionId?: unknown; botId?: unknown } };
+        assert.equal(created?.bot?.botId, "pm");
+        assert.equal(created?.bot?.sessionId, "bot-session-pr8-1");
+        assert.equal(madeArgs.length, 1, "exactly one Bot session was made on the host");
+        assert.equal(madeArgs[0]?.["name"], "PM");
+        assert.deepEqual((madeArgs[0]?.["input"] as { location?: unknown })?.location, {
+          kind: "folder",
+          location: { machine: "this-device-pr8", folder: projectDir },
+        });
+
+        const snapshot = (await uiRef["workbenchSnapshot"]!({}, BG)) as {
+          workspaces?: Array<{ bots?: Array<{ bot?: { botId?: unknown; sessionId?: unknown } }> }>;
+        };
+        assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.botId, "pm");
+        assert.equal(snapshot?.workspaces?.[0]?.bots?.[0]?.bot?.sessionId, "bot-session-pr8-1");
 
         assert.deepEqual(hostErrors, []);
       } finally {

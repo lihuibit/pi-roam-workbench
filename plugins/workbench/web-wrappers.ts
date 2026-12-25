@@ -124,11 +124,12 @@ function holdErrorText(hold: unknown): string | null {
  * the caller (effects/handlers surface them in state) — never swallows.
  */
 async function callUi<T>(plain: HeldUiPlain | null, method: string, args: Record<string, unknown>): Promise<T> {
-  const fn = plain?.[method];
-  if (typeof fn !== "function") {
+  if (plain === null || typeof plain[method] !== "function") {
     throw new Error(`workbench UI bridge unavailable (${method})`);
   }
-  return (await fn(args, resolveBridgeContext(undefined))) as T;
+  // Member call on the held reference (`this` = plain): never detach
+  // `plain[method]` into a bare variable.
+  return (await plain[method](args, resolveBridgeContext(undefined))) as T;
 }
 
 function errorText(error: unknown): string {
@@ -184,11 +185,11 @@ export function WorkbenchRailSectionWrapper(
   const useLinksHook = deps.useLinks ?? realUseLinks;
   const links: { open?: (target: unknown) => void } | undefined =
     useLinksHook === undefined ? undefined : (useLinksHook() as { open?: (target: unknown) => void } | undefined);
-  const openLinks = links?.open;
   const openSession =
-    typeof openLinks === "function"
+    links && typeof links.open === "function"
       ? (sessionId: string): void => {
-          openLinks({ kind: "workspace", workspace: sessionId });
+          // Member call on the links holder (`this` = links).
+          links.open?.({ kind: "workspace", workspace: sessionId });
         }
       : undefined;
   const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);

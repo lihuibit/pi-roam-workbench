@@ -281,6 +281,11 @@ const fallbackCommandCollections = new WeakMap<object, unknown[]>();
  * contribution to the same registry from one facet.
  */
 export function registerWebCommand(self: WebContributeSelf, cmd: unknown): void {
+  if (webPeerModule && typeof webPeerModule["command"] === "function") {
+    // Member call on the peer module namespace (`this` preserved).
+    (webPeerModule as { command: (s: unknown, c: unknown) => void })["command"](self, cmd);
+    return;
+  }
   if (realCommandFn) {
     realCommandFn(self, cmd);
     return;
@@ -305,6 +310,11 @@ export function registerTranslations(self: WebContributeSelf, payload: unknown =
 
 /** Mount one page-life component exactly as the peer's `pageHold()` does. */
 export function registerPageHold(self: WebContributeSelf, component: unknown): void {
+  if (webPeerModule && typeof webPeerModule["pageHold"] === "function") {
+    // Member call on the peer module namespace (`this` preserved).
+    (webPeerModule as { pageHold: (s: unknown, c: unknown) => void })["pageHold"](self, component);
+    return;
+  }
   if (realPageHoldFn) {
     realPageHoldFn(self, component);
     return;
