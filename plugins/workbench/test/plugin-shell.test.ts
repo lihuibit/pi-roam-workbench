@@ -4,8 +4,10 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { messages } from "../messages.ts";
 import { workbenchPlugin } from "../plugin.ts";
-import serverFacet from "../server.ts";
+import { WorkbenchBridgeContract } from "../contract.ts";
+import serverFacet, { createServerFacet } from "../server.ts";
 import workerFacet from "../worker.ts";
+import { FakeFacetHost, FakeFacetSelf } from "./helpers.ts";
 
 const pluginDir = fileURLToPath(new URL("../", import.meta.url));
 
@@ -37,10 +39,18 @@ describe("pi-roam 1.11.0 plugin shell", () => {
   });
 
   it("server and worker facets are defineFacet setups; web.tsx is a JSX-free skeleton", () => {
-    for (const facet of [serverFacet, workerFacet]) {
-      assert.equal(typeof facet.setup, "function");
-      facet.setup({ serve: () => {} }, { contribute: () => {} });
-    }
+    assert.equal(typeof serverFacet.setup, "function");
+    assert.equal(typeof workerFacet.setup, "function");
+    // Server facet with an injected bridge serves the bridge CONTRACT via
+    // host.serve (cross-process); the default factory (a real
+    // WorkbenchServer) is not invoked here since it would open the
+    // default data directory.
+    const served = createServerFacet(() => ({}) as never);
+    const serverHost = new FakeFacetHost();
+    served.setup(serverHost, new FakeFacetSelf());
+    assert.ok(serverHost.served.has(WorkbenchBridgeContract), "server facet must serve the bridge contract");
+    // Worker facet against an empty registry world installs nothing.
+    workerFacet.setup({ serve: () => {} }, new FakeFacetSelf());
     const web = readFileSync(`${pluginDir}web.tsx`, "utf8");
     assert.match(web, /export default defineFacet\(/);
     assert.ok(!web.includes("react"), "web.tsx must not import React");
@@ -52,8 +62,26 @@ describe("pi-roam 1.11.0 plugin shell", () => {
     const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
     assert.equal(pkg.dependencies, undefined);
     assert.deepEqual(pkg.peerDependencies, { "@earendil-works/pi-roam": "^1.11.0" });
+    assert.deepEqual(pkg.peerDependenciesMeta, { "@earendil-works/pi-roam": { optional: true } });
     const dev = (pkg.devDependencies ?? {}) as Record<string, string>;
     assert.ok(!("react" in dev) && !("@earendil-works/pi-roam" in dev));
     assert.equal(pkg.type, "module");
+  });
+
+  it("package-lock.json is in sync with the peerDependencies (PR-3 QA follow-up)", () => {
+    const pkg = JSON.parse(readFileSync(`${pluginDir}package.json`, "utf8")) as Record<string, unknown>;
+    const lock = JSON.parse(readFileSync(`${pluginDir}../../package-lock.json`, "utf8")) as {
+      packages: Record<string, Record<string, unknown>>;
+    };
+    const pluginEntry = lock.packages["plugins/workbench"];
+    assert.ok(pluginEntry, "lockfile must carry the workbench workspace entry");
+    assert.deepEqual(pluginEntry.peerDependencies, pkg.peerDependencies);
+    assert.deepEqual(pluginEntry.peerDependenciesMeta, pkg.peerDependenciesMeta);
+    assert.deepEqual(lock.packages[""]?.peerDependencies, pkg.peerDependencies);
+    assert.equal(
+      lock.packages["node_modules/@earendil-works/pi-roam"],
+      undefined,
+      "optional peer must not be installed as an external dependency",
+    );
   });
 });

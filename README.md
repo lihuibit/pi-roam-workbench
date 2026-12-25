@@ -11,7 +11,7 @@ Local-first personal dev workbench for Pi Roam: Workspaces, Multi-Bot managers, 
 
 ```
 packages/memory-core/   Framework-agnostic memory engine (no Pi Roam runtime dependency)
-plugins/workbench/      Pi Roam plugin `lihui.workbench`: shell, workspace registry, bot registry
+plugins/workbench/      Pi Roam plugin `lihui.workbench`: shell, registries, beforeRequest memory injection, session steward
 ```
 
 ## Storage
@@ -34,6 +34,8 @@ The plugin (`plugins/workbench`) registers workspaces and Bots in `registry.sqli
 `conventions.md` is user-authored and stored verbatim. Model and reflection paths can only read it.
 
 Idle reflection (`memory.reflect(modelCaller)`) incrementally rewrites `cognition.md` from events after the persisted watermark; suspected convention conflicts are appended to `pending_checks.json` for the user to confirm. The Session Steward (`memory.createSteward(...)`) decides `none | compact | switch` deterministically at 0.8·U / 0.95·U of the usable context budget (lightweight model only in between), persists `bot_sessions`/`parts` epoch and part progress in `events.sqlite`, and carries a structured Handoff Pack across a part switch.
+
+The workbench plugin wires that engine into Bot sessions: the server (sole writer of `registry.sqlite` and `events.sqlite`) disables each Bot session's automatic compaction via `setCompaction({ enabled: false })` on creation and on startup recovery, renders the `{ staticPrefix, epochSnapshot, deltaTail }` context per request, and executes memory tools through a typed worker↔server bridge. Each Bot worker injects memory in `beforeRequest` (request-only, byte-stable within an epoch), registers the four read-only memory tools plus `memory_bookmark`, and runs the steward loop — `onRunEnd`/idle-boundary evaluation, in-place `conversation.compact` with a `beforeCompact` checkpoint, and `conversation.reset(handoff)` rollovers deferred via `pending_rollover` and executed only by the worker itself. The server's idle fallback sweep catches missed run-end evaluations and persisted pending rollovers after restarts.
 
 ## Scripts
 

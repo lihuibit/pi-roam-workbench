@@ -1,6 +1,27 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openMemory, type Memory } from "../../../packages/memory-core/src/index.ts";
+import type {
+  Context,
+  ContractReference,
+  ConversationKey,
+  DurableConversation,
+  FacetHost,
+  Harness,
+  PartSelf,
+  MakeWorkspaceInput,
+  Message,
+  SessionAgent,
+  SessionHost,
+  SetCompactionInput,
+  SettledTask,
+  TaskId,
+  ToolRegistration,
+} from "../host.ts";
+import { isDeclaredContract } from "../host.ts";
+import { WorkbenchServer, type WorkbenchServerOptions } from "../server.ts";
+import type { BotWorker } from "../worker.ts";
 import { WorkbenchStore } from "../store.ts";
 
 export interface TempStore {
@@ -34,4 +55,258 @@ export function createTempStore(): TempStore {
 
 export function reopenStore(dataDir: string): WorkbenchStore {
   return new WorkbenchStore({ dataDir });
+}
+
+// -- PR-4 QA fakes --------------------------------------------------------------
+
+/** Records every `setCompaction` input for assertions. */
+export class FakeSessionAgent implements SessionAgent {
+  readonly calls: SetCompactionInput[] = [];
+
+  async setCompaction(input: SetCompactionInput): Promise<void> {
+    this.calls.push({ conversation: input.conversation, compaction: input.compaction ? { ...input.compaction } : null });
+  }
+}
+
+export interface FakeSessionHost {
+  host: SessionHost;
+  agents: Map<string, FakeSessionAgent>;
+  makeWorkspaceCalls: MakeWorkspaceInput[];
+  agentFor(sessionId: string): FakeSessionAgent;
+}
+
+export function createFakeSessionHost(
+  respond?: (sessionId: string) => SessionAgent | undefined,
+): FakeSessionHost {
+  const agents = new Map<string, FakeSessionAgent>();
+  const makeWorkspaceCalls: MakeWorkspaceInput[] = [];
+  const agentFor = (sessionId: string): FakeSessionAgent => {
+    let agent = agents.get(sessionId);
+    if (!agent) {
+      agent = new FakeSessionAgent();
+      agents.set(sessionId, agent);
+    }
+    return agent;
+  };
+  return {
+    agents,
+    makeWorkspaceCalls,
+    agentFor,
+    host: {
+      async makeWorkspace(input: MakeWorkspaceInput): Promise<{ sessionId: string }> {
+        makeWorkspaceCalls.push(input);
+        return { sessionId: `sess-${makeWorkspaceCalls.length}` };
+      },
+      sessionAgent(sessionId: string): SessionAgent | undefined {
+        return respond ? respond(sessionId) : agentFor(sessionId);
+      },
+      primaryConversationKey(sessionId: string): ConversationKey {
+        return `primary-of-${sessionId}`;
+      },
+    },
+  };
+}
+
+/**
+ * A durable conversation fake: `transcript` is the continuous durable
+ * record (compact/reset never rewrite history; reset appends the
+ * handoff and opens a fresh active context), `active` is what the next
+ * request is built from. `compact` returns a task id settled through
+ * the fake harness's `waitForTask`.
+ */
+export class FakeConversation implements DurableConversation {
+  readonly id: string;
+  transcript: Message[];
+  active: Message[];
+  readonly compactCalls: Array<{ instructions: string | undefined; context: Context }> = [];
+  readonly resetCalls: Array<{ handoff: string | undefined; context: Context }> = [];
+  private taskCounter = 0;
+
+  constructor(id: string, messages: Message[]) {
+    this.id = id;
+    this.transcript = messages.map((message) => ({ ...message }));
+    this.active = messages.map((message) => ({ ...message }));
+  }
+
+  /** Optional probe run inside `compact()` (e.g. capturing `beforeCompact` mid-flight). */
+  compactHook: ((instructions: string | undefined) => Promise<void>) | undefined;
+
+  async compact(instructions: string | undefined, context: Context): Promise<TaskId> {
+    this.compactCalls.push({ instructions, context });
+    this.taskCounter += 1;
+    await this.compactHook?.(instructions);
+    return `task-${this.taskCounter}`;
+  }
+
+  async reset(handoff: string | undefined, context: Context): Promise<void> {
+    this.resetCalls.push({ handoff, context });
+    const message: Message = { role: "user", content: handoff ?? "", timestamp: 0 };
+    this.transcript.push(message);
+    this.active = [message];
+  }
+
+  async context(): Promise<{ messages: readonly Message[] }> {
+    return { messages: this.active };
+  }
+}
+
+/** The harness fake: hands out one conversation and settles compaction tasks immediately. */
+export class FakeHarness implements Harness {
+  readonly conversationId: string;
+  readonly conversationFake: FakeConversation;
+  readonly waitForTaskCalls: Array<{ taskId: TaskId; context: Context }> = [];
+  /** Terminal status `waitForTask` settles with; tests flip to "failed"/"aborted" for MF5. */
+  settledStatus = "completed";
+
+  constructor(conversation: FakeConversation) {
+    this.conversationFake = conversation;
+    this.conversationId = conversation.id;
+  }
+
+  async conversation(id: string): Promise<DurableConversation | undefined> {
+    return id === this.conversationId ? this.conversationFake : undefined;
+  }
+
+  async root(): Promise<DurableConversation> {
+    return this.conversationFake;
+  }
+
+  async waitForTask(taskId: TaskId, context: Context): Promise<SettledTask> {
+    this.waitForTaskCalls.push({ taskId, context });
+    return { state: { status: this.settledStatus } };
+  }
+}
+
+/** A facet host fake: captures served factories by type token for the test to activate. */
+export class FakeFacetHost implements FacetHost {
+  readonly served = new Map<unknown, (...args: any[]) => unknown>();
+
+  serve(type: unknown, factory: (...args: any[]) => unknown): void {
+    // Mirror real chord: hand-built contract literals are refused.
+    // Declared contracts are marked locally (fallback declarations) or
+    // carry a chord fingerprint (real peer declarations).
+    if (type !== null && typeof type === "object") {
+      const candidate = type as { kind?: unknown; fingerprint?: unknown };
+      if (
+        (candidate.kind === "remote" || candidate.kind === "local" || candidate.kind === "registry") &&
+        !isDeclaredContract(type) &&
+        typeof candidate.fingerprint !== "string"
+      ) {
+        throw new Error("not a declared contract (spread and hand-built copies are refused)");
+      }
+    }
+    this.served.set(type, factory);
+  }
+
+  factoryFor(type: unknown): (...args: any[]) => unknown {
+    const factory = this.served.get(type);
+    if (!factory) throw new Error("No factory served for the requested type");
+    return factory;
+  }
+}
+
+type ContractImplementation = Record<string, (args: any, context: any) => Promise<unknown>>;
+
+/**
+ * A part/object self fake (real chord `Self`/`StoreSelf` subset):
+ * registry values by token, contract references dispatching to
+ * implementations registered by contract name, and recorded
+ * contributions. It also satisfies the facet-setup `FacetSelf`
+ * (contribute-only) structurally.
+ */
+export class FakeFacetSelf implements PartSelf {
+  readonly contributions: Array<{ registry: unknown; value: unknown }> = [];
+  /** Contract implementations by contract name (the cross-process boundary in tests). */
+  readonly contractImplementations = new Map<string, ContractImplementation>();
+  private readonly values = new Map<unknown, unknown>();
+
+  registry<T>(token: unknown): { value: T | undefined } {
+    return { value: this.values.get(token) as T | undefined };
+  }
+
+  get(type: unknown): ContractReference {
+    const name = (type as { name?: unknown })?.name;
+    const implementation = typeof name === "string" ? this.contractImplementations.get(name) : undefined;
+    if (!implementation) throw new Error(`No contract implementation registered for: ${String(name)}`);
+    return new Proxy({} as ContractReference, {
+      get: (_target, property: string | symbol) => {
+        const method = implementation[String(property)];
+        if (!method) throw new Error(`Contract has no method: ${String(property)}`);
+        return (args: unknown, context: unknown) => method(args, context);
+      },
+    });
+  }
+
+  contribute(registry: unknown, value: unknown): void {
+    this.contributions.push({ registry, value });
+    this.values.set(registry, value);
+  }
+}
+
+/** Finds a tool in a worker's extension by name. */
+export function extensionTool(worker: BotWorker, name: string): ToolRegistration {
+  const tool = worker.extension().tools?.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`Tool not in extension: ${name}`);
+  return tool;
+}
+
+/** Executes an extension tool the way the harness would, returning its structured output. */
+export async function callTool(
+  worker: BotWorker,
+  name: string,
+  args: Record<string, unknown>,
+  conversationId: string,
+): Promise<unknown> {
+  const tool = extensionTool(worker, name);
+  const result = await tool.execute(args, { conversationId }, {});
+  return result.structuredOutput;
+}
+
+export interface TempWorkbench {
+  server: WorkbenchServer;
+  fakeHost: FakeSessionHost;
+  dataDir: string;
+  projectDir: string;
+  cleanup: () => void;
+}
+
+export function createTempWorkbench(
+  serverOptions: Omit<WorkbenchServerOptions, "dataDir" | "sessionHost"> = {},
+): TempWorkbench {
+  const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-server-"));
+  const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-proj-"));
+  const fakeHost = createFakeSessionHost();
+  const server = new WorkbenchServer({ dataDir, sessionHost: fakeHost.host, ...serverOptions });
+  server.store.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: projectDir });
+  return {
+    server,
+    fakeHost,
+    dataDir,
+    projectDir,
+    cleanup: () => {
+      try {
+        server.close();
+      } catch {
+        // already closed
+      }
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(projectDir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** Write one file inside a Bot's private layer (`bots/<botId>/…`). */
+export function writeBotFile(dataDir: string, botId: string, file: string, content: string): void {
+  const dir = join(dataDir, "bots", botId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), content, "utf8");
+}
+
+/**
+ * A directly-opened memory for seeding fixtures (events, episodes,
+ * cognition) on the same root the server serves. Test-only: production
+ * workers go through the bridge and never open the database.
+ */
+export function openSeedMemory(dataDir: string, botId: string, workspaceId: string): Memory {
+  return openMemory({ botId, workspaceId, root: dataDir });
 }

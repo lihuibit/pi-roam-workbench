@@ -32,15 +32,25 @@ import {
 import { ContextRenderer, type RenderedContext } from "./render.ts";
 import {
   advancePart,
+  claimStewardOperation,
+  completeStewardOperation,
   ensureBotSession,
   getBotSession,
   getPart,
+  getStewardOperation,
   listParts,
+  markStewardOperationExecuted,
   openDatabase,
+  releaseStewardOperation,
+  setPendingCompaction,
+  setPendingRollover,
   type AdvancePartInput,
   type AdvancePartResult,
   type BotSessionRecord,
+  type ClaimStewardOperationInput,
+  type ClaimStewardOperationResult,
   type PartRecord,
+  type StewardOperationRecord,
 } from "./schema.ts";
 import {
   SessionSteward,
@@ -171,6 +181,13 @@ export {
   recordCompaction,
   setBotSessionState,
   setPendingRollover,
+  setPendingCompaction,
+  claimStewardOperation,
+  getStewardOperation,
+  completeStewardOperation,
+  markStewardOperationExecuted,
+  releaseStewardOperation,
+  STEWARD_OPERATION_LEASE_MS,
   updateBotSessionBaseTokens,
 } from "./schema.ts";
 export type {
@@ -178,8 +195,13 @@ export type {
   AdvancePartResult,
   BotSessionRecord,
   BotSessionState,
+  ClaimStewardOperationInput,
+  ClaimStewardOperationResult,
   EnsureBotSessionInput,
   PartRecord,
+  StewardOperationAction,
+  StewardOperationRecord,
+  StewardOperationState,
 } from "./schema.ts";
 
 export interface OpenMemoryOptions {
@@ -353,6 +375,44 @@ export class Memory {
 
   advanceBotSessionPart(input: AdvancePartInput = {}): AdvancePartResult {
     return advancePart(this.db, this.botId, input);
+  }
+
+  /** Record (or clear, with `null`) a rollover deferred to the next turn boundary. */
+  setPendingRollover(reason: string | null, now?: number): BotSessionRecord {
+    return setPendingRollover(this.db, this.botId, reason, now);
+  }
+
+  /** Record (or clear, with `null`) a compaction deferred to the next turn boundary. */
+  setPendingCompaction(
+    value: { operationId: string; reason?: string | null } | null,
+    now?: number,
+  ): BotSessionRecord {
+    return setPendingCompaction(this.db, this.botId, value, now);
+  }
+
+  /** Claim or adopt this Bot's single in-flight steward operation. */
+  claimStewardOperation(
+    input: Omit<ClaimStewardOperationInput, "botId">,
+  ): ClaimStewardOperationResult {
+    return claimStewardOperation(this.db, { ...input, botId: this.botId });
+  }
+
+  getStewardOperation(operationId: string): StewardOperationRecord | undefined {
+    return getStewardOperation(this.db, operationId);
+  }
+
+  completeStewardOperation(operationId: string, now?: number): StewardOperationRecord {
+    return completeStewardOperation(this.db, operationId, now);
+  }
+
+  /** Persist local execution (reset/compact done) before completion bookkeeping. */
+  markStewardOperationExecuted(operationId: string, now?: number): StewardOperationRecord {
+    return markStewardOperationExecuted(this.db, operationId, now);
+  }
+
+  /** Release a failed in-flight operation so a retry can claim afresh. */
+  releaseStewardOperation(operationId: string, now?: number): boolean {
+    return releaseStewardOperation(this.db, operationId, now);
   }
 
   /** A SessionSteward bound to this memory's database and bot identity. */

@@ -9,5 +9,10 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-roam": "^1.11.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-roam": {
+      "optional": true
+    }
   }
 }
