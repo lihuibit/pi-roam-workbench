@@ -43,4 +43,82 @@ describe("memory_query read-only enforcement", () => {
       tmp.cleanup();
     }
   });
+
+  it("rejects multi-statement bypasses hidden in strings and comments", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({ actor: "user", kind: "message", content: "guard target" });
+
+      for (const sql of [
+        "SELECT '--' AS x; DELETE FROM events",
+        "SELECT '/*' AS x; DELETE FROM events; SELECT '*/'",
+      ]) {
+        assert.throws(() => tmp.memory.memory_query({ sql }), /single SQL statement/, sql);
+      }
+
+      assert.equal(tmp.memory.memory_query({ sql: "SELECT '--' AS x" }).rows[0]?.x, "--");
+      assert.equal(tmp.memory.memory_query({ sql: "SELECT '/*' AS x" }).rows[0]?.x, "/*");
+      assert.equal(tmp.memory.memory_query({ sql: "SELECT 'a; b' AS x" }).rows[0]?.x, "a; b");
+      assert.equal(
+        tmp.memory.memory_query({ sql: "SELECT 'it''s ; fine' AS x" }).rows[0]?.x,
+        "it's ; fine",
+      );
+      assert.equal(
+        Number(tmp.memory.memory_query({ sql: "SELECT 1 AS n -- ; DELETE FROM events" }).rows[0]?.n),
+        1,
+      );
+      assert.equal(
+        Number(tmp.memory.memory_query({ sql: "SELECT /* ; */ 1 AS n" }).rows[0]?.n),
+        1,
+      );
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("allows SELECT replace(...) but rejects REPLACE INTO", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({ actor: "user", kind: "message", content: "replace target" });
+
+      const ok = tmp.memory.memory_query({ sql: "SELECT replace('hello','l','L') AS r" });
+      assert.equal(ok.rows[0]?.r, "heLLo");
+
+      assert.throws(
+        () =>
+          tmp.memory.memory_query({
+            sql: "REPLACE INTO events (ts, scope, actor, kind, content) VALUES ('t', 'bot', 'user', 'message', 'x')",
+          }),
+        /./,
+      );
+      assert.throws(
+        () =>
+          tmp.memory.memory_query({
+            sql: "WITH t AS (SELECT 1 AS n) REPLACE INTO events (ts, scope, actor, kind, content) SELECT 't', 'bot', 'user', 'message', n FROM t",
+          }),
+        /./,
+      );
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("bounds results at 50 rows and reports truncation", () => {
+    const tmp = createTempMemory();
+    try {
+      for (let i = 0; i < 60; i += 1) {
+        tmp.memory.append({ actor: "user", kind: "message", content: `cap row ${i}` });
+      }
+
+      const res = tmp.memory.memory_query({ sql: "SELECT id, content FROM events ORDER BY id" });
+      assert.equal(res.rows.length, 50);
+      assert.equal(res.truncated, true);
+
+      const few = tmp.memory.memory_query({ sql: "SELECT id FROM events ORDER BY id LIMIT 3" });
+      assert.equal(few.rows.length, 3);
+      assert.equal(few.truncated, false);
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });

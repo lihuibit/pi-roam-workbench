@@ -96,7 +96,10 @@ export class Memory {
     this.dbPath = expandHome(options.dbPath ?? join(this.root, "events.sqlite"));
     this.dataDir = expandHome(options.dataDir ?? defaultBotDataDir(this.botId, this.root));
     this.db = openDatabase(this.dbPath);
-    this.files = new MemoryFiles({ dataDir: this.dataDir });
+    this.files = new MemoryFiles({
+      dataDir: this.dataDir,
+      anchorValidator: (text) => validateAnchors(this.db, text),
+    });
     this.renderer = new ContextRenderer({
       files: this.files,
       db: this.db,

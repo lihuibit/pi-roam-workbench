@@ -49,4 +49,19 @@ describe("conventions.md write isolation", () => {
       tmp.cleanup();
     }
   });
+
+  it("rejects empty excerpts in removeConvention instead of wiping conventions", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.saveConventions("- keep this user wording\n- another rule\n");
+      assert.throws(() => tmp.memory.removeConvention(""), /empty/i);
+      assert.throws(() => tmp.memory.removeConvention("   "), /empty/i);
+      assert.equal(
+        tmp.memory.readConventions(),
+        "- keep this user wording\n- another rule\n",
+      );
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });

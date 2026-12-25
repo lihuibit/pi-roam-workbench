@@ -1,7 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   clampLimit,
-  listEpisodes,
   mapEpisode,
   mapEvent,
   type EpisodeRecord,
@@ -66,16 +65,34 @@ export interface EpisodeCard {
 
 const QUERY_ROW_LIMIT = 50;
 const FORBIDDEN_SQL =
-  /\b(insert|update|delete|drop|alter|create|replace|attach|detach|vacuum|reindex|pragma|begin|commit|rollback|savepoint|release|grant|revoke|analyze)\b/i;
+  /\b(insert|update|delete|drop|alter|create|attach|detach|vacuum|reindex|pragma|begin|commit|rollback|savepoint|release|grant|revoke|analyze)\b/i;
+const REPLACE_INTO_SQL = /\breplace\s+into\b/i;
 
 export function memoryEpisodes(ctx: MemoryToolContext, input: ListEpisodesInput = {}): EpisodeCard[] {
-  if (input.scope || input.workspaceId || input.botId || input.since) {
-    return listEpisodes(ctx.db, {
-      ...input,
-      limit: clampLimit(input.limit, 20, 100),
-    }).map(toCard);
+  // Caller filters can only narrow the context's visible scope, never widen it.
+  if (input.botId && ctx.botId && input.botId !== ctx.botId) return [];
+  if (input.workspaceId && ctx.workspaceId && input.workspaceId !== ctx.workspaceId) return [];
+
+  const limit = clampLimit(input.limit, 20, 100);
+  const vis = visibilityClause(ctx, input.scope);
+  const clauses = [vis.sql];
+  const params: string[] = [...vis.params];
+  if (input.workspaceId) {
+    clauses.push("workspace_id = ?");
+    params.push(input.workspaceId);
   }
-  return listVisibleEpisodes(ctx, clampLimit(input.limit, 20, 100)).map(toCard);
+  if (input.botId) {
+    clauses.push("bot_id = ?");
+    params.push(input.botId);
+  }
+  if (input.since) {
+    clauses.push("ts >= ?");
+    params.push(input.since);
+  }
+  const rows = ctx.db
+    .prepare(`SELECT * FROM episodes WHERE ${clauses.join(" AND ")} ORDER BY ts DESC, id DESC LIMIT ?`)
+    .all(...params, limit) as Array<Record<string, unknown>>;
+  return rows.map(mapEpisode).map(toCard);
 }
 
 export function memorySearch(ctx: MemoryToolContext, input: MemorySearchInput): SearchHit[] {
@@ -142,20 +159,22 @@ export function assertReadOnlySql(sql: string): string {
   if (stripped.includes(";")) throw new Error("Only a single SQL statement is allowed");
   if (!/^(select|with)\b/i.test(stripped)) throw new Error("Only SELECT or WITH … SELECT is allowed");
   if (FORBIDDEN_SQL.test(stripped)) throw new Error("Write, DDL, transaction, ATTACH, and PRAGMA statements are rejected");
+  if (REPLACE_INTO_SQL.test(stripped)) throw new Error("REPLACE INTO is rejected");
   if (/\binto\b/i.test(stripped) && !/\binsert\b/i.test(stripped)) {
     // SELECT … INTO is not valid read-only usage here.
     if (/\bselect\b[\s\S]*\binto\b/i.test(stripped)) {
       throw new Error("SELECT INTO is rejected");
     }
   }
-  return sql.trim().replace(/;+\s*$/g, "");
+  return neutralizeSql(sql).trim().replace(/;+\s*$/g, "");
 }
 
 export function memoryQuery(ctx: MemoryToolContext, input: MemoryQueryInput): QueryResult {
   const sql = assertReadOnlySql(input.sql);
+  const bounded = `SELECT * FROM (${sql}\n) LIMIT ${QUERY_ROW_LIMIT + 1}`;
   const readDb = openReadOnlyDatabase(ctx.dbPath);
   try {
-    const stmt = readDb.prepare(sql);
+    const stmt = readDb.prepare(bounded);
     const rawRows = stmt.all() as Array<Record<string, unknown>>;
     const truncated = rawRows.length > QUERY_ROW_LIMIT;
     const rows = rawRows.slice(0, QUERY_ROW_LIMIT).map(normalizeRow);
@@ -181,14 +200,6 @@ function toCard(episode: EpisodeRecord): EpisodeCard {
     kind: episode.kind,
     ts: episode.ts,
   };
-}
-
-function listVisibleEpisodes(ctx: MemoryToolContext, limit: number): EpisodeRecord[] {
-  const { sql, params } = visibilityClause(ctx, undefined);
-  const rows = ctx.db
-    .prepare(`SELECT * FROM episodes WHERE ${sql} ORDER BY ts DESC, id DESC LIMIT ?`)
-    .all(...params, limit) as Array<Record<string, unknown>>;
-  return rows.map(mapEpisode);
 }
 
 function searchEventsFts(
@@ -257,11 +268,11 @@ function searchEventsLike(
   const rows = ctx.db
     .prepare(
       `SELECT e.* FROM events e
-       WHERE e.content LIKE ? AND ${vis.sql}
+       WHERE e.content LIKE ? ESCAPE '\\' AND ${vis.sql}
        ORDER BY e.id DESC
        LIMIT ?`,
     )
-    .all(`%${query}%`, ...vis.params, limit) as Array<Record<string, unknown>>;
+    .all(likeContainsPattern(query), ...vis.params, limit) as Array<Record<string, unknown>>;
   return rows.map((row) => {
     const event = mapEvent(row);
     return {
@@ -281,14 +292,15 @@ function searchEpisodesLike(
   limit: number,
 ): SearchHit[] {
   const vis = visibilityClause(ctx, scope, "ep");
+  const pattern = likeContainsPattern(query);
   const rows = ctx.db
     .prepare(
       `SELECT ep.* FROM episodes ep
-       WHERE (ep.title LIKE ? OR ep.summary LIKE ?) AND ${vis.sql}
+       WHERE (ep.title LIKE ? ESCAPE '\\' OR ep.summary LIKE ? ESCAPE '\\') AND ${vis.sql}
        ORDER BY ep.id DESC
        LIMIT ?`,
     )
-    .all(`%${query}%`, `%${query}%`, ...vis.params, limit) as Array<Record<string, unknown>>;
+    .all(pattern, pattern, ...vis.params, limit) as Array<Record<string, unknown>>;
   return rows.map((row) => {
     const episode = mapEpisode(row);
     return {
@@ -341,12 +353,60 @@ function ftsPhrase(query: string): string {
   return `"${query.replaceAll('"', '""')}"`;
 }
 
+function likeContainsPattern(query: string): string {
+  return `%${query.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+}
+
 function stripSqlNoise(sql: string): string {
-  return sql
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/--[^\n]*/g, " ")
-    .replace(/'(?:''|[^'])*'/g, "''")
-    .replace(/"(?:[^"]|"")*"/g, '""');
+  return scanSql(sql, false);
+}
+
+function neutralizeSql(sql: string): string {
+  return scanSql(sql, true);
+}
+
+function scanSql(sql: string, preserveLiterals: boolean): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      const start = i;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += preserveLiterals ? sql.slice(start, i) : `${ch}${ch}`;
+    } else if (ch === "[") {
+      const start = i;
+      i += 1;
+      while (i < sql.length && sql[i] !== "]") i += 1;
+      i += 1;
+      out += preserveLiterals ? sql.slice(start, i) : "[]";
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
 }
 
 function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {

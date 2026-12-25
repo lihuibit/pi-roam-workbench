@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { MemoryFiles } from "../src/files.ts";
 import { createTempMemory } from "./helpers.ts";
 
 describe("cognition.md", () => {
@@ -43,6 +45,39 @@ describe("cognition.md", () => {
       const dangling = tmp.memory.validateCognitionAnchors("- 悬空锚点 [#e99999]\n");
       assert.deepEqual(dangling.valid, []);
       assert.deepEqual(dangling.dangling, [99999]);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("reports anchor validation in the rewrite result when wired to the event log", () => {
+    const tmp = createTempMemory();
+    try {
+      const event = tmp.memory.append({
+        actor: "user",
+        kind: "message",
+        content: "验收口径以这三条检查为准",
+      });
+
+      const ok = tmp.memory.rewriteCognition(`# 认知\n\n- 有效锚点 [#e${event.id}]\n`);
+      assert.deepEqual(ok.anchorValidation?.valid, [event.id]);
+      assert.deepEqual(ok.anchorValidation?.dangling, []);
+
+      const bad = tmp.memory.rewriteCognition("# 认知\n\n- 悬空锚点 [#e99999]\n");
+      assert.deepEqual(bad.anchorValidation?.valid, []);
+      assert.deepEqual(bad.anchorValidation?.dangling, [99999]);
+      assert.match(tmp.memory.readCognition(), /悬空锚点/);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("returns null anchorValidation when no validator is provided", () => {
+    const tmp = createTempMemory();
+    try {
+      const files = new MemoryFiles({ dataDir: join(tmp.root, "standalone") });
+      const result = files.rewriteCognition("# 认知\n\n- 无校验条目\n");
+      assert.equal(result.anchorValidation, null);
     } finally {
       tmp.cleanup();
     }

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { openMemory } from "../src/index.ts";
 import { createTempMemory } from "./helpers.ts";
@@ -32,6 +34,24 @@ describe("event persistence", () => {
         assert.equal(window.events.length, 2);
       } finally {
         reopened.close();
+      }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("uses WAL journal mode", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({ actor: "user", kind: "message", content: "wal mode check" });
+      tmp.memory.close();
+
+      const db = new DatabaseSync(join(tmp.root, "events.sqlite"), { readOnly: true });
+      try {
+        const row = db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+        assert.equal(row.journal_mode, "wal");
+      } finally {
+        db.close();
       }
     } finally {
       tmp.cleanup();

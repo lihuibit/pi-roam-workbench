@@ -18,6 +18,7 @@ export const ANCHOR_RE = /\[#e(\d+)\]/g;
 
 export interface MemoryFilesOptions {
   dataDir: string;
+  anchorValidator?: ((text: string) => AnchorValidation) | undefined;
 }
 
 export interface AnchorValidation {
@@ -30,6 +31,8 @@ export interface CognitionRewriteResult {
   content: string;
   truncated: boolean;
   historyPath: string | null;
+  /** Anchor check on the written content; null when no validator was provided. */
+  anchorValidation: AnchorValidation | null;
 }
 
 export function defaultWorkbenchRoot(): string {
@@ -125,8 +128,10 @@ export class MemoryFiles {
   readonly conventionsPath: string;
   readonly cognitionPath: string;
   readonly historyDir: string;
+  readonly anchorValidator: ((text: string) => AnchorValidation) | undefined;
 
   constructor(options: MemoryFilesOptions) {
+    this.anchorValidator = options.anchorValidator;
     this.dataDir = expandHome(options.dataDir);
     this.conventionsPath = join(this.dataDir, "conventions.md");
     this.cognitionPath = join(this.dataDir, "cognition.md");
@@ -156,6 +161,9 @@ export class MemoryFiles {
 
   /** User-only: remove convention lines that contain the given excerpt. */
   removeConvention(excerpt: string): string {
+    if (excerpt.trim().length === 0) {
+      throw new Error("Refusing to remove conventions with an empty excerpt");
+    }
     const current = this.readConventions();
     const next = current
       .split("\n")
@@ -185,6 +193,9 @@ export class MemoryFiles {
     maxTokens = DEFAULT_COGNITION_TOKEN_BUDGET,
   ): CognitionRewriteResult {
     const budgeted = truncateToBudget(content, maxTokens);
+    const anchorValidation = this.anchorValidator
+      ? this.anchorValidator(budgeted.content)
+      : null;
     mkdirSync(this.historyDir, { recursive: true });
     let historyPath: string | null = null;
     if (existsSync(this.cognitionPath)) {
@@ -194,7 +205,7 @@ export class MemoryFiles {
       this.pruneHistory();
     }
     atomicWrite(this.cognitionPath, budgeted.content);
-    return { content: budgeted.content, truncated: budgeted.truncated, historyPath };
+    return { content: budgeted.content, truncated: budgeted.truncated, historyPath, anchorValidation };
   }
 
   private pruneHistory(): void {

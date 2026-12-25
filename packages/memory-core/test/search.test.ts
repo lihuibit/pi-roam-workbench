@@ -39,4 +39,72 @@ describe("memory_search FTS5 trigram", () => {
       tmp.cleanup();
     }
   });
+
+  it("matches 1-2 character Chinese queries via the LIKE fallback", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({
+        actor: "user",
+        kind: "message",
+        content: "端口镜像方案还在等用户确认",
+      });
+
+      const one = tmp.memory.memory_search({ query: "端", kind: "event" });
+      assert.ok(one.some((hit) => hit.snippet.includes("端口镜像")));
+
+      const two = tmp.memory.memory_search({ query: "端口", kind: "event" });
+      assert.ok(two.some((hit) => hit.snippet.includes("端口镜像")));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("escapes LIKE wildcards in the fallback search", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({
+        actor: "user",
+        kind: "message",
+        content: "完成率100%达标_备份记录",
+      });
+      tmp.memory.append({
+        actor: "user",
+        kind: "message",
+        content: "普通记录没有特殊符号",
+      });
+
+      const percent = tmp.memory.memory_search({ query: "%", kind: "event" });
+      assert.equal(percent.length, 1);
+      assert.ok(percent[0]?.snippet.includes("%"));
+
+      const underscore = tmp.memory.memory_search({ query: "_", kind: "event" });
+      assert.equal(underscore.length, 1);
+      assert.ok(underscore[0]?.snippet.includes("_"));
+
+      const mixed = tmp.memory.memory_search({ query: "0%", kind: "event" });
+      assert.ok(mixed.some((hit) => hit.snippet.includes("100%")));
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("tolerates FTS5 special characters in queries", () => {
+    const tmp = createTempMemory();
+    try {
+      tmp.memory.append({
+        actor: "user",
+        kind: "message",
+        content: "waiting-list 方案 *重点* 端口镜像",
+      });
+
+      for (const query of ['"', "a*b", "port*", ":", "-", "端口:镜像", "*重点*"]) {
+        assert.doesNotThrow(() => tmp.memory.memory_search({ query }), query);
+      }
+
+      const hits = tmp.memory.memory_search({ query: "waiting-list", kind: "event" });
+      assert.ok(hits.some((hit) => hit.snippet.includes("waiting-list")));
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });
