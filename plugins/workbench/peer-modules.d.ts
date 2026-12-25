@@ -11,6 +11,7 @@
 // peer is absent lives in `test-support/peer-stub/`.
 
 declare module "@earendil-works/pi-roam/v1" {
+  export const Translations: any;
   export const plugin: any;
   export const Server: any;
   export const BACKGROUND_CONTEXT: any;

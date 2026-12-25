@@ -23,14 +23,21 @@ import {
   type ConventionsView,
   type WorkbenchSnapshot,
 } from "./contract.ts";
-import { messages } from "./messages.ts";
 import {
   BotSessionHeader,
   CognitionPanel,
   ConventionsPanel,
+  CreateWorkspaceBotModal,
   WorkbenchRailSection,
+  createWorkspaceBotInputFromValues,
+  initialCreateWorkspaceBotFormState,
+  nextCreateWorkspaceBotFormState,
+  validateCreateWorkspaceBotForm,
   workbenchCommandHandlers,
   workbenchCommandObjects,
+  type CreateWorkspaceBotField,
+  type CreateWorkspaceBotFormState,
+  type CreateWorkspaceBotFormValues,
   type UiEnv,
 } from "./ui.ts";
 import {
@@ -42,6 +49,33 @@ import {
   webMessageTitle,
   type ElementFactory,
 } from "./web-host.ts";
+
+/**
+ * Module-level refresh signal shared by the three wrappers mounted
+ * together in one page: each wrapper keeps its own `refreshTick`
+ * for its own fetches, so a mutation in one wrapper (e.g. creating
+ * a workspace/Bot through the Cmd+K modal) must also tell the
+ * others — `WorkbenchRailSectionWrapper` subscribes and refetches
+ * its snapshot on every notification, so a just-created workspace
+ * appears in the sidebar immediately, without a remount.
+ */
+const workbenchRefreshListeners = new Set<() => void>();
+
+/** Subscribe to workbench refreshes; returns the unsubscribe function. */
+export function subscribeWorkbenchRefresh(listener: () => void): () => void {
+  workbenchRefreshListeners.add(listener);
+  return () => {
+    workbenchRefreshListeners.delete(listener);
+  };
+}
+
+/** Tell every subscribed wrapper that workbench data changed. */
+export function notifyWorkbenchRefresh(): void {
+  // Snapshot first: a listener may unsubscribe while being notified.
+  for (const listener of [...workbenchRefreshListeners]) {
+    listener();
+  }
+}
 
 /** The callable snapshot of a held UI-bridge reference (`held.plain`). */
 export interface HeldUiPlain {
@@ -159,6 +193,9 @@ export function WorkbenchRailSectionWrapper(
       : undefined;
   const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
   const [error, setError] = useStateHook<string | null>(null);
+  const [refreshTick, setRefreshTick] = useStateHook(0);
+  const [createOpen, setCreateOpen] = useStateHook(false);
+  const [createForm, setCreateForm] = useStateHook<CreateWorkspaceBotFormState>(initialCreateWorkspaceBotFormState());
   useEffectHook(() => {
     let live = true;
     void (async () => {
@@ -176,11 +213,46 @@ export function WorkbenchRailSectionWrapper(
     return () => {
       live = false;
     };
-  }, [plain]);
+  }, [plain, refreshTick]);
+  // Refresh signal: mutations in the sibling wrappers (Cmd+K modal
+  // creation, Bot-header actions) bump this section's tick so the
+  // snapshot refetches while it stays mounted; unsubscribed on unmount.
+  useEffectHook(() => subscribeWorkbenchRefresh(() => setRefreshTick(refreshTick + 1)), [refreshTick]);
+  // Inline creation submit: client validation first (shown inline,
+  // form stays open), then the bridge; success collapses + resets
+  // the form and refreshes the snapshot, RPC failure stays inline.
+  const submitCreate = (values: CreateWorkspaceBotFormValues): void => {
+    const problem = validateCreateWorkspaceBotForm(values);
+    if (problem !== null) {
+      setError(problem);
+      return;
+    }
+    void (async () => {
+      try {
+        await callUi(plain, "createWorkspaceBot", { input: createWorkspaceBotInputFromValues(values) });
+        setError(null);
+        setCreateOpen(false);
+        setCreateForm(initialCreateWorkspaceBotFormState());
+        // Notify (not a local tick): our own subscription refetches,
+        // and every other mounted wrapper refreshes too.
+        notifyWorkbenchRefresh();
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    })();
+  };
   const shownError = visibleError(error, holdErrorText(hold));
   const section = WorkbenchRailSection(
-    { snapshot },
-    { h, ...(openSession ? { onOpenSession: openSession } : {}) },
+    { snapshot, createOpen, createValues: createForm.values },
+    {
+      h,
+      ...(openSession ? { onOpenSession: openSession } : {}),
+      onToggleCreateWorkspaceBot: () => setCreateOpen(!createOpen),
+      onCreateWorkspaceBotField: (field: CreateWorkspaceBotField, value: string) =>
+        setCreateForm(nextCreateWorkspaceBotFormState(createForm, field, value)),
+      onSubmitCreateWorkspaceBot: submitCreate,
+      onCloseCreateWorkspaceBot: () => setCreateOpen(false),
+    },
   );
   if (section === null && shownError === null) return null;
   return h(
@@ -220,6 +292,8 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
   const [draft, setDraft] = useStateHook<string | null>(null);
   const [selectedHistory, setSelectedHistory] = useStateHook("");
+  const [conventionsOpen, setConventionsOpen] = useStateHook(true);
+  const [cognitionOpen, setCognitionOpen] = useStateHook(true);
   const [error, setError] = useStateHook<string | null>(null);
   const [refreshTick, setRefreshTick] = useStateHook(0);
   useEffectHook(() => {
@@ -266,6 +340,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         await action();
         setError(null);
         setRefreshTick(refreshTick + 1);
+        notifyWorkbenchRefresh();
       } catch (caught) {
         setError(errorText(caught));
       }
@@ -302,6 +377,8 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         setSelectedHistory("");
       }),
     onCommandRollover: rollover,
+    onToggleConventionsPanel: () => setConventionsOpen(!conventionsOpen),
+    onToggleCognitionPanel: () => setCognitionOpen(!cognitionOpen),
   };
   const parts: unknown[] = [];
   if (header !== null) {
@@ -313,6 +390,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         {
           botId: conventions.botId,
           content: conventions.content,
+          expanded: conventionsOpen,
           ...(draft === null ? {} : { draft }),
         },
         env,
@@ -322,7 +400,11 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   if (cognition) {
     parts.push(
       CognitionPanel(
-        { panel: cognition, ...(selectedHistory ? { selectedHistoryName: selectedHistory } : {}) },
+        {
+          panel: cognition,
+          expanded: cognitionOpen,
+          ...(selectedHistory ? { selectedHistoryName: selectedHistory } : {}),
+        },
         env,
       ),
     );
@@ -335,10 +417,10 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
 
 /**
  * Page-life command handlers: "新建工作区 / 新建 Bot" opens the
- * create form, "编辑约定" opens the conventions editor (for the
- * snapshot's first Bot — per-session editing lives in the header
- * item). The rollover command is session-scoped and mounted by the
- * header wrapper instead.
+ * create form in a centered modal overlay, "编辑约定" opens the
+ * conventions editor (for the snapshot's first Bot — per-session
+ * editing lives in the header item). The rollover command is
+ * session-scoped and mounted by the header wrapper instead.
  */
 export function WorkbenchCommandHoldWrapper(
   _props: Record<string, never> | undefined,
@@ -357,6 +439,7 @@ export function WorkbenchCommandHoldWrapper(
   const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
   const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
   const [panel, setPanel] = useStateHook<"create" | "conventions" | "">("");
+  const [createForm, setCreateForm] = useStateHook<CreateWorkspaceBotFormState>(initialCreateWorkspaceBotFormState());
   const [error, setError] = useStateHook<string | null>(null);
   const [refreshTick, setRefreshTick] = useStateHook(0);
   useEffectHook(() => {
@@ -394,12 +477,34 @@ export function WorkbenchCommandHoldWrapper(
     };
   }, [plain, firstBotId, refreshTick]);
 
+  // Escape closes the Cmd+K modal while it is open (listener cleaned
+  // up on close/unmount). Structural document typing: the repo
+  // tsconfig has no DOM lib, and headless runs have no document.
+  useEffectHook(() => {
+    if (panel !== "create") return;
+    const doc = (globalThis as unknown as {
+      document?: {
+        addEventListener: (type: string, listener: (event: { key?: string }) => void) => void;
+        removeEventListener: (type: string, listener: (event: { key?: string }) => void) => void;
+      };
+    }).document;
+    if (doc === undefined || typeof doc.addEventListener !== "function") return;
+    const onKeydown = (event: { key?: string }): void => {
+      if (event.key === "Escape") setPanel("");
+    };
+    doc.addEventListener("keydown", onKeydown);
+    return () => {
+      doc.removeEventListener("keydown", onKeydown);
+    };
+  }, [panel]);
+
   const runAction = (action: () => Promise<unknown>): void => {
     void (async () => {
       try {
         await action();
         setError(null);
         setRefreshTick(refreshTick + 1);
+        notifyWorkbenchRefresh();
       } catch (caught) {
         setError(errorText(caught));
       }
@@ -437,56 +542,43 @@ export function WorkbenchCommandHoldWrapper(
     );
   }
   if (panel === "create") {
-    const readField = (
-      event: { currentTarget?: { form?: { querySelector?: (sel: string) => { value?: unknown } | null } | null } },
-      selector: string,
-    ): string => {
-      const value = event?.currentTarget?.form?.querySelector?.(selector)?.value;
-      return typeof value === "string" ? value : "";
+    // Modal creation submit: validation errors and RPC failures stay
+    // inline in the modal; success closes it, resets the form, and
+    // refreshes the snapshot/conventions data.
+    const submitCreate = (values: CreateWorkspaceBotFormValues): void => {
+      const problem = validateCreateWorkspaceBotForm(values);
+      if (problem !== null) {
+        setError(problem);
+        return;
+      }
+      void (async () => {
+        try {
+          await callUi(plain, "createWorkspaceBot", { input: createWorkspaceBotInputFromValues(values) });
+          setError(null);
+          setPanel("");
+          setCreateForm(initialCreateWorkspaceBotFormState());
+          setRefreshTick(refreshTick + 1);
+          // The sidebar section is a sibling wrapper with its own
+          // tick: notify it so the new workspace appears immediately.
+          notifyWorkbenchRefresh();
+        } catch (caught) {
+          setError(errorText(caught));
+        }
+      })();
     };
     return h(
       "span",
       { "data-workbench-command-hold": "" },
-      h(
-        "form",
-        { "data-workbench-create": "" },
-        h("span", null, messages.zh.newWorkspaceBot),
-        h("input", { "data-create-workspace-id": "", name: "workspaceId", placeholder: "workspaceId" }),
-        h("input", { "data-create-workspace-name": "", name: "workspaceName", placeholder: "workspace name" }),
-        h("input", { "data-create-workspace-dir": "", name: "workspaceDir", placeholder: "/path/to/project" }),
-        h("input", { "data-create-bot-id": "", name: "botId", placeholder: "botId" }),
-        h("input", { "data-create-bot-name": "", name: "botName", placeholder: "bot name" }),
-        h(
-          "button",
-          {
-            type: "button",
-            "data-create-submit": "",
-            onClick: (event: Parameters<typeof readField>[0]) => {
-              const workspaceId = readField(event, "[data-create-workspace-id]");
-              const botId = readField(event, "[data-create-bot-id]");
-              runAction(async () => {
-                await callUi(plain, "createWorkspaceBot", {
-                  input: {
-                    workspace: {
-                      workspaceId,
-                      name: readField(event, "[data-create-workspace-name]") || workspaceId,
-                      dir: readField(event, "[data-create-workspace-dir]"),
-                    },
-                    bot: {
-                      botId,
-                      name: readField(event, "[data-create-bot-name]") || botId,
-                      workspaceId,
-                    },
-                  },
-                });
-                setPanel("");
-              });
-            },
-          },
-          messages.zh.save,
-        ),
+      CreateWorkspaceBotModal(
+        { values: createForm.values, error: shownError },
+        {
+          ...env,
+          onCreateWorkspaceBotField: (field: CreateWorkspaceBotField, value: string) =>
+            setCreateForm(nextCreateWorkspaceBotFormState(createForm, field, value)),
+          onSubmitCreateWorkspaceBot: submitCreate,
+          onCloseCreateWorkspaceBot: () => setPanel(""),
+        },
       ),
-      ...(shownError === null ? [] : [errorNode(h, shownError)]),
     );
   }
   return shownError === null ? null : errorNode(h, shownError);

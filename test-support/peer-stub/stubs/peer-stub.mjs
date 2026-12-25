@@ -12,6 +12,7 @@ const fail = (name) => () => {
 export const __peerStub = true;
 
 // @earendil-works/pi-roam/v1 (contract declarations)
+export const Translations = Object.freeze({ kind: "registry", name: "chord.translations", version: 1 });
 export const plugin = fail("plugin");
 export const Server = fail("Server");
 export const BACKGROUND_CONTEXT = undefined;

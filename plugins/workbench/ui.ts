@@ -16,12 +16,132 @@
 import type {
   BotHeaderView,
   CognitionPanelView,
+  CreateWorkspaceBotInput,
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import type { ElementFactory } from "./web-host.ts";
+
+// ---------------------------------------------------------------------------
+// Create-workspace/Bot form model (pure): values, auto-slug state,
+// validation, and the bridge input. Shared by the sidebar inline form
+// and the command-palette modal form — one model, two hosts.
+// ---------------------------------------------------------------------------
+
+/** The creation form's field values, as typed (untrimmed; validation trims). */
+export interface CreateWorkspaceBotFormValues {
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly workspaceDir: string;
+  readonly botId: string;
+  readonly botName: string;
+  /** Optional Bot main model; empty means the session defaults. */
+  readonly model: string;
+}
+
+export type CreateWorkspaceBotField = keyof CreateWorkspaceBotFormValues;
+
+/** Form state: values plus which ID fields the user has edited by hand. */
+export interface CreateWorkspaceBotFormState {
+  readonly values: CreateWorkspaceBotFormValues;
+  /** Once true, the workspace ID no longer auto-follows the workspace name. */
+  readonly workspaceIdTouched: boolean;
+  /** Once true, the Bot ID no longer auto-follows the Bot name. */
+  readonly botIdTouched: boolean;
+}
+
+/** A fresh, empty creation form (no field touched). */
+export function initialCreateWorkspaceBotFormState(): CreateWorkspaceBotFormState {
+  return {
+    values: { workspaceId: "", workspaceName: "", workspaceDir: "", botId: "", botName: "", model: "" },
+    workspaceIdTouched: false,
+    botIdTouched: false,
+  };
+}
+
+/**
+ * The registry slug for a display name: lowercase, runs of non
+ * `[a-z0-9]` collapse to one `-`, edges trimmed — the store's safe-id
+ * shape (`^[a-z0-9][a-z0-9_-]{0,63}$`). A name with no ASCII letters or
+ * digits (e.g. pure Chinese) slugs to `""`: the user types the ID.
+ */
+export function slugifyWorkbenchId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .replace(/-+$/, "")
+    .slice(0, 64)
+    .replace(/-+$/, "");
+  return slug;
+}
+
+/**
+ * The next form state after one field edit. Auto-slug: editing a name
+ * rewrites its ID from the slug until the user edits that ID field by
+ * hand; a hand edit (even clearing it) stops the following for good.
+ */
+export function nextCreateWorkspaceBotFormState(
+  state: CreateWorkspaceBotFormState,
+  field: CreateWorkspaceBotField,
+  value: string,
+): CreateWorkspaceBotFormState {
+  const values = { ...state.values, [field]: value };
+  let { workspaceIdTouched, botIdTouched } = state;
+  if (field === "workspaceId") {
+    workspaceIdTouched = true;
+  } else if (field === "workspaceName" && !workspaceIdTouched) {
+    values.workspaceId = slugifyWorkbenchId(value);
+  } else if (field === "botId") {
+    botIdTouched = true;
+  } else if (field === "botName" && !botIdTouched) {
+    values.botId = slugifyWorkbenchId(value);
+  }
+  return { values, workspaceIdTouched, botIdTouched };
+}
+
+const SAFE_FORM_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/**
+ * Client-side validation mirroring the server store's rules (safe-slug
+ * ids, non-empty names, a directory): the first problem as a Chinese
+ * message, or `null` when the values may be submitted. RPC errors are
+ * surfaced separately by the wrappers.
+ */
+export function validateCreateWorkspaceBotForm(values: CreateWorkspaceBotFormValues): string | null {
+  if (values.workspaceName.trim().length === 0) return messages.zh.workspaceNameRequired;
+  const dir = values.workspaceDir.trim();
+  if (dir.length === 0) return messages.zh.workspaceDirRequired;
+  if (!dir.startsWith("/") && dir !== "~" && !dir.startsWith("~/")) return messages.zh.workspaceDirAbsolute;
+  if (values.workspaceId.trim().length === 0) return messages.zh.workspaceIdRequired;
+  if (!SAFE_FORM_ID.test(values.workspaceId.trim())) return messages.zh.workspaceIdInvalid;
+  if (values.botName.trim().length === 0) return messages.zh.botNameRequired;
+  if (values.botId.trim().length === 0) return messages.zh.botIdRequired;
+  if (!SAFE_FORM_ID.test(values.botId.trim())) return messages.zh.botIdInvalid;
+  return null;
+}
+
+/** The `createWorkspaceBot` bridge input for validated form values (trimmed; empty model omitted). */
+export function createWorkspaceBotInputFromValues(values: CreateWorkspaceBotFormValues): CreateWorkspaceBotInput {
+  const workspaceId = values.workspaceId.trim();
+  const model = values.model.trim();
+  return {
+    workspace: {
+      workspaceId,
+      name: values.workspaceName.trim() || workspaceId,
+      dir: values.workspaceDir.trim(),
+    },
+    bot: {
+      botId: values.botId.trim(),
+      name: values.botName.trim() || values.botId.trim(),
+      workspaceId,
+      ...(model.length > 0 ? { mainModel: model } : {}),
+    },
+  };
+}
 
 /** The environment a presentational component renders against (host-wired in `web.tsx`). */
 export interface UiEnv {
@@ -45,6 +165,136 @@ export interface UiEnv {
   onCommandEditConventions?: (() => void) | undefined;
   /** Command palette: "换新段" fired for a session (mounted by the header wrapper). */
   onCommandRollover?: ((sessionId: string) => void) | undefined;
+  /** Sidebar: the "+ 新建工作区 / 新建 Bot" button toggles the inline creation form. */
+  onToggleCreateWorkspaceBot?: (() => void) | undefined;
+  /** Creation form field edited (controlled input; the wrapper applies auto-slug). */
+  onCreateWorkspaceBotField?: ((field: CreateWorkspaceBotField, value: string) => void) | undefined;
+  /** Creation form submitted with its current values (the wrapper validates + calls the bridge). */
+  onSubmitCreateWorkspaceBot?: ((values: CreateWorkspaceBotFormValues) => void) | undefined;
+  /** Creation form dismissed (modal backdrop/×/取消, or the inline form's cancel). */
+  onCloseCreateWorkspaceBot?: (() => void) | undefined;
+  /** Conventions panel collapse/expand toggle. */
+  onToggleConventionsPanel?: ((botId: string) => void) | undefined;
+  /** Cognition panel collapse/expand toggle. */
+  onToggleCognitionPanel?: ((botId: string) => void) | undefined;
+}
+
+// Inline styles (no stylesheet in this facet): one cohesive set for the
+// sidebar group, the creation forms, and the memory panels, over the
+// host page's own colors (translucent neutrals read on any theme).
+
+const railSectionStyle = { padding: "4px 2px" } as const;
+const emptyStateStyle = {
+  padding: "10px 12px",
+  margin: "4px 0 8px",
+  border: "1px dashed rgba(127,127,127,0.5)",
+  borderRadius: 8,
+  fontSize: 13,
+  opacity: 0.85,
+} as const;
+const createToggleStyle = {
+  marginTop: 8,
+  padding: "6px 12px",
+  borderRadius: 8,
+  border: "1px solid rgba(127,127,127,0.45)",
+  background: "rgba(127,127,127,0.12)",
+  cursor: "pointer",
+  fontSize: 13,
+} as const;
+const formStyle = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+  marginTop: 8,
+  padding: 12,
+  border: "1px solid rgba(127,127,127,0.4)",
+  borderRadius: 10,
+  background: "rgba(127,127,127,0.07)",
+} as const;
+const fieldStyle = { display: "flex", flexDirection: "column" as const, gap: 3, fontSize: 12 } as const;
+const inputStyle = {
+  width: "100%",
+  boxSizing: "border-box" as const,
+  padding: "6px 8px",
+  borderRadius: 6,
+  border: "1px solid rgba(127,127,127,0.45)",
+  background: "transparent",
+  color: "inherit",
+  fontSize: 13,
+} as const;
+const primaryButtonStyle = {
+  padding: "6px 14px",
+  borderRadius: 8,
+  border: "1px solid rgba(127,127,127,0.5)",
+  background: "rgba(127,127,127,0.18)",
+  cursor: "pointer",
+  fontSize: 13,
+} as const;
+const secondaryButtonStyle = {
+  padding: "6px 14px",
+  borderRadius: 8,
+  border: "1px solid rgba(127,127,127,0.4)",
+  background: "transparent",
+  cursor: "pointer",
+  fontSize: 13,
+} as const;
+const panelStyle = {
+  border: "1px solid rgba(127,127,127,0.35)",
+  borderRadius: 10,
+  padding: "8px 10px",
+  margin: "8px 0",
+  background: "rgba(127,127,127,0.06)",
+} as const;
+const panelToggleStyle = {
+  display: "block",
+  width: "100%",
+  textAlign: "left" as const,
+  padding: "2px 0",
+  border: "none",
+  background: "transparent",
+  color: "inherit",
+  cursor: "pointer",
+  fontSize: 13,
+  fontWeight: 600,
+} as const;
+const modalOverlayStyle = {
+  position: "fixed",
+  inset: 0,
+  zIndex: 1000,
+  background: "rgba(0,0,0,0.5)",
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+} as const;
+const modalCardStyle = {
+  width: "min(480px, calc(100vw - 32px))",
+  maxHeight: "calc(100vh - 48px)",
+  overflowY: "auto" as const,
+  borderRadius: 12,
+  border: "1px solid var(--semantic-color-border-secondary, rgba(127,127,127,0.45))",
+  background: "var(--semantic-color-background-canvas, #1e1e1e)",
+  padding: 16,
+  boxShadow: "0 12px 40px rgba(0,0,0,0.35)",
+} as const;
+const modalHeaderStyle = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  marginBottom: 4,
+} as const;
+const closeButtonStyle = {
+  border: "none",
+  background: "transparent",
+  color: "inherit",
+  cursor: "pointer",
+  fontSize: 18,
+  lineHeight: 1,
+  padding: "2px 6px",
+} as const;
+
+/** One controlled form field's event value (the conventions textarea's rule). */
+function fieldEventValue(event: { target?: { value?: unknown } } | undefined): string {
+  return typeof event?.target?.value === "string" ? event.target.value : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -156,16 +406,153 @@ export function diffLines(oldText: string, newText: string): DiffLine[] {
 // Presentational components: (props, env) => element | null
 // ---------------------------------------------------------------------------
 
+/** The creation form's props: its current values (controlled; the wrapper owns state). */
+export interface CreateWorkspaceBotFormProps {
+  readonly values?: CreateWorkspaceBotFormValues | undefined;
+}
+
+/**
+ * The shared "新建工作区 / 新建 Bot" creation form: labeled,
+ * controlled fields for workspace name/dir/ID, Bot name/ID, and an
+ * optional model. IDs auto-slug from the names (the wrapper's
+ * `nextCreateWorkspaceBotFormState`) until edited by hand. Submit
+ * hands the current values to `onSubmitCreateWorkspaceBot`; the
+ * wrapper validates, calls the bridge, and shows errors inline.
+ */
+export function CreateWorkspaceBotForm(props: CreateWorkspaceBotFormProps, env: UiEnv): unknown {
+  const { h } = env;
+  const values = props.values ?? initialCreateWorkspaceBotFormState().values;
+  const field = (
+    label: string,
+    dataAttribute: string,
+    fieldKey: CreateWorkspaceBotField,
+    placeholder: string,
+  ): unknown =>
+    h(
+      "label",
+      { style: fieldStyle, "data-create-field": fieldKey },
+      label,
+      h("input", {
+        style: inputStyle,
+        [dataAttribute]: "",
+        name: fieldKey,
+        placeholder,
+        value: values[fieldKey],
+        onChange: (event: { target?: { value?: unknown } } | undefined) =>
+          env.onCreateWorkspaceBotField?.(fieldKey, fieldEventValue(event)),
+      }),
+    );
+  return h(
+    "form",
+    { "data-workbench-create": "", style: formStyle },
+    field(messages.zh.workspaceName, "data-create-workspace-name", "workspaceName", messages.zh.workspaceName),
+    field(messages.zh.workspaceDir, "data-create-workspace-dir", "workspaceDir", "/path/to/project"),
+    field(messages.zh.workspaceId, "data-create-workspace-id", "workspaceId", messages.zh.workspaceId),
+    field(messages.zh.botName, "data-create-bot-name", "botName", messages.zh.botName),
+    field(messages.zh.botId, "data-create-bot-id", "botId", messages.zh.botId),
+    field(messages.zh.botModel, "data-create-model", "model", messages.zh.botModel),
+    h(
+      "div",
+      { style: { display: "flex", gap: 8, marginTop: 4 } },
+      h(
+        "button",
+        {
+          type: "button",
+          style: primaryButtonStyle,
+          "data-create-submit": "",
+          onClick: () => env.onSubmitCreateWorkspaceBot?.(values),
+        },
+        messages.zh.create,
+      ),
+      ...(env.onCloseCreateWorkspaceBot === undefined
+        ? []
+        : [
+            h(
+              "button",
+              {
+                type: "button",
+                style: secondaryButtonStyle,
+                "data-create-cancel": "",
+                onClick: () => env.onCloseCreateWorkspaceBot?.(),
+              },
+              messages.zh.cancel,
+            ),
+          ]),
+    ),
+  );
+}
+
+/**
+ * The Cmd+K creation form as a centered modal: a fixed, full-viewport
+ * semi-transparent backdrop (clicking it dismisses) holding a styled
+ * card — header title, a `×` close button, and the shared form — so
+ * the form floats above the page, clearly visible, never obscured.
+ */
+/** The modal's props: the form's, plus the inline validation/RPC error line. */
+export interface CreateWorkspaceBotModalProps extends CreateWorkspaceBotFormProps {
+  readonly error?: string | null | undefined;
+}
+
+export function CreateWorkspaceBotModal(props: CreateWorkspaceBotModalProps, env: UiEnv): unknown {
+  const { h } = env;
+  return h(
+    "div",
+    {
+      "data-workbench-create-modal": "",
+      style: modalOverlayStyle,
+      onClick: (event: { target?: unknown; currentTarget?: unknown } | undefined) => {
+        if (event !== undefined && event.target === event.currentTarget) env.onCloseCreateWorkspaceBot?.();
+      },
+    },
+    h(
+      "div",
+      {
+        "data-workbench-create-modal-card": "",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": messages.zh.newWorkspaceBot,
+        style: modalCardStyle,
+      },
+      h(
+        "div",
+        { style: modalHeaderStyle },
+        h("span", { style: { fontWeight: 600, fontSize: 15 } }, messages.zh.newWorkspaceBot),
+        h(
+          "button",
+          {
+            type: "button",
+            style: closeButtonStyle,
+            "data-create-close": "",
+            "aria-label": messages.zh.close,
+            title: messages.zh.close,
+            onClick: () => env.onCloseCreateWorkspaceBot?.(),
+          },
+          "×",
+        ),
+      ),
+      CreateWorkspaceBotForm(props, env),
+      ...(props.error ? [h("span", { "data-workbench-error": "", style: { color: "#e5534b", fontSize: 13, display: "block", marginTop: 8 } }, props.error)] : []),
+    ),
+  );
+}
+
 /** The sidebar section's props: the snapshot it groups (host-fetched in `web.tsx`). */
 export interface WorkbenchRailSectionProps {
   readonly snapshot?: WorkbenchSnapshot | null | undefined;
+  /** Whether the inline creation form below the toggle button is expanded. */
+  readonly createOpen?: boolean | undefined;
+  /** The inline creation form's values (used when `createOpen`). */
+  readonly createValues?: CreateWorkspaceBotFormValues | undefined;
 }
 
 /**
  * Sidebar body group (`CodingRailSections`): per registered
  * workspace, its resident Bots (part/epoch or "no session yet",
  * click-to-open) and their recent execution Agent sessions with
- * live statuses. Renders nothing until a snapshot is available.
+ * live statuses. With no workspaces it shows a friendly empty-state
+ * guide instead of a blank group. A "+ 新建工作区 / 新建 Bot" button
+ * always closes the section; it toggles the inline creation form
+ * open/closed below it. Renders nothing until a snapshot is available.
  */
 export function WorkbenchRailSection(
   props: WorkbenchRailSectionProps,
@@ -186,6 +573,7 @@ export function WorkbenchRailSection(
             "data-workbench-exec": exec.execId,
             "data-exec-status": exec.status,
             "data-exec-session": exec.execSession ?? "",
+            style: { fontSize: 12, opacity: 0.8, paddingLeft: 14 },
           },
           `${exec.role} · ${exec.status}`,
         ),
@@ -199,6 +587,7 @@ export function WorkbenchRailSection(
             type: "button",
             "data-open-session": sessionId ?? "",
             disabled: sessionId === null,
+            style: { padding: "3px 6px", border: "none", background: "transparent", color: "inherit", cursor: "pointer", fontSize: 13 },
             onClick: () => {
               if (sessionId !== null) env.onOpenSession?.(sessionId);
             },
@@ -210,12 +599,39 @@ export function WorkbenchRailSection(
     });
     return h(
       "section",
-      { "data-workbench-workspace": group.workspace.workspaceId, key: group.workspace.workspaceId },
-      h("h3", null, group.workspace.name),
+      { "data-workbench-workspace": group.workspace.workspaceId, key: group.workspace.workspaceId, style: { marginTop: 6 } },
+      h("h3", { style: { margin: "6px 0 2px", fontSize: 13 } }, group.workspace.name),
       ...bots,
     );
   });
-  return h("div", { "data-workbench-section": workbenchPlugin.id("rail-section") }, ...groups);
+  const children: unknown[] = [...groups];
+  if (groups.length === 0) {
+    children.push(
+      h("div", { "data-workbench-empty": "", style: emptyStateStyle }, messages.zh.emptyWorkspaces),
+    );
+  }
+  children.push(
+    h(
+      "button",
+      {
+        type: "button",
+        style: createToggleStyle,
+        "data-workbench-create-toggle": "",
+        "data-create-toggle": "",
+        "aria-expanded": props.createOpen ?? false,
+        onClick: () => env.onToggleCreateWorkspaceBot?.(),
+      },
+      `+ ${messages.zh.newWorkspaceBot}`,
+    ),
+  );
+  if (props.createOpen) {
+    children.push(CreateWorkspaceBotForm({ values: props.createValues }, env));
+  }
+  return h(
+    "div",
+    { "data-workbench-section": workbenchPlugin.id("rail-section"), style: railSectionStyle },
+    ...children,
+  );
 }
 
 /** The Bot session header's props: the session shown, and its header data when it is a Bot's. */
@@ -236,29 +652,47 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
   const model = botHeaderModel(props.header);
   if (!model.visible || !props.header) return null;
   const { h } = env;
+  const metaStyle = { fontSize: 12, opacity: 0.85 } as const;
   const children: unknown[] = [
     h(
       "span",
-      { "data-bot-header-part": "" },
+      { "data-bot-header-part": "", style: metaStyle },
       `${messages.zh.part} ${model.part} · ${messages.zh.epoch} ${model.epoch}`,
     ),
-    h("span", { "data-bot-header-usage": "" }, model.usageLabel),
+    h("span", { "data-bot-header-usage": "", style: metaStyle }, model.usageLabel),
   ];
   if (model.pendingRollover) {
-    children.push(h("span", { "data-bot-header-pending": "" }, messages.zh.pendingRolloverNote));
+    children.push(h("span", { "data-bot-header-pending": "", style: metaStyle }, messages.zh.pendingRolloverNote));
   }
   children.push(
     h(
       "button",
       {
         type: "button",
+        style: primaryButtonStyle,
         "data-bot-rollover-button": "",
         onClick: () => env.onRollover?.(props.header?.sessionId ?? props.session),
       },
       messages.zh.rolloverButton,
     ),
   );
-  return h("span", { "data-bot-header": props.header.botId }, ...children);
+  return h(
+    "span",
+    {
+      "data-bot-header": props.header.botId,
+      style: {
+        display: "inline-flex",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 10,
+        padding: "6px 10px",
+        border: "1px solid rgba(127,127,127,0.35)",
+        borderRadius: 10,
+        background: "rgba(127,127,127,0.06)",
+      },
+    },
+    ...children,
+  );
 }
 
 /** The conventions panel's props: the Bot, its saved text, and the editor draft when editing. */
@@ -266,23 +700,52 @@ export interface ConventionsPanelProps {
   readonly botId: string;
   readonly content: string;
   readonly draft?: string | undefined;
+  /** Whether the editor body is shown under the toggle header (default: shown). */
+  readonly expanded?: boolean | undefined;
 }
 
 /**
  * Conventions panel: the user's verbatim `conventions.md` in an
  * editor, saveable only through the UI bridge (`onSaveConventions`
  * is wired by the host wrapper to `saveConventions`). There is no
- * model-side path to this component's save.
+ * model-side path to this component's save. The header row toggles
+ * the body collapsed/expanded (`onToggleConventionsPanel`).
  */
 export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unknown {
   const { h } = env;
   const value = props.draft ?? props.content;
+  const expanded = props.expanded ?? true;
+  const toggle = h(
+    "button",
+    {
+      type: "button",
+      style: panelToggleStyle,
+      "data-conventions-toggle": "",
+      "aria-expanded": expanded,
+      onClick: () => env.onToggleConventionsPanel?.(props.botId),
+    },
+    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.conventionsTitle}`,
+  );
+  if (!expanded) {
+    return h("section", { "data-conventions-panel": props.botId, style: panelStyle }, toggle);
+  }
   return h(
     "section",
-    { "data-conventions-panel": props.botId },
-    h("h3", null, messages.zh.conventionsTitle),
+    { "data-conventions-panel": props.botId, style: panelStyle },
+    toggle,
     h("textarea", {
       "data-conventions-editor": "",
+      style: {
+        width: "100%",
+        boxSizing: "border-box",
+        minHeight: 80,
+        padding: "6px 8px",
+        borderRadius: 6,
+        border: "1px solid rgba(127,127,127,0.45)",
+        background: "transparent",
+        color: "inherit",
+        fontSize: 13,
+      },
       value,
       onChange: (event: { target?: { value?: unknown } } | undefined) =>
         env.onConventionsDraft?.(props.botId, typeof event?.target?.value === "string" ? event.target.value : ""),
@@ -291,6 +754,7 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
       "button",
       {
         type: "button",
+        style: { ...primaryButtonStyle, marginTop: 6 },
         "data-conventions-save": "",
         onClick: () => void env.onSaveConventions?.(props.botId, value),
       },
@@ -303,18 +767,37 @@ export function ConventionsPanel(props: ConventionsPanelProps, env: UiEnv): unkn
 export interface CognitionPanelProps {
   readonly panel?: CognitionPanelView | null | undefined;
   readonly selectedHistoryName?: string | undefined;
+  /** Whether the panel body is shown under the toggle header (default: shown). */
+  readonly expanded?: boolean | undefined;
 }
 
 /**
  * Cognition panel: current `cognition.md`, the newest history
  * versions (at most 5) each with a one-click rollback, a line diff
  * of the picked version against current, and the pending
- * verification items from `pending_checks.json`, shown plainly.
+ * verification items from `pending_checks.json`, shown plainly. The
+ * header row toggles the body collapsed/expanded
+ * (`onToggleCognitionPanel`).
  */
 export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown {
   if (!props.panel) return null;
   const { h } = env;
   const { panel } = props;
+  const expanded = props.expanded ?? true;
+  const toggle = h(
+    "button",
+    {
+      type: "button",
+      style: panelToggleStyle,
+      "data-cognition-toggle": "",
+      "aria-expanded": expanded,
+      onClick: () => env.onToggleCognitionPanel?.(panel.botId),
+    },
+    `${expanded ? messages.zh.collapse : messages.zh.expand} ${messages.zh.cognitionTitle}`,
+  );
+  if (!expanded) {
+    return h("section", { "data-cognition-panel": panel.botId, style: panelStyle }, toggle);
+  }
   const history = panel.history.map((entry) =>
     h(
       "div",
@@ -361,13 +844,29 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
   );
   return h(
     "section",
-    { "data-cognition-panel": panel.botId },
-    h("h3", null, messages.zh.cognitionTitle),
-    h("pre", { "data-cognition-current": "" }, panel.current),
-    h("h4", null, messages.zh.pendingChecksTitle),
-    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "" }, "(none)")]),
-    h("h4", null, "history"),
-    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "" }, messages.zh.noHistory)]),
+    { "data-cognition-panel": panel.botId, style: panelStyle },
+    toggle,
+    h(
+      "pre",
+      {
+        "data-cognition-current": "",
+        style: {
+          whiteSpace: "pre-wrap",
+          overflowX: "auto",
+          margin: "6px 0",
+          padding: "6px 8px",
+          borderRadius: 6,
+          border: "1px solid rgba(127,127,127,0.3)",
+          background: "rgba(127,127,127,0.08)",
+          fontSize: 12,
+        },
+      },
+      panel.current,
+    ),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, messages.zh.pendingChecksTitle),
+    ...(pending.length > 0 ? pending : [h("p", { "data-pending-checks-empty": "", style: { fontSize: 12, opacity: 0.8 } }, "(none)")]),
+    h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, "history"),
+    ...(history.length > 0 ? history : [h("p", { "data-cognition-history-empty": "", style: { fontSize: 12, opacity: 0.8 } }, messages.zh.noHistory)]),
     ...(diff === null ? [] : [diff]),
   );
 }
@@ -436,6 +935,16 @@ export interface WorkbenchWebRegistrationDeps {
   botHeaderComponent: unknown;
   /** Page-hold component mounting the page-level command handlers. */
   commandHoldComponent: unknown;
+  /**
+   * The `Translations` registry token (`chord.translations`, v1; real
+   * peer or fallback). With `translations`, registration contributes
+   * this plugin's catalogs there — without it, Pi Roam renders raw
+   * message keys (`workbenchSection`, `newWorkspaceBot`) for every
+   * `MessageData` title in the sidebar and the Cmd+K palette.
+   */
+  Translations?: unknown;
+  /** The catalog entries (`catalog.translations`) for the `Translations` contribution. */
+  translations?: unknown;
   /** Body-group order: after the coding app's Places (50), before later groups. */
   order?: number | undefined;
 }
@@ -445,15 +954,17 @@ export interface WorkbenchWebRegistration {
   readonly railSectionPart: string;
   readonly botHeaderPart: string;
   readonly commandIds: readonly string[];
+  /** Whether the catalogs were contributed to the `Translations` registry. */
+  readonly translationsContributed: boolean;
 }
 
 /**
- * Register the workbench UI from the web facet: sidebar body group,
- * Bot session header item, the three palette commands, and the
- * page-hold command handlers. Additive only by construction — the
- * deps carry no rail-view token and this function contributes to no
- * component-registry, so it cannot replace the sidebar another
- * plugin owns.
+ * Register the workbench UI from the web facet: this plugin's
+ * translations, the sidebar body group, the Bot session header item,
+ * the three palette commands, and the page-hold command handlers.
+ * Additive only by construction — the deps carry no rail-view token
+ * and this function contributes to no component-registry, so it
+ * cannot replace the sidebar another plugin owns.
  */
 export function registerWorkbenchWeb(
   self: { contribute(token: unknown, value: unknown): void },
@@ -461,13 +972,27 @@ export function registerWorkbenchWeb(
 ): WorkbenchWebRegistration {
   const railSectionPart = workbenchPlugin.id("rail-section");
   const botHeaderPart = workbenchPlugin.id("bot-header");
+  // Catalogs first (the peer's own places facet contributes its
+  // translations before anything else): every MessageData title this
+  // facet declares — rail section, palette commands — renders from
+  // the contributed catalogs in the active language.
+  const translationsContributed = deps.Translations !== undefined && deps.translations !== undefined;
+  if (translationsContributed) {
+    self.contribute(deps.Translations, deps.translations);
+  }
   self.contribute(deps.CodingRailSections, [
     {
+      // Dual spelling for Pi Roam 1.10.0 + 1.11.0: 1.11 reads
+      // `part`/`slot`/`component`, 1.10 reads `id`/`Section` (same
+      // props: `{ root, model }`); each host ignores the other's
+      // fields, and `title` is a body MessageData in both.
       slot: "body",
       part: railSectionPart,
+      id: railSectionPart,
       title: deps.titleFor("workbenchSection"),
       order: deps.order ?? 60,
       component: deps.railSectionComponent,
+      Section: deps.railSectionComponent,
     },
   ]);
   self.contribute(deps.SessionParts, [
@@ -481,5 +1006,6 @@ export function registerWorkbenchWeb(
     railSectionPart,
     botHeaderPart,
     commandIds: WORKBENCH_COMMANDS.map((def) => def.id),
+    translationsContributed,
   };
 }

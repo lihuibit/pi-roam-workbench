@@ -22,9 +22,11 @@ import { registerWorkbenchWeb } from "./ui.ts";
 import {
   CodingRailSectionsToken,
   SessionPartsToken,
+  TranslationsToken,
   registerPageHold,
   registerWebCommand,
   webMessageTitle,
+  workbenchTranslations,
 } from "./web-host.ts";
 import {
   BotSessionHeaderWrapper,
@@ -36,6 +38,8 @@ export { BotSessionHeaderWrapper, WorkbenchCommandHoldWrapper, WorkbenchRailSect
 
 export default defineFacet((_host, self) => {
   registerWorkbenchWeb(self, {
+    Translations: TranslationsToken,
+    translations: workbenchTranslations,
     CodingRailSections: CodingRailSectionsToken,
     SessionParts: SessionPartsToken,
     commandFn: registerWebCommand,

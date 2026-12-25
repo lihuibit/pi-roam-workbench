@@ -1,6 +1,6 @@
 # Workbench
 
-The Pi Roam workbench plugin (`lihui.workbench`): a local-first place to register project workspaces and long-lived Bots, each Bot bound to its own Pi Roam session and its own three-layer memory directory. PR-3 ships the plugin shell and the two registries; PR-4 adds `beforeRequest` memory injection, automatic-compaction override, the five memory tools, and the Session Steward loop; PR-5 adds Bot-to-agent delegation, reconciliation, and crash recovery; PR-6 adds the minimal workbench UI (sidebar grouping, Bot session header, command palette, conventions/cognition panels) and the v0.1 end-to-end verification.
+The Pi Roam workbench plugin (`lihui.workbench`): a local-first place to register project workspaces and long-lived Bots, each Bot bound to its own Pi Roam session and its own three-layer memory directory. PR-3 ships the plugin shell and the two registries; PR-4 adds `beforeRequest` memory injection, automatic-compaction override, the five memory tools, and the Session Steward loop; PR-5 adds Bot-to-agent delegation, reconciliation, and crash recovery; PR-6 adds the minimal workbench UI (sidebar grouping, Bot session header, command palette, conventions/cognition panels) and the v0.1 end-to-end verification; PR-7 registers the en/zh `Translations` catalog (so the sidebar and `Cmd+K` palette never show raw message keys), adds the empty-state guide / inline creation form / centered Cmd+K modal overlay and styled collapsible memory panels, and widens the peer range to Pi Roam `>=1.10.0 <2.0.0`.
 
 ## Facets (by filename, Pi Roam 1.11.0)
 

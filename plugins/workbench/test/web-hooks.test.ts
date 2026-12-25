@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { piRoamPeer } from "../contract.ts";
 import {
   BotSessionHeaderWrapper,
+  WorkbenchCommandHoldWrapper,
   WorkbenchRailSectionWrapper,
   type WebWrapperDeps,
 } from "../web-wrappers.ts";
@@ -214,6 +215,26 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
         const rollbackCall = calls.find((call) => call.method === "rollbackCognition");
         assert.deepEqual(rollbackCall?.args, { botId: "planner", historyName: "v0.md" });
 
+        // Memory panel collapse/expand toggles hide and restore the bodies.
+        assert.ok(container.querySelector("[data-conventions-toggle]"), "conventions toggle rendered");
+        await act(async () => {
+          container.querySelector("[data-conventions-toggle]")!.click();
+        });
+        assert.equal(container.querySelector("[data-conventions-editor]"), null, "conventions body collapsed");
+        await act(async () => {
+          container.querySelector("[data-conventions-toggle]")!.click();
+        });
+        assert.ok(container.querySelector("[data-conventions-editor]"), "conventions body re-expanded");
+        assert.ok(container.querySelector("[data-cognition-toggle]"), "cognition toggle rendered");
+        await act(async () => {
+          container.querySelector("[data-cognition-toggle]")!.click();
+        });
+        assert.equal(container.querySelector("[data-cognition-current]"), null, "cognition body collapsed");
+        await act(async () => {
+          container.querySelector("[data-cognition-toggle]")!.click();
+        });
+        assert.ok(container.querySelector("[data-cognition-current]"), "cognition body re-expanded");
+
         // Save failure surfaces in the DOM (never swallowed).
         const textarea = container.querySelector("[data-conventions-editor]");
         assert.ok(textarea, "conventions editor rendered");
@@ -335,6 +356,485 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
           openButton.click();
         });
         assert.deepEqual(opened, [{ kind: "workspace", workspace: "sess-9" }]);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
+
+  it(
+    "rail empty state: guide + create button opens the inline form, auto-slugs IDs, submits and refreshes",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root3\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      let snapshotCalls = 0;
+      const created: Array<Record<string, unknown>> = [];
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => {
+          snapshotCalls += 1;
+          if (snapshotCalls === 1) return { workspaces: [] };
+          return {
+            workspaces: [
+              {
+                workspace: {
+                  workspaceId: "custom-ws",
+                  name: "Renamed Project",
+                  dir: "/tmp/my-project",
+                  defaultDevModel: null,
+                  defaultReviewModel: null,
+                  agentsMdPath: null,
+                },
+                bots: [
+                  {
+                    bot: {
+                      botId: "planner-bot",
+                      name: "Planner Bot",
+                      role: "manager",
+                      workspaceId: "custom-ws",
+                      mainModel: null,
+                      reflectModel: null,
+                      sessionId: null,
+                    },
+                    session: null,
+                    executions: [],
+                  },
+                ],
+              },
+            ],
+          };
+        },
+        createWorkspaceBot: async (args) => {
+          created.push(args);
+          return {};
+        },
+      };
+      const deps: WebWrapperDeps = {
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useLinks: () => ({}),
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const RailWithDeps = (): unknown => WorkbenchRailSectionWrapper(undefined, deps);
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root3")!;
+      const root = createRoot(container);
+      const inputOf = (selector: string): { value: string; dispatchEvent: (e: unknown) => void } => {
+        const el = container.querySelector(selector) as unknown as
+          | { value: string; dispatchEvent: (e: unknown) => void }
+          | null;
+        assert.ok(el, `${selector} rendered`);
+        return el;
+      };
+      const typeInto = async (selector: string, value: string): Promise<void> => {
+        const input = inputOf(selector);
+        const proto = (win["HTMLInputElement"] as { prototype: object }).prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        assert.ok(setter, "input value setter present");
+        // jsdom lacks `oninput` support detection, so React 19 uses its
+        // focus+keyup change fallback — whose focus tracking across
+        // inputs is unreliable under jsdom. Set via the native setter
+        // (bypassing React's value tracker), dispatch keyup, then call
+        // the element's React `onChange` prop directly as a
+        // deterministic fallback (idempotent: same value, same handler
+        // state). Real browsers take the native input path.
+        (input as { focus?: () => void }).focus?.();
+        setter.call(input, value);
+        await act(async () => {
+          input.dispatchEvent(new (win["Event"] as new (type: string, init?: object) => unknown)("keyup", { bubbles: true }));
+        });
+        const propsKey = Object.keys(input).find((key) => key.startsWith("__reactProps$"));
+        const reactProps = propsKey
+          ? (input as unknown as Record<string, { onChange?: (event: unknown) => void } | undefined>)[propsKey]
+          : undefined;
+        if (typeof reactProps?.onChange === "function") {
+          const onChange = reactProps.onChange;
+          await act(async () => {
+            onChange({ target: input });
+          });
+        }
+      };
+      try {
+        await act(async () => {
+          root.render(React.createElement(RailWithDeps));
+        });
+        // Empty state: guide + the always-visible create button, no form yet.
+        assert.match(container.textContent ?? "", /还没有工作区，点击下方创建第一个 Bot/);
+        const toggle = container.querySelector("[data-workbench-create-toggle]");
+        assert.ok(toggle, "create toggle rendered in the empty state");
+        assert.match(toggle.textContent ?? "", /\+ 新建工作区 \/ 新建 Bot/);
+        assert.equal(container.querySelector("[data-create-workspace-name]"), null, "form closed initially");
+
+        await act(async () => {
+          toggle.click();
+        });
+        assert.ok(container.querySelector("[data-create-workspace-name]"), "inline form opened");
+
+        // Auto-slug: names fill the IDs until edited by hand.
+        await typeInto("[data-create-workspace-name]", "My Project");
+        assert.equal(inputOf("[data-create-workspace-id]").value, "my-project");
+        await typeInto("[data-create-bot-name]", "Planner Bot");
+        assert.equal(inputOf("[data-create-bot-id]").value, "planner-bot");
+        await typeInto("[data-create-workspace-id]", "custom-ws");
+        await typeInto("[data-create-workspace-name]", "Renamed Project");
+        assert.equal(inputOf("[data-create-workspace-id]").value, "custom-ws", "hand-edited ID locks");
+        await typeInto("[data-create-workspace-dir]", "/tmp/my-project");
+
+        const submit = container.querySelector("[data-create-submit]");
+        assert.ok(submit, "submit rendered");
+        await act(async () => {
+          submit.click();
+        });
+        assert.equal(created.length, 1);
+        assert.deepEqual(created[0]?.["input"], {
+          workspace: { workspaceId: "custom-ws", name: "Renamed Project", dir: "/tmp/my-project" },
+          bot: { botId: "planner-bot", name: "Planner Bot", workspaceId: "custom-ws" },
+        });
+        assert.ok(snapshotCalls >= 2, "snapshot refreshed after a successful create");
+        assert.equal(container.querySelector("[data-create-workspace-name]"), null, "form collapsed after success");
+        assert.match(container.textContent ?? "", /Renamed Project/);
+        assert.ok(container.querySelector("[data-workbench-create-toggle]"), "toggle still rendered with workspaces");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
+
+  it(
+    "command hold: Cmd+K create opens a centered modal (close × + validation + submit)",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root4\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      const created: Array<Record<string, unknown>> = [];
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => ({ workspaces: [] }),
+        createWorkspaceBot: async (args) => {
+          created.push(args);
+          return {};
+        },
+      };
+      const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
+      const deps: WebWrapperDeps = {
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useCommand: (cmd, handler) => {
+          registrations.push({ cmd, handler });
+        },
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const HoldWithDeps = (): unknown => WorkbenchCommandHoldWrapper(undefined, deps);
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root4")!;
+      const root = createRoot(container);
+      const inputOf = (selector: string): { value: string; dispatchEvent: (e: unknown) => void } => {
+        const el = container.querySelector(selector) as unknown as
+          | { value: string; dispatchEvent: (e: unknown) => void }
+          | null;
+        assert.ok(el, `${selector} rendered`);
+        return el;
+      };
+      const typeInto = async (selector: string, value: string): Promise<void> => {
+        const input = inputOf(selector);
+        const proto = (win["HTMLInputElement"] as { prototype: object }).prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        assert.ok(setter, "input value setter present");
+        // jsdom lacks `oninput` support detection, so React 19 uses its
+        // focus+keyup change fallback — whose focus tracking across
+        // inputs is unreliable under jsdom. Set via the native setter
+        // (bypassing React's value tracker), dispatch keyup, then call
+        // the element's React `onChange` prop directly as a
+        // deterministic fallback (idempotent: same value, same handler
+        // state). Real browsers take the native input path.
+        (input as { focus?: () => void }).focus?.();
+        setter.call(input, value);
+        await act(async () => {
+          input.dispatchEvent(new (win["Event"] as new (type: string, init?: object) => unknown)("keyup", { bubbles: true }));
+        });
+        const propsKey = Object.keys(input).find((key) => key.startsWith("__reactProps$"));
+        const reactProps = propsKey
+          ? (input as unknown as Record<string, { onChange?: (event: unknown) => void } | undefined>)[propsKey]
+          : undefined;
+        if (typeof reactProps?.onChange === "function") {
+          const onChange = reactProps.onChange;
+          await act(async () => {
+            onChange({ target: input });
+          });
+        }
+      };
+      const openCreate = async (): Promise<void> => {
+        const registration = registrations.find(
+          (entry) => (entry.cmd as { id?: string })?.id === "lihui.workbench.new-workspace-bot",
+        );
+        assert.ok(registration, "new-workspace-bot command mounted at top level");
+        await act(async () => {
+          (registration.handler as () => void)();
+        });
+      };
+      try {
+        await act(async () => {
+          root.render(React.createElement(HoldWithDeps));
+        });
+        await openCreate();
+        const modal = container.querySelector("[data-workbench-create-modal]") as unknown as
+          | { style: { position: string; zIndex: string } }
+          | null;
+        assert.ok(modal, "modal overlay rendered for the Cmd+K command");
+        assert.equal(modal.style.position, "fixed");
+        assert.equal(modal.style.zIndex, "1000");
+        assert.ok(container.querySelector("[data-create-close]"), "close × rendered");
+
+        // Empty submit: inline validation error, no RPC.
+        await act(async () => {
+          container.querySelector("[data-create-submit]")!.click();
+        });
+        assert.match(container.querySelector("[data-workbench-error]")?.textContent ?? "", /请填写工作区名称/);
+        assert.equal(created.length, 0);
+
+        await typeInto("[data-create-workspace-name]", "Gamma Project");
+        assert.equal(inputOf("[data-create-workspace-id]").value, "gamma-project", "modal form auto-slugs");
+        await typeInto("[data-create-workspace-dir]", "/tmp/gamma");
+        await typeInto("[data-create-bot-name]", "Critic Bot");
+        await act(async () => {
+          container.querySelector("[data-create-submit]")!.click();
+        });
+        assert.deepEqual(created[0]?.["input"], {
+          workspace: { workspaceId: "gamma-project", name: "Gamma Project", dir: "/tmp/gamma" },
+          bot: { botId: "critic-bot", name: "Critic Bot", workspaceId: "gamma-project" },
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "modal closes on success");
+
+        // Reopen and dismiss via the × button.
+        await openCreate();
+        assert.ok(container.querySelector("[data-workbench-create-modal]"), "modal reopened");
+        await act(async () => {
+          container.querySelector("[data-create-close]")!.click();
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "× closes the modal");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
+
+  it(
+    "Cmd+K modal creation refreshes the mounted sidebar via the refresh signal (no remount)",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        Fragment: unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root5\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      let snapshotCalls = 0;
+      let createdInput: unknown = null;
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => {
+          snapshotCalls += 1;
+          if (createdInput === null) return { workspaces: [] };
+          return {
+            workspaces: [
+              {
+                workspace: {
+                  workspaceId: "beta-space",
+                  name: "Beta Space",
+                  dir: "/tmp/beta-space",
+                  defaultDevModel: null,
+                  defaultReviewModel: null,
+                  agentsMdPath: null,
+                },
+                bots: [
+                  {
+                    bot: {
+                      botId: "beta-bot",
+                      name: "Beta Bot",
+                      role: "manager",
+                      workspaceId: "beta-space",
+                      mainModel: null,
+                      reflectModel: null,
+                      sessionId: null,
+                    },
+                    session: null,
+                    executions: [],
+                  },
+                ],
+              },
+            ],
+          };
+        },
+        createWorkspaceBot: async (args) => {
+          createdInput = args["input"];
+          return {};
+        },
+        readConventions: async (args) => ({ botId: args["botId"], content: "- rule" }),
+      };
+      const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
+      const deps: WebWrapperDeps = {
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useCommand: (cmd, handler) => {
+          registrations.push({ cmd, handler });
+        },
+        useLinks: () => ({}),
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const RailWithDeps = (): unknown => WorkbenchRailSectionWrapper(undefined, deps);
+      const HoldWithDeps = (): unknown => WorkbenchCommandHoldWrapper(undefined, deps);
+      const BothWithDeps = (): unknown =>
+        React.createElement(React.Fragment, null, React.createElement(RailWithDeps), React.createElement(HoldWithDeps));
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root5")!;
+      const root = createRoot(container);
+      const inputOf = (selector: string): { value: string; dispatchEvent: (e: unknown) => void } => {
+        const el = container.querySelector(selector) as unknown as
+          | { value: string; dispatchEvent: (e: unknown) => void }
+          | null;
+        assert.ok(el, `${selector} rendered`);
+        return el;
+      };
+      const typeInto = async (selector: string, value: string): Promise<void> => {
+        const input = inputOf(selector);
+        const proto = (win["HTMLInputElement"] as { prototype: object }).prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        assert.ok(setter, "input value setter present");
+        (input as { focus?: () => void }).focus?.();
+        setter.call(input, value);
+        await act(async () => {
+          input.dispatchEvent(new (win["Event"] as new (type: string, init?: object) => unknown)("keyup", { bubbles: true }));
+        });
+        const propsKey = Object.keys(input).find((key) => key.startsWith("__reactProps$"));
+        const reactProps = propsKey
+          ? (input as unknown as Record<string, { onChange?: (event: unknown) => void } | undefined>)[propsKey]
+          : undefined;
+        if (typeof reactProps?.onChange === "function") {
+          const onChange = reactProps.onChange;
+          await act(async () => {
+            onChange({ target: input });
+          });
+        }
+      };
+      const openCreate = async (): Promise<void> => {
+        const registration = [...registrations]
+          .reverse()
+          .find((entry) => (entry.cmd as { id?: string })?.id === "lihui.workbench.new-workspace-bot");
+        assert.ok(registration, "new-workspace-bot command mounted at top level");
+        await act(async () => {
+          (registration.handler as () => void)();
+        });
+      };
+      try {
+        await act(async () => {
+          root.render(React.createElement(BothWithDeps));
+        });
+        // Both wrappers mounted together: the rail shows its empty state.
+        assert.match(container.textContent ?? "", /还没有工作区，点击下方创建第一个 Bot/);
+        const railBefore = container.querySelector("[data-workbench-rail]");
+        assert.ok(railBefore, "rail section mounted");
+        const snapshotsBeforeOpen = snapshotCalls;
+        assert.ok(snapshotsBeforeOpen >= 1, "snapshot fetched on mount");
+
+        // Escape closes the Cmd+K modal.
+        await openCreate();
+        assert.ok(container.querySelector("[data-workbench-create-modal]"), "modal opened via Cmd+K command");
+        const doc = win["document"] as { dispatchEvent: (event: unknown) => void };
+        const KeyboardEventCtor = win["KeyboardEvent"] as new (type: string, init?: object) => unknown;
+        await act(async () => {
+          doc.dispatchEvent(new KeyboardEventCtor("keydown", { key: "Escape", bubbles: true }));
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "Escape closes the modal");
+
+        // Reopen and submit a new workspace/Bot through the modal.
+        await openCreate();
+        await typeInto("[data-create-workspace-name]", "Beta Space");
+        assert.equal(inputOf("[data-create-workspace-id]").value, "beta-space", "modal form auto-slugs the workspace ID");
+        await typeInto("[data-create-workspace-dir]", "/tmp/beta-space");
+        await typeInto("[data-create-bot-name]", "Beta Bot");
+        const snapshotsBeforeSubmit = snapshotCalls;
+        await act(async () => {
+          container.querySelector("[data-create-submit]")!.click();
+        });
+        assert.deepEqual(createdInput, {
+          workspace: { workspaceId: "beta-space", name: "Beta Space", dir: "/tmp/beta-space" },
+          bot: { botId: "beta-bot", name: "Beta Bot", workspaceId: "beta-space" },
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "modal closes on success");
+
+        // Regression: the still-mounted sidebar refetched and shows the
+        // new workspace immediately (same DOM node — no remount).
+        assert.ok(snapshotCalls > snapshotsBeforeSubmit, "snapshot refetched after Cmd+K creation");
+        assert.equal(
+          container.querySelector("[data-workbench-rail]"),
+          railBefore,
+          "rail section was not remounted",
+        );
+        assert.match(railBefore.textContent ?? container.textContent ?? "", /Beta Space/);
       } finally {
         await act(async () => {
           root.unmount();

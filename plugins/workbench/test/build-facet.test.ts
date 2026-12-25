@@ -93,7 +93,8 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
           built: unknown,
           options: { hostPackages: Record<string, unknown>; plugin: unknown },
         ): { setup: (host: unknown, self: unknown) => void };
-        HostExports: new (hosts: { dir: string; conditions: string[] }) => unknown;
+        // Present in chord 1.11+, absent in 1.10 (hostExports is optional there).
+        HostExports?: new (hosts: { dir: string; conditions: string[] }) => unknown;
       };
       const background = (piRoamPeer as { BACKGROUND_CONTEXT: object }).BACKGROUND_CONTEXT;
       const discovery = await chordPlugins.discoverPlugins(
@@ -109,6 +110,18 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
       const facets = plugin.facets as Record<string, string>;
       assert.match(facets.web ?? "", /web\.tsx$/);
 
+      // Pi Roam 1.10.0's API surface is a subset of 1.11.0's (no
+      // `web/kit`, `testing/page`, or `testing/register` modules, and
+      // chord 1.10 exports no `HostExports`): offer only the API
+      // files the installed peer actually ships, and pass
+      // `hostExports` only when the chord build provides it. The
+      // plugin's own imports (`v1`, `v1/web`, `v1/web/coding`,
+      // `v1/web/transcript`, `react`) exist on both.
+      const { existsSync } = await import("node:fs");
+      const apiModules = API_MODULES.filter((mod) =>
+        existsSync(join(located!.piRoot, "src", "api", "v1", `${mod}.ts`)),
+      );
+      assert.ok(apiModules.includes("web"), "peer ships the web API module");
       const built = await chordPlugins.buildFacet(
         plugin,
         "web",
@@ -119,9 +132,11 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
           api: {
             name: "@earendil-works/pi-roam",
             versions: ["v1"],
-            files: { dir: located!.piRoot, modules: [...API_MODULES], conditions: ["source"] },
+            files: { dir: located!.piRoot, modules: apiModules, conditions: ["source"] },
           },
-          hostExports: new chordPlugins.HostExports({ dir: located!.piRoot, conditions: [] }),
+          ...(typeof chordPlugins.HostExports === "function"
+            ? { hostExports: new chordPlugins.HostExports({ dir: located!.piRoot, conditions: [] }) }
+            : {}),
         },
         background,
       );
@@ -139,13 +154,13 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
       const facet = chordPlugins.evaluateFacet(built, { hostPackages: modules, plugin });
       assert.equal(typeof facet.setup, "function");
 
-      const contributed: Array<{ name: unknown; kind: unknown }> = [];
+      const contributed: Array<{ name: unknown; kind: unknown; value: unknown }> = [];
       facet.setup(
         { serve: () => undefined },
         {
-          contribute: (token: unknown) => {
+          contribute: (token: unknown, value: unknown) => {
             const record = token as { name?: unknown; kind?: unknown };
-            contributed.push({ name: record.name, kind: record.kind });
+            contributed.push({ name: record.name, kind: record.kind, value });
           },
         },
       );
@@ -157,6 +172,43 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
         !names.some((name) => name.includes("rail-view")),
         "web facet must never contribute to/replace the rail view token",
       );
+
+      // Translations: the facet's own catalogs are contributed to the
+      // real `chord.translations` registry, so MessageData titles
+      // (rail section + palette commands) render in-language instead
+      // of as raw keys (`workbenchSection`, `newWorkspaceBot`).
+      assert.ok(names.includes("chord.translations"), `translations contributed: ${names.join(", ")}`);
+      const translations = contributed.find((entry) => entry.name === "chord.translations");
+      const payload = translations?.value as Array<Record<string, unknown>>;
+      assert.ok(Array.isArray(payload) && payload.length >= 2, "catalog payload is a locale list");
+      for (const entry of payload) assert.equal(entry["namespace"], "lihui.workbench");
+      const byLocale = new Map(payload.map((entry) => [entry["locale"] as string, entry]));
+      const enMessages = byLocale.get("en")?.["messages"] as Record<string, string>;
+      const zhMessages = byLocale.get("zh")?.["messages"] as Record<string, string>;
+      assert.equal(enMessages["workbenchSection"], "Workbench");
+      assert.equal(zhMessages["workbenchSection"], "工作台");
+      assert.equal(zhMessages["newWorkspaceBot"], "新建工作区 / 新建 Bot");
+      assert.equal(zhMessages["editConventions"], "编辑约定");
+      assert.equal(zhMessages["rollover"], "换新段");
+      assert.ok(byLocale.get("en")?.["declaration"], "first entry carries the catalog declaration");
+
+      // The titles actually contributed are MessageData for this
+      // namespace (rendered from the catalog above), not raw strings.
+      const railEntries = contributed.find((entry) => entry.name === "pi.coding.rail-sections")
+        ?.value as Array<Record<string, unknown>>;
+      const railTitle = railEntries[0]?.["title"] as { namespace?: unknown; key?: unknown };
+      assert.equal(railTitle.namespace, "lihui.workbench");
+      assert.equal(railTitle.key, "workbenchSection");
+      const commandEntries = contributed
+        .filter((entry) => entry.name === "pi.command-declarations")
+        .flatMap((entry) => entry.value as Array<Record<string, unknown>>);
+      assert.deepEqual(
+        commandEntries.map((cmd) => (cmd["title"] as { key?: unknown })?.key),
+        ["newWorkspaceBot", "editConventions", "rollover"],
+      );
+      for (const cmd of commandEntries) {
+        assert.equal((cmd["title"] as { namespace?: unknown }).namespace, "lihui.workbench");
+      }
     },
   );
 });

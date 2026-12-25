@@ -1,7 +1,7 @@
 # pi-roam-workbench
 
 A local-first personal dev workbench for [Pi Roam](https://pi.dev)
-(`@earendil-works/pi-roam` 1.11.0): register project workspaces, give each a
+(`@earendil-works/pi-roam` >=1.10.0 <2.0.0, verified on 1.10.0 and 1.11.0): register project workspaces, give each a
 long-lived **Bot** session that plans and delegates, let execution Agent
 sessions do the coding in isolation, and keep everything the Bot learns in a
 three-layer memory that survives model swaps, compactions, and restarts.
@@ -98,14 +98,14 @@ plugins/workbench/      Pi Roam plugin `lihui.workbench` (one folder per facet, 
   web.tsx / ui.ts       Web facet (per tab): sidebar group, Bot header + panels, palette commands
   web-wrappers.ts       React host wrappers (hooks at top level: useHeld first, held.plain into effects/handlers)
   web-host.ts           Static peer resolution for the web facet (tokens/registrars), structural fallback headlessly
-  piroam-host.ts        Real Pi Roam 1.11.0 SessionHost adapter (makeWorkspace, SessionControl, placed folders)
+  piroam-host.ts        Real Pi Roam SessionHost adapter (makeWorkspace, SessionControl, placed folders)
   contract.ts           Shared shapes + the two declared remote bridge contracts (worker bridge, UI bridge)
   host.ts / store.ts    Structural host types; the registry store (registry.sqlite, WAL)
   plugin.ts / messages.ts  Name maker (`lihui.workbench.<short>`); en/zh UI texts
 ```
 
 Dependency discipline: **zero external runtime `dependencies`** in both
-packages. `@earendil-works/pi-roam` is a peer dependency (`^1.11.0`, optional),
+packages. `@earendil-works/pi-roam` is a peer dependency (`>=1.10.0 <2.0.0`, optional),
 statically imported — the only shape Pi Roam's `buildFacet` admits (host
 packages are externalized and answered synchronously at facet evaluation;
 a facet declares synchronously, with no top-level await) — so in a real Pi
@@ -134,9 +134,11 @@ Everything lives under `~/.config/pi/workbench/` (configurable via `dataDir`):
     └── pending_checks.json          # suspected stale conventions awaiting the user
 ```
 
-## Install & load in Pi Roam 1.11.0
+## Install & load in Pi Roam >=1.10.0 <2.0.0
 
-Requires Node ≥ 24 (Pi Roam 1.11.0 itself wants Node ≥ 26.15.1 to run).
+Requires Node ≥ 24 (Pi Roam 1.11.0 itself wants Node ≥ 26.15.1 to run;
+Pi Roam 1.10.0 likewise runs on Node 26). The peer range is
+`>=1.10.0 <2.0.0`, verified against both 1.10.0 and 1.11.0.
 
 ```bash
 npm ci            # standalone toolchain (typescript, @types/node) — no runtime deps
@@ -144,14 +146,26 @@ npm run check     # strict typecheck, both packages
 npm test          # headless test suite (peer-dependent tests skip)
 ```
 
-To load it into a real Pi, use a folder source (development) — Pi Roam loads
-folder plugins from `~/.config/pi/plugins/` (family) or the Pi's own
-`plugins/` directory and watches for changes (Apply to roll out edits):
+To load it into a real Pi, install this repository root as a plugin
+folder source on the running Pi (it shows what it found and asks
+first; `--yes` installs without asking):
 
 ```bash
-# from this repository's root:
+pi-roam plugin install /path/to/pi-roam-workbench
+# or, without the prompt:
+pi-roam plugin install /path/to/pi-roam-workbench --yes
+# then start/apply the Pi; the plugin appears as `lihui.workbench`.
+```
+
+The older folder-discovery route also works: Pi Roam loads folder
+plugins from `~/.config/pi/plugins/` (family) or the Pi's own
+`plugins/` directory and watches for changes (Apply to roll out
+edits). Symlink **this repository root** there — its `package.json`
+`chord.plugins` (`plugins/*`) discovers the workbench plugin:
+
+```bash
 mkdir -p ~/.config/pi/plugins
-ln -s "$PWD/plugins/workbench" ~/.config/pi/plugins/pi-roam-workbench
+ln -s /path/to/pi-roam-workbench ~/.config/pi/plugins/pi-roam-workbench
 # then start/apply the Pi; the plugin appears as `lihui.workbench`.
 ```
 
@@ -159,16 +173,15 @@ Notes:
 
 - Folder sources don't run `npm install` for you; this plugin needs none
   (zero runtime dependencies — the running Pi provides the peer APIs).
-- The symlink above works because Pi Roam's discovery and the facet
-  bundler resolve symlinks to their real path: the plugin's relative
-  import of the sibling `../../packages/memory-core` lands back inside
-  this intact clone (verified against real `buildFacet` builds). Two
-  limits follow: keep the repository cloned intact — copying
-  `plugins/workbench` out on its own breaks the build (`packages/memory-core`
-  would be outside the plugin's root) — and register the repository root
-  (its `package.json` `chord.plugins` discovers `plugins/*`) or a root
-  containing the `plugins/` folder, not the `plugins/` folder itself as
-  the discovery root. Symlinking the whole repository works the same way.
+- Register the repository root (its `package.json` `chord.plugins`
+  discovers `plugins/*`) or a root containing the `plugins/` folder,
+  not the `plugins/` folder itself as the discovery root. Do **not**
+  symlink `plugins/workbench` on its own: the bundler resolves
+  symlinks to their real path, and the plugin's relative import of
+  the sibling `../../packages/memory-core` would then land outside
+  the plugin's root and fail the build ("outside the plugin's root").
+  Keep the repository cloned intact for the same reason (verified
+  against real `buildFacet` builds on Pi Roam 1.10.0 and 1.11.0).
 - `pi-roam plugin check plugins/workbench` validates the manifest/facets
   (exit 0). Three warnings are expected and intentional: the peer is not a
   devDependency and `tsconfig.json` does not extend the peer's plugin config,
@@ -185,8 +198,9 @@ npm test         # node:test — memory-core + plugin suites
 ```
 
 Optional real-peer verification (the full suite against the actual
-`@earendil-works/pi-roam@1.11.0` contracts, chord hosts, and web registries;
-expect 0 skipped / 0 fail):
+`@earendil-works/pi-roam` contracts — the peer range is
+`>=1.10.0 <2.0.0`, verified on both 1.10.0 and 1.11.0; the npm probe
+below installs 1.11.0 — expect 0 skipped / 0 fail):
 
 ```bash
 mkdir -p /tmp/pi-roam-probe && cd /tmp/pi-roam-probe
