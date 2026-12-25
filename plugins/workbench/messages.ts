@@ -65,6 +65,7 @@ const en = {
   sessionInitFailed: "Could not initialize the Bot session: ",
   sessionNotBound: "The Bot session is still not bound",
   historyTitle: "History",
+  memoryTitle: "Workbench memory",
   none: "(none)",
   bridgeHoldFailed: "Workbench UI bridge unavailable",
 } as const;
@@ -125,6 +126,7 @@ const zh: Record<keyof typeof en, string> = {
   sessionInitFailed: "初始化 Bot 会话失败：",
   sessionNotBound: "Bot 会话仍未绑定",
   historyTitle: "历史版本",
+  memoryTitle: "工作台记忆",
   none: "（无）",
   bridgeHoldFailed: "工作台 UI 桥不可用",
 };
@@ -136,9 +138,10 @@ export type MessageLocale = keyof typeof messages;
 
 /**
  * The active UI locale: an explicit `"en"`/`"zh"` wins (deterministic
- * tests, host props); otherwise the browser language
- * (`navigator.language`, matching Pi Roam's own `Translations`
- * resolution) — `"zh"` when it starts with `zh`, `"en"` otherwise
+ * tests, host props); otherwise the page language
+ * (`document.documentElement.lang`, which Pi Roam sets from its own
+ * `Translations` locale) when set, else the browser language
+ * (`navigator.language`) — `"zh"` when it starts with `zh`, `"en"` otherwise
  * (including no browser/navigator at all, and any non-Chinese
  * language). One source for every UI surface, so the section heading
  * (host `Translations`) and the body copy never mix locales.
@@ -146,10 +149,23 @@ export type MessageLocale = keyof typeof messages;
 export function resolveWorkbenchLocale(explicit?: string | null | undefined): MessageLocale {
   if (explicit === "en" || explicit === "zh") return explicit;
   let language: string | undefined;
+  // The page's declared language wins over the browser's: Pi Roam sets
+  // `document.documentElement.lang` from its own Translations locale,
+  // so body copy follows the page instead of the OS/browser setting.
   try {
-    language = typeof navigator !== "undefined" ? navigator.language : undefined;
+    const doc = (globalThis as { document?: { documentElement?: { lang?: unknown } } }).document;
+    if (typeof doc?.documentElement?.lang === "string" && doc.documentElement.lang.length > 0) {
+      language = doc.documentElement.lang;
+    }
   } catch {
     language = undefined;
+  }
+  if (typeof language !== "string" || language.length === 0) {
+    try {
+      language = typeof navigator !== "undefined" ? navigator.language : undefined;
+    } catch {
+      language = undefined;
+    }
   }
   if (typeof language !== "string" || language.length === 0) {
     try {

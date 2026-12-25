@@ -7,11 +7,13 @@
 // functions directly with a descriptor factory and a fake env.
 //
 // Extension discipline (non-negotiable): this module registers ONLY
-// additive places — a `CodingRailSections` body group, a
-// `SessionParts` header item, declared commands, and one page hold
-// for command handlers. It never registers, replaces, or wraps the
-// rail's own view token, so `pi-roam-threads` (which replaces it)
-// and this plugin coexist in the same sidebar.
+// additive places — a `CodingRailSections` body group, `SessionParts`
+// items (header for `placed` hosts, side entry for the Coding App,
+// which never renders the header), one `ComposerParts` badge,
+// declared commands, and one page hold for command handlers. It
+// never registers, replaces, or wraps the rail's own view token, so
+// `pi-roam-threads` (which replaces it) and this plugin coexist in
+// the same sidebar.
 
 import type {
   BotHeaderView,
@@ -197,6 +199,12 @@ export interface UiEnv {
    * the failure). Such Bots are never permanently disabled.
    */
   onEnsureBotSession?: ((botId: string) => void) | undefined;
+  /**
+   * The composer badge was pressed: open this Bot session's memory
+   * side panel (the wrapper resolves `useSessionSide().open(token)`,
+   * falling back to a rollover request outside a session area).
+   */
+  onComposerPress?: ((sessionId: string) => void) | undefined;
 }
 
 /** The locale one component renders in: explicit prop > env > browser-detected. */
@@ -747,6 +755,64 @@ export function BotSessionHeader(props: BotSessionHeaderProps, env: UiEnv): unkn
   );
 }
 
+/** The composer badge's props: the session shown, and its header data when it is a Bot's. */
+export interface BotComposerBadgeProps {
+  readonly session: string;
+  readonly header?: BotHeaderView | null | undefined;
+  /** Explicit UI locale for this render (overrides `env.locale`/browser detection). */
+  readonly locale?: MessageLocale | undefined;
+}
+
+/**
+ * Composer badge (`ComposerParts` `below` slot): a compact
+ * `Part X · Epoch Y` + context-usage pill with a press target, so a
+ * Bot session reads as a Workbench Bot session the moment its chat
+ * opens — no "+" (Add a view) press needed. Renders ONLY on
+ * registered Bot sessions (`header` resolved by the host wrapper);
+ * every other session (and a new-session composer, which has no
+ * session) gets `null`. Pressing it fires `onComposerPress`.
+ */
+export function BotComposerBadge(props: BotComposerBadgeProps, env: UiEnv): unknown {
+  const locale = workbenchUiLocale(env, props.locale);
+  const m = messages[locale];
+  const model = botHeaderModel(props.header, locale);
+  if (!model.visible || !props.header) return null;
+  const { h } = env;
+  const metaStyle = { fontSize: 12, opacity: 0.85 } as const;
+  return h(
+    "span",
+    {
+      "data-bot-composer-badge": props.header.botId,
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        padding: "3px 8px",
+        border: "1px solid rgba(127,127,127,0.35)",
+        borderRadius: 999,
+        background: "rgba(127,127,127,0.06)",
+        fontSize: 12,
+      },
+    },
+    h(
+      "span",
+      { "data-bot-composer-part": "", style: metaStyle },
+      `${m.part} ${model.part} · ${m.epoch} ${model.epoch}`,
+    ),
+    h("span", { "data-bot-composer-usage": "", style: metaStyle }, model.usageLabel),
+    h(
+      "button",
+      {
+        type: "button",
+        style: { ...secondaryButtonStyle, padding: "2px 8px", fontSize: 12 },
+        "data-bot-composer-press": "",
+        onClick: () => env.onComposerPress?.(props.header?.sessionId ?? props.session),
+      },
+      m.memoryTitle,
+    ),
+  );
+}
+
 /** The conventions panel's props: the Bot, its saved text, and the editor draft when editing. */
 export interface ConventionsPanelProps {
   readonly botId: string;
@@ -1005,12 +1071,59 @@ export interface WorkbenchWebRegistrationDeps {
   translations?: unknown;
   /** Body-group order: after the coding app's Places (50), before later groups. */
   order?: number | undefined;
+  /**
+   * The memory side entry's component (`slot: "side"`): receives
+   * `{ session, conversation, route }` through the host's `sidePart`
+   * builder (or the host-shaped props headlessly). The Bot header
+   * wrapper serves both slots: the Coding App never renders
+   * `slot: "header"` (`placed === false` there), so the side entry is
+   * what actually mounts in a Bot chat — header + conventions +
+   * cognition. Absent: no side entry is contributed.
+   */
+  botSideComponent?: unknown;
+  /**
+   * The side entry's command handlers component (`sidePart`'s
+   * `commands`): mounted by the host's `SessionCommands` in every
+   * session view with a side area, so `Ctrl+K → Start new segment`
+   * exists in a Bot chat even before the side panel opens. Draws
+   * nothing; calls `useCommand` at its top level.
+   */
+  botSideCommandsComponent?: unknown;
+  /**
+   * Builds the `slot: "side"` entry from
+   * `{ token, title, icon, component, commands }` — the peer's real
+   * `sidePart` when loaded (`web-host.ts` `buildSidePartEntry`), a
+   * structural twin with the same output shape headlessly.
+   */
+  sidePartFactory?: ((entry: {
+    readonly token: { readonly part: string };
+    readonly title: unknown;
+    readonly icon: unknown;
+    readonly component: unknown;
+    readonly commands?: unknown;
+  }) => unknown) | undefined;
+  /** The side entry's token (`{ part }`); defaults to `<plugin>.memory`. */
+  sideToken?: { readonly part: string } | undefined;
+  /** The side entry's icon component (peer icon or headless stand-in). */
+  sideIcon?: unknown;
+  /**
+   * The composer badge component (`ComposerParts`, `below` slot):
+   * compact Part/Epoch/usage pill for Bot sessions only. Absent: no
+   * composer part is contributed.
+   */
+  composerBadgeComponent?: unknown;
+  /** Contributes one `ComposerParts` entry (peer `composerPart()` or fallback). */
+  composerPartFn?: ((self: { contribute(token: unknown, value: unknown): void }, part: unknown) => void) | undefined;
 }
 
 /** The ids `registerWorkbenchWeb` declared, for callers/tests that audit registration. */
 export interface WorkbenchWebRegistration {
   readonly railSectionPart: string;
   readonly botHeaderPart: string;
+  /** The memory side entry's part (`<plugin>.memory`), or `null` when none was contributed. */
+  readonly botSidePart: string | null;
+  /** The composer badge's part (`<plugin>.composer-badge`), or `null` when none was contributed. */
+  readonly composerBadgePart: string | null;
   readonly commandIds: readonly string[];
   /** Whether the catalogs were contributed to the `Translations` registry. */
   readonly translationsContributed: boolean;
@@ -1053,9 +1166,64 @@ export function registerWorkbenchWeb(
       Section: deps.railSectionComponent,
     },
   ]);
-  self.contribute(deps.SessionParts, [
+  // Session parts in ONE contribution (chord refuses a second
+  // contribution to the same registry from one facet): the header
+  // item for `placed === true` hosts, plus — because the Coding App
+  // never renders the header (`placed === false` there, so
+  // `parts.header` is dropped for `SessionTitle`) — the memory SIDE
+  // entry, which is what actually mounts in a Bot chat: same
+  // wrapper (header + conventions + cognition, `null` on non-Bot
+  // sessions), its `commands` mounting `Ctrl+K → Start new segment`
+  // through the host's `SessionCommands` even before the panel
+  // opens. The side entry's shape is built by the host's `sidePart`
+  // (real peer) or its structural twin (headless).
+  const sideToken = deps.sideToken ?? { part: workbenchPlugin.id("memory") };
+  const sessionParts: unknown[] = [
     { slot: "header", part: botHeaderPart, component: deps.botHeaderComponent },
-  ]);
+  ];
+  let botSidePart: string | null = null;
+  if (deps.botSideComponent !== undefined) {
+    const sideEntryInput = {
+      token: sideToken,
+      title: deps.titleFor("memoryTitle"),
+      icon: deps.sideIcon,
+      component: deps.botSideComponent,
+      ...(deps.botSideCommandsComponent === undefined ? {} : { commands: deps.botSideCommandsComponent }),
+    };
+    const sideEntry =
+      deps.sidePartFactory !== undefined
+        ? deps.sidePartFactory(sideEntryInput)
+        : {
+            slot: "side",
+            part: sideToken.part,
+            title: sideEntryInput.title,
+            icon: sideEntryInput.icon,
+            component: sideEntryInput.component,
+            pieceOf: () => [] as readonly string[],
+            placement: "beside",
+            opens: "menu",
+            tabs: "one",
+            tabTitle: () => undefined,
+            keepMounted: false,
+            ...("commands" in sideEntryInput ? { commands: sideEntryInput.commands } : {}),
+          };
+    sessionParts.push(sideEntry);
+    botSidePart = sideToken.part;
+  }
+  self.contribute(deps.SessionParts, sessionParts);
+  // Composer badge: the compact Part/Epoch pill under the field, so a
+  // Bot session is recognizable before any "+" press. Bot-only is
+  // enforced by the badge wrapper itself (non-Bot sessions resolve
+  // no header and draw nothing).
+  let composerBadgePart: string | null = null;
+  if (deps.composerBadgeComponent !== undefined && deps.composerPartFn !== undefined) {
+    composerBadgePart = workbenchPlugin.id("composer-badge");
+    deps.composerPartFn(self, {
+      slot: "below",
+      part: composerBadgePart,
+      component: deps.composerBadgeComponent,
+    });
+  }
   for (const cmd of workbenchCommandObjects(deps.titleFor)) {
     deps.commandFn(self, cmd);
   }
@@ -1063,6 +1231,8 @@ export function registerWorkbenchWeb(
   return {
     railSectionPart,
     botHeaderPart,
+    botSidePart,
+    composerBadgePart,
     commandIds: WORKBENCH_COMMANDS.map((def) => def.id),
     translationsContributed,
   };

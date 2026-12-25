@@ -26,6 +26,7 @@ import {
 } from "./contract.ts";
 import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
 import {
+  BotComposerBadge,
   BotSessionHeader,
   CognitionPanel,
   ConventionsPanel,
@@ -48,6 +49,8 @@ import {
   realUseCommand,
   realUseHeld,
   realUseLinks,
+  realUseSessionSide,
+  WorkbenchMemorySideToken,
   webMessageTitle,
   type ElementFactory,
 } from "./web-host.ts";
@@ -89,6 +92,8 @@ export interface WebWrapperDeps {
   useHeld?: ((contract: unknown, params: unknown, read: readonly string[]) => unknown) | undefined;
   useCommand?: ((cmd: unknown, handler: unknown) => void) | undefined;
   useLinks?: (() => { open?: (target: unknown) => void } | undefined) | undefined;
+  /** `useSessionSide` override (tests); production uses the peer hook. */
+  useSessionSide?: (() => { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined) | undefined;
   useState?: (<T>(initial: T) => [T, (next: T) => void]) | undefined;
   useEffect?: ((run: () => void | (() => void), deps?: readonly unknown[]) => void) | undefined;
   createElement?: ElementFactory | undefined;
@@ -637,4 +642,158 @@ export function WorkbenchCommandHoldWrapper(
     );
   }
   return shownError === null ? null : errorNode(h, shownError);
+}
+
+/**
+ * The memory side entry's command handlers (`sidePart`'s `commands`):
+ * mounted by the host's `SessionCommands` in EVERY session view with
+ * a side area (the Coding App frame mounts it beside the transcript),
+ * drawing nothing. Its one job is mounting the palette's rollover
+ * command (`Ctrl+K → Start new segment`) in the session's command
+ * scope — so the command exists in a Bot chat immediately, even
+ * before the side panel is opened (the header slot that used to
+ * mount it is never rendered by the Coding App).
+ *
+ * The host mounts every side entry's commands in every session, so
+ * Bot-only-ness is enforced here: the handler probes `botHeader`
+ * first and a non-Bot session (`Unknown bot session`) makes the
+ * command a clean no-op — non-Bot coding sessions stay untouched.
+ * This component draws nothing by contract, so it has no error
+ * surface; a failed probe/rollover simply does not fire (the header
+ * wrapper's own button/command remain the visible path).
+ */
+export function BotSideCommandsWrapper(
+  props: {
+    readonly session: string;
+    readonly conversation?: string | undefined;
+    readonly open?: ((value?: unknown, options?: unknown) => void) | undefined;
+    readonly locale?: MessageLocale | undefined;
+  },
+  deps: WebWrapperDeps = {},
+): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  // Top-level `useHeld` (see the file head): `[]` subscribed members,
+  // `held.plain` passed into the command handler below as a value.
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const rollover = (): void => {
+    void (async () => {
+      if (plain === null) return;
+      try {
+        // Bot-only probe: `botHeader` refuses non-Bot sessions.
+        await callUi<BotHeaderView>(plain, "botHeader", { sessionId: props.session });
+      } catch {
+        return;
+      }
+      try {
+        await callUi(plain, "requestBotRollover", { sessionId: props.session, reason: "manual" });
+        notifyWorkbenchRefresh();
+      } catch {
+        // Draws nothing by contract: no error surface (see head).
+      }
+    })();
+  };
+  // Top-level hook call, like every other hook in this file: the
+  // palette's rollover command, scoped to this session view.
+  const useCommandHook = deps.useCommand ?? realUseCommand;
+  const rolloverCmd = workbenchCommandObjects(webMessageTitle).find(
+    (entry) => (entry as { id?: string }).id === "lihui.workbench.rollover",
+  );
+  if (useCommandHook !== undefined) {
+    useCommandHook(rolloverCmd, rollover);
+  }
+  return null;
+}
+
+/** The composer badge's props (host `ComposerButtonProps`, trimmed to what it reads). */
+export interface BotComposerBadgeWrapperProps {
+  readonly where?: {
+    readonly workspace?: string | undefined;
+    readonly session?: string | undefined;
+    readonly conversation?: string | undefined;
+  } | undefined;
+  /** Direct session prop (tests/headless); `where.session` wins when both are set. */
+  readonly session?: string | undefined;
+  /** Explicit UI locale for this render (overrides deps/browser detection). */
+  readonly locale?: MessageLocale | undefined;
+}
+
+/**
+ * The composer badge (`ComposerParts` `below` slot): a compact
+ * Part/Epoch/usage pill naming this as a Workbench Bot session the
+ * moment the chat opens. Hooks at top level (`useHeld` first, then
+ * `useSessionSide`, state, effect): fetches `botHeader` for the
+ * composer's session; a non-Bot session (the server's
+ * `Unknown bot session` refusal) or a session-less composer
+ * (new-session screen) renders nothing — untouched. Pressing the
+ * badge opens the memory side panel in this view's area
+ * (`useSessionSide().open(token)`); outside a session area it falls
+ * back to requesting the Bot's rollover.
+ */
+export function BotComposerBadgeWrapper(props: BotComposerBadgeWrapperProps, deps: WebWrapperDeps = {}): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  const { h, useStateHook, useEffectHook } = hooks;
+  const locale = resolveWorkbenchLocale(props.locale ?? deps.locale);
+  const sessionId = props.where?.session ?? props.session;
+  // Top-level hooks (see the file head): `useHeld` first with `[]`
+  // subscribed members, then the session-area opener.
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const useSessionSideHook = deps.useSessionSide ?? realUseSessionSide;
+  const side: { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined =
+    useSessionSideHook === undefined ? undefined : useSessionSideHook();
+  const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
+  const [error, setError] = useStateHook<string | null>(null);
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null || sessionId === undefined) return;
+      try {
+        const next = await callUi<BotHeaderView>(plain, "botHeader", { sessionId });
+        if (live) {
+          setHeader(next);
+          setError(null);
+        }
+      } catch (caught) {
+        if (!live) return;
+        if (isUnknownBotSession(caught)) {
+          setHeader(null);
+        } else {
+          setError(errorText(caught));
+        }
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain, sessionId]);
+  if (sessionId === undefined) return null;
+  const press = (): void => {
+    if (side !== undefined) {
+      // Member call on the side holder (`this` = side).
+      side.open(WorkbenchMemorySideToken);
+      return;
+    }
+    void (async () => {
+      try {
+        await callUi(plain, "requestBotRollover", { sessionId, reason: "manual" });
+        notifyWorkbenchRefresh();
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    })();
+  };
+  const shownError = visibleError(error, holdErrorText(hold, locale));
+  if (header === null && shownError === null) return null;
+  const env: UiEnv = { h, locale, onComposerPress: press };
+  return h(
+    "span",
+    { "data-bot-composer": sessionId },
+    ...(header === null ? [] : [BotComposerBadge({ session: sessionId, header }, env)]),
+    ...(shownError === null ? [] : [errorNode(h, shownError)]),
+  );
 }

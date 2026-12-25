@@ -167,6 +167,29 @@ describe("real buildFacet builds all three facets (peer installed)", () => {
       const names = contributed.map((entry) => String(entry.name));
       assert.ok(names.includes("pi.coding.rail-sections"), `body group contributed: ${names.join(", ")}`);
       assert.ok(names.includes("pi.transcript.session-parts"), `header item contributed: ${names.join(", ")}`);
+      // PR #9b (Coding App never renders slot "header" there): the
+      // SAME SessionParts contribution must carry the memory side
+      // entry (real `sidePart` shape, with `commands` mounting
+      // Ctrl+K rollover via `SessionCommands`), and the composer
+      // badge must land on `ComposerParts`.
+      const sessionParts = contributed.find((entry) => entry.name === "pi.transcript.session-parts")
+        ?.value as Array<Record<string, unknown>>;
+      assert.ok(
+        sessionParts.some((part) => part["slot"] === "header"),
+        "header slot kept for placed contexts",
+      );
+      const sideEntry = sessionParts.find((part) => part["slot"] === "side");
+      assert.ok(sideEntry, "side slot registered (the Coding App renders this one)");
+      assert.equal(sideEntry["part"], "lihui.workbench.memory");
+      assert.equal(sideEntry["placement"], "beside");
+      assert.equal(sideEntry["opens"], "menu");
+      assert.equal(typeof sideEntry["commands"], "function", "side commands mount SessionCommands handlers");
+      assert.ok(names.includes("pi.transcript.composer-parts"), `composer badge contributed: ${names.join(", ")}`);
+      const composerParts = contributed.find((entry) => entry.name === "pi.transcript.composer-parts")
+        ?.value as Array<Record<string, unknown>>;
+      const badgeEntry = composerParts.find((part) => part["slot"] === "below");
+      assert.ok(badgeEntry, "composer badge registered in the below slot");
+      assert.equal(badgeEntry["part"], "lihui.workbench.composer-badge");
       assert.ok(names.includes("pi.command-declarations"), `commands contributed: ${names.join(", ")}`);
       assert.ok(
         !names.some((name) => name.includes("rail-view")),
