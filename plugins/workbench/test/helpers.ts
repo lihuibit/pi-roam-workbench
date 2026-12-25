@@ -19,6 +19,7 @@ import type {
   TaskId,
   ToolRegistration,
 } from "../host.ts";
+import { isDeclaredContract } from "../host.ts";
 import { WorkbenchServer, type WorkbenchServerOptions } from "../server.ts";
 import type { BotWorker } from "../worker.ts";
 import { WorkbenchStore } from "../store.ts";
@@ -181,6 +182,19 @@ export class FakeFacetHost implements FacetHost {
   readonly served = new Map<unknown, (...args: any[]) => unknown>();
 
   serve(type: unknown, factory: (...args: any[]) => unknown): void {
+    // Mirror real chord: hand-built contract literals are refused.
+    // Declared contracts are marked locally (fallback declarations) or
+    // carry a chord fingerprint (real peer declarations).
+    if (type !== null && typeof type === "object") {
+      const candidate = type as { kind?: unknown; fingerprint?: unknown };
+      if (
+        (candidate.kind === "remote" || candidate.kind === "local" || candidate.kind === "registry") &&
+        !isDeclaredContract(type) &&
+        typeof candidate.fingerprint !== "string"
+      ) {
+        throw new Error("not a declared contract (spread and hand-built copies are refused)");
+      }
+    }
     this.served.set(type, factory);
   }
 

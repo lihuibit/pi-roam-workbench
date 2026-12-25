@@ -42,6 +42,7 @@ import { workbenchPlugin } from "./plugin.ts";
 import {
   createWorkbenchBridgeClient,
   MEMORY_TOOL_NAMES,
+  piRoamPeer,
   WorkbenchBridgeContract,
   type MemoryToolInput,
   type MemoryToolName,
@@ -55,6 +56,7 @@ import {
   defineTool,
   GenerationTask,
   HarnessPlugins,
+  markDeclaredContract,
   SessionHarness,
   WorkerRuntime,
   hook,
@@ -710,12 +712,32 @@ export class BotWorker {
  * Its factory receives a `PartSelf` — the self that has `registry()`,
  * `get()` and `contribute()` — NOT the facet setup's `FacetSelf`,
  * which can only `contribute`.
+ *
+ * Declared through the real peer (`plugin("lihui.workbench").local(…)`)
+ * when `@earendil-works/pi-roam` is installed — registered in chord's
+ * own contract registry so real `setUp` accepts it — with a marked
+ * structural fallback headlessly.
  */
-export const BotSessionObject = Object.freeze({
-  kind: "local",
-  name: workbenchPlugin.id("bot-session-object"),
-  version: 1,
-});
+function declareBotSessionObject(): unknown {
+  if (piRoamPeer) {
+    return piRoamPeer.plugin("lihui.workbench").local("bot-session-object", {
+      version: 1,
+      params: {},
+      members: {},
+    });
+  }
+  return markDeclaredContract(
+    Object.freeze({
+      kind: "local",
+      name: workbenchPlugin.id("bot-session-object"),
+      version: 1,
+      params: {},
+      members: {},
+    }),
+  );
+}
+
+export const BotSessionObject: unknown = declareBotSessionObject();
 
 /** Injection points for `setupWorkerFacet` (headless tests bypass the registries/contract). */
 export interface WorkerFacetDeps {

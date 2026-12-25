@@ -2,6 +2,7 @@
 // One canonical record per registry row; `agentsMdPath` is the single
 // AGENTS.md field (null = absent), never a parallel boolean.
 
+import { markDeclaredContract } from "./host.ts";
 import type {
   BotSessionRecord,
   EpisodeCard,
@@ -220,6 +221,52 @@ export interface WorkbenchBridge {
 // context as the second argument; results are JSON values.
 // ---------------------------------------------------------------------------
 
+/**
+ * The optional `@earendil-works/pi-roam` peer surface used to declare
+ * contracts through the REAL chord APIs at module evaluation time
+ * (top-level await, so declarations resolve synchronously before any
+ * facet `setup` runs when the peer is installed in the host). Loaded
+ * by variable-specifier dynamic import: the peer is never a runtime
+ * dependency, and standalone headless tests (peer absent) fall back
+ * to the marked structural contract shape below.
+ */
+export interface PiRoamPeerModules {
+  plugin(name: string): {
+    remote(name: string, declaration: Record<string, unknown>): unknown;
+    local(name: string, declaration: Record<string, unknown>): unknown;
+    registry(name: string, declaration: Record<string, unknown>): unknown;
+    id(short: string): string;
+  };
+  Server(): unknown;
+  method(...args: any[]): unknown;
+  obj(properties: Record<string, unknown>): unknown;
+  str(): unknown;
+  opt(schema: unknown): unknown;
+  unknown(): unknown;
+}
+
+async function loadPiRoamPeer(): Promise<PiRoamPeerModules | null> {
+  try {
+    const specifier = "@earendil-works/pi-roam/v1";
+    const loaded = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
+    if (
+      typeof loaded.plugin !== "function" ||
+      typeof loaded.Server !== "function" ||
+      typeof loaded.method !== "function" ||
+      typeof loaded.obj !== "function" ||
+      typeof loaded.str !== "function"
+    ) {
+      return null;
+    }
+    return loaded as unknown as PiRoamPeerModules;
+  } catch {
+    return null;
+  }
+}
+
+/** The peer modules when `@earendil-works/pi-roam` is installed; `null` headlessly. */
+export const piRoamPeer: PiRoamPeerModules | null = await loadPiRoamPeer();
+
 /** The bridge contract's method names, in interface order. */
 export const WORKBENCH_BRIDGE_METHODS = [
   "resolveBot",
@@ -236,24 +283,69 @@ export const WORKBENCH_BRIDGE_METHODS = [
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
 
-/** The remote bridge contract token (real chord: `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: Server(), methods… })`). */
+/**
+ * The remote bridge contract token. Declared through the real peer
+ * when present:
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 10 } })`
+ * — registered in chord's own contract registry, so real `setUp` /
+ * `contractData` accept it. Headlessly (peer absent) a structurally
+ * identical fallback is declared and marked in the local declared-set:
+ * `hostAddress` is a function and all 10 methods are declared, so
+ * `FakeFacetHost` accepts it and rejects hand-built copies.
+ */
 export interface WorkbenchBridgeContractShape {
   readonly kind: "remote";
   readonly name: "lihui.workbench.bridge";
   readonly version: 1;
   /** The addressed object is keyed by the Bot's Pi Roam session. */
-  readonly params: { readonly session: string };
-  /** The contract lives on the server host (one per Pi). */
-  readonly hostAddress: "server";
+  readonly params: { readonly session: unknown };
+  /** The contract lives on the server host (one per Pi): `() => Server()`. */
+  readonly hostAddress: (params: { readonly session: string }) => unknown;
+  /** All 10 bridge methods, declared. */
+  readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
-export const WorkbenchBridgeContract: WorkbenchBridgeContractShape = Object.freeze({
-  kind: "remote",
-  name: "lihui.workbench.bridge",
-  version: 1,
-  params: { session: "sessionId" },
-  hostAddress: "server",
-});
+function declareBridgeContract(): WorkbenchBridgeContractShape {
+  if (piRoamPeer) {
+    const { method, obj, opt, str, unknown } = piRoamPeer;
+    const args = (): unknown =>
+      obj({ sessionId: str(), tool: opt(str()), input: opt(unknown()) });
+    const methods = {
+      resolveBot: method(args()),
+      botSession: method(args()),
+      renderContext: method(args()),
+      memoryTool: method(args()),
+      evaluateSteward: method(args()),
+      claimStewardOperation: method(args()),
+      markStewardOperationExecuted: method(args()),
+      releaseStewardOperation: method(args()),
+      completeCompaction: method(args()),
+      completeRollover: method(args()),
+    };
+    return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
+      version: 1,
+      params: { session: str() },
+      hostAddress: () => piRoamPeer.Server(),
+      methods,
+    }) as WorkbenchBridgeContractShape;
+  }
+  const methods = Object.fromEntries(
+    WORKBENCH_BRIDGE_METHODS.map((name) => [
+      name,
+      { args: { sessionId: "string" }, result: "unknown" },
+    ]),
+  ) as Record<WorkbenchBridgeMethodName, unknown>;
+  return markDeclaredContract({
+    kind: "remote",
+    name: "lihui.workbench.bridge",
+    version: 1,
+    params: { session: "sessionId" },
+    hostAddress: () => ({ kind: "server", params: {}, key: "server" }),
+    methods,
+  });
+}
+
+export const WorkbenchBridgeContract: WorkbenchBridgeContractShape = declareBridgeContract();
 
 /** One bridge call's wire args: the scoped `sessionId` plus the method input fields. */
 export type WorkbenchBridgeCallArgs = { sessionId: string; [field: string]: unknown };

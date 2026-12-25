@@ -401,7 +401,27 @@ export interface RegistryToken<T> {
 }
 
 export function createRegistryToken<T>(name: string, version = 1): RegistryToken<T> {
-  return Object.freeze({ kind: "registry", name, version });
+  return markDeclaredContract(Object.freeze({ kind: "registry", name, version }));
+}
+
+/**
+ * Contracts declared through this module (peer-declared via the real
+ * chord/pi-roam APIs when present, or the marked structural fallback
+ * when absent). Real chord keeps its own registry and refuses
+ * hand-built copies; this `WeakSet` is the same guard for test hosts:
+ * `FakeFacetHost.serve` rejects any contract-shaped literal that was
+ * not declared here (real peer contracts carry a chord `fingerprint`
+ * instead and are accepted by shape).
+ */
+const declaredContracts = new WeakSet<object>();
+
+export function markDeclaredContract<T extends object>(value: T): T {
+  declaredContracts.add(value);
+  return value;
+}
+
+export function isDeclaredContract(value: unknown): boolean {
+  return typeof value === "object" && value !== null && declaredContracts.has(value);
 }
 
 /** The open harness registry (real: pi-roam harness contract's `SessionHarness`). */

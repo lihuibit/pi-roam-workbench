@@ -20,8 +20,22 @@ import {
   type SetCompactionInput,
   type ToolRegistration,
 } from "../host.ts";
-import { BotWorker, compactionSettledCompleted, runEndAllowsStewardEvaluation } from "../worker.ts";
-import { FakeConversation, FakeHarness } from "./helpers.ts";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  piRoamPeer,
+  type WorkbenchBridgeContractShape,
+} from "../contract.ts";
+import { createServerFacet } from "../server.ts";
+import {
+  BotSessionObject,
+  BotWorker,
+  compactionSettledCompleted,
+  runEndAllowsStewardEvaluation,
+} from "../worker.ts";
+import workerFacet from "../worker.ts";
+import { FakeConversation, FakeFacetHost, FakeHarness } from "./helpers.ts";
 
 /**
  * Structural alignment with the real Pi Roam 1.11.0 /
@@ -101,7 +115,16 @@ describe("pi-durable contract alignment", () => {
     assert.equal(WorkbenchBridgeContract.kind, "remote");
     assert.equal(WorkbenchBridgeContract.name, "lihui.workbench.bridge");
     assert.equal(WorkbenchBridgeContract.version, 1);
-    assert.equal(WorkbenchBridgeContract.hostAddress, "server");
+    if (piRoamPeer === null) {
+      // Standalone fallback declaration: hostAddress must be a function
+      // (chord requires (params) => Address, e.g. () => Server()).
+      assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
+    } else {
+      // Real chord declaration: the runtime object is {kind,name,version,
+      // fingerprint}; the hostAddress/methods declaration lives in chord's
+      // WeakMap and is verified via contractData in the peer test below.
+      assert.equal(typeof (WorkbenchBridgeContract as { fingerprint?: unknown }).fingerprint, "string");
+    }
     assert.deepEqual([...WORKBENCH_BRIDGE_METHODS], [
       "resolveBot",
       "botSession",
@@ -223,3 +246,147 @@ describe("pi-durable contract alignment", () => {
     }
   });
 });
+
+describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
+  it("bridge contract declares a function hostAddress and all 10 remote methods", () => {
+    if (piRoamPeer === null) {
+      // Fallback declaration carries the shape locally: function
+      // hostAddress + all 10 methods declared.
+      assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
+      assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
+      assert.deepEqual(
+        Object.keys(WorkbenchBridgeContract.methods).sort(),
+        [...WORKBENCH_BRIDGE_METHODS].sort(),
+      );
+      const address = WorkbenchBridgeContract.hostAddress({ session: SESSION }) as { kind?: unknown };
+      assert.equal(address.kind, "server");
+    } else {
+      // Real declaration: chord's runtime object hides hostAddress/methods
+      // in its WeakMap; contractData acceptance (peer test below) proves
+      // the declaration — made with hostAddress: () => Server() and all
+      // 10 methods — was registered.
+      assert.equal(typeof (WorkbenchBridgeContract as { fingerprint?: unknown }).fingerprint, "string");
+    }
+  });
+
+  it("FakeFacetHost rejects hand-built contract literals but accepts our declared contracts", () => {
+    const host = new FakeFacetHost();
+    const handBuilt = {
+      kind: "remote",
+      name: "lihui.workbench.bridge",
+      version: 1,
+      params: { session: "sessionId" },
+      hostAddress: () => ({ kind: "server", params: {}, key: "server" }),
+      methods: {},
+    };
+    assert.throws(
+      () => host.serve(handBuilt, () => ({})),
+      /not a declared contract/,
+    );
+    if (piRoamPeer === null) {
+      // Fallback declarations are tracked in a local WeakSet by identity,
+      // so spread copies are refused by the fake as well. (With the real
+      // peer, chord's own WeakMap refuses spreads — contractData test.)
+      assert.throws(
+        () => host.serve({ ...WorkbenchBridgeContract }, () => ({})),
+        /not a declared contract/,
+        "spread copies of a declared contract are refused too",
+      );
+    }
+    // Declared fallback (marked) or real peer contract (fingerprinted): accepted.
+    host.serve(WorkbenchBridgeContract, () => ({}));
+    host.serve(BotSessionObject, () => ({}));
+    assert.equal(host.served.has(WorkbenchBridgeContract), true);
+    assert.equal(host.served.has(BotSessionObject), true);
+  });
+
+  it("server and worker facets serve the declared contracts through FakeFacetHost", () => {
+    const serverHost = new FakeFacetHost();
+    const serverFacet = createServerFacet(() => stubBridge());
+    (serverFacet as { setup: (host: unknown, self: unknown) => void }).setup(serverHost, {});
+    assert.equal(serverHost.served.has(WorkbenchBridgeContract), true);
+
+    const workerHost = new FakeFacetHost();
+    (workerFacet as unknown as { setup: (host: unknown, self: unknown) => void }).setup(workerHost, {});
+    assert.equal(workerHost.served.has(BotSessionObject), true);
+  });
+});
+
+/** Locate real chord's facet/contract modules next to the installed peer, if any. */
+function locateRealChord(): { facetUrl: string; contractUrl: string } | null {
+  try {
+    // pi-roam's ./v1 export is ESM-only, so resolve via import.meta.resolve
+    // (CJS require.resolve fails with ERR_PACKAGE_PATH_NOT_EXPORTED).
+    const specifier = "@earendil-works/pi-roam/v1";
+    const resolved = import.meta.resolve(specifier);
+    const piRoamEntry = realpathSync(fileURLToPath(resolved));
+    // The v1 entry sits deep in the package (dist/src/api/v1/index.js);
+    // walk up ancestors looking for a sibling chord install.
+    const candidates: string[] = [];
+    let dir = dirname(piRoamEntry);
+    for (let depth = 0; depth < 8; depth++) {
+      candidates.push(join(dir, "chord"));
+      candidates.push(join(dir, "@earendil-works", "chord"));
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    for (const chordRoot of candidates) {
+      const facetPath = join(chordRoot, "dist", "host", "facet.js");
+      const contractPath = join(chordRoot, "dist", "contracts", "contract.js");
+      if (existsSync(facetPath) && existsSync(contractPath)) {
+        return { facetUrl: pathToFileURL(facetPath).href, contractUrl: pathToFileURL(contractPath).href };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const realChord = locateRealChord();
+
+describe("real chord setUp/contractData verification (peer installed)", () => {
+  it(
+    "our contracts and default facets pass real chord 1.11.0 setUp and contractData",
+    { skip: realChord === null || piRoamPeer === null },
+    async () => {
+      const { setUp } = (await import(realChord!.facetUrl)) as {
+        setUp: (name: string, facet: unknown, host: unknown) => { served: Array<{ contract?: unknown }> };
+      };
+      const { contractData } = (await import(realChord!.contractUrl)) as {
+        contractData: (contract: unknown) => { name: string; versions: unknown[] };
+      };
+
+      // contractData refuses hand-built/spread copies in an internal WeakMap.
+      assert.equal(contractData(WorkbenchBridgeContract).name, "lihui.workbench.bridge");
+      assert.equal(
+        (contractData(BotSessionObject) as { name: string }).name,
+        "lihui.workbench.bot-session-object",
+      );
+      assert.throws(
+        () => contractData({ ...WorkbenchBridgeContractShapeCarrier() }),
+        /not a declared contract/,
+      );
+
+      const stubHost = { references: () => ({ value: [] }), principalKey: () => "test-principal" };
+      const serverFacet = createServerFacet(() => stubBridge());
+      const serverUp = setUp("lihui.workbench.server", serverFacet, stubHost);
+      assert.equal(serverUp.served.length >= 1, true);
+      for (const entry of serverUp.served) {
+        if (entry.contract) contractData(entry.contract);
+      }
+
+      const workerUp = setUp("lihui.workbench.worker", workerFacet, stubHost);
+      assert.equal(workerUp.served.length >= 1, true);
+      for (const entry of workerUp.served) {
+        if (entry.contract) contractData(entry.contract);
+      }
+    },
+  );
+});
+
+function WorkbenchBridgeContractShapeCarrier(): Record<string, unknown> {
+  const shape: WorkbenchBridgeContractShape = WorkbenchBridgeContract;
+  return { ...shape };
+}
