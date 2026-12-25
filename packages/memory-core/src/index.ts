@@ -39,7 +39,9 @@ import {
   getPart,
   getStewardOperation,
   listParts,
+  markStewardOperationExecuted,
   openDatabase,
+  releaseStewardOperation,
   setPendingCompaction,
   setPendingRollover,
   type AdvancePartInput,
@@ -183,6 +185,9 @@ export {
   claimStewardOperation,
   getStewardOperation,
   completeStewardOperation,
+  markStewardOperationExecuted,
+  releaseStewardOperation,
+  STEWARD_OPERATION_LEASE_MS,
   updateBotSessionBaseTokens,
 } from "./schema.ts";
 export type {
@@ -398,6 +403,16 @@ export class Memory {
 
   completeStewardOperation(operationId: string, now?: number): StewardOperationRecord {
     return completeStewardOperation(this.db, operationId, now);
+  }
+
+  /** Persist local execution (reset/compact done) before completion bookkeeping. */
+  markStewardOperationExecuted(operationId: string, now?: number): StewardOperationRecord {
+    return markStewardOperationExecuted(this.db, operationId, now);
+  }
+
+  /** Release a failed in-flight operation so a retry can claim afresh. */
+  releaseStewardOperation(operationId: string, now?: number): boolean {
+    return releaseStewardOperation(this.db, operationId, now);
   }
 
   /** A SessionSteward bound to this memory's database and bot identity. */

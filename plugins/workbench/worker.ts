@@ -11,8 +11,11 @@
 //   `SessionHarness`'s `OpenHarness.durable`.
 // - A worker never opens `events.sqlite` or `registry.sqlite`; every
 //   read/write crosses the typed `WorkbenchBridge` to the server facet
-//   (the sole writer), scoped by the session it runs in (the server
-//   reverse-resolves Bot ownership from `api.conversationId`).
+//   (the sole writer), scoped by this worker's bound Pi Roam
+//   `sessionId` (the server reverse-resolves Bot ownership from it).
+//   `api.conversationId` is Durable's decimal conversation id — never a
+//   sessionId; it only tells hooks which conversation fired, and only
+//   the primary (root) conversation is acted on.
 // - Hook return shapes are the durable ones: `beforeRequest` returns
 //   `{ messages }` (this request only, never the transcript) and
 //   `beforeCompact` returns `{ kind: "summary", summary }`. `onRunEnd`
@@ -33,6 +36,7 @@ import {
   type StewardDecision,
   type StewardInput,
 } from "../../packages/memory-core/src/index.ts";
+import { randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
   MEMORY_TOOL_NAMES,
@@ -48,19 +52,23 @@ import {
   GenerationTask,
   HarnessPlugins,
   SessionHarness,
+  WorkerRuntime,
+  WorkbenchBridgeRegistry,
   hook,
-  serverBridge,
   type BeforeCompactRequest,
   type BeforeCompactResult,
   type Context,
   type DurableConversation,
   type Extension,
+  type FacetSelf,
   type Harness,
   type HookApi,
   type Message,
+  type OpenHarness,
   type RunEnd,
   type RunEndApi,
   type RunEndMetrics,
+  type SettledTask,
   type SystemMessage,
   type ToolRegistration,
 } from "./host.ts";
@@ -86,9 +94,38 @@ export function runEndAllowsStewardEvaluation(end: RunEnd): boolean {
   return end.kind === "answered" && end.cut == null;
 }
 
+/**
+ * Whether a settled compaction task completed. Strictly `"completed"`:
+ * every other terminal status (`"failed"`, `"aborted"`, `"faulted"`, …)
+ * means no compaction landed and `epoch` must not advance. Also accepts
+ * the graph-view spelling `{ status: "terminal", outcome: { status } }`.
+ */
+export function compactionSettledCompleted(settled: SettledTask | undefined | null): boolean {
+  const state = settled?.state;
+  if (!state) return false;
+  if (state.status === "completed") return true;
+  if (state.status === "terminal") return state.outcome?.status === "completed";
+  return false;
+}
+
 export interface BotWorkerOptions {
-  /** Idle-boundary session identity; hooks/tools use `api.conversationId`. */
-  sessionId?: string | undefined;
+  /**
+   * The Bot's bound Pi Roam `sessionId`. Required: every bridge call is
+   * scoped by it (the server reverse-resolves Bot ownership from it).
+   * `api.conversationId` (Durable's decimal conversation id) is NEVER
+   * used as a sessionId — it only identifies which conversation fired.
+   */
+  sessionId: string;
+  /**
+   * The primary (root) conversation's Durable id, when known upfront.
+   * Otherwise resolved lazily via `harness.root(context)`. Hooks and
+   * tools ignore non-primary (auxiliary/sub-) conversations.
+   */
+  primaryConversationId?: string | undefined;
+  /** Lease owner for steward operations; defaults to a fresh token per worker instance. */
+  ownerToken?: string | undefined;
+  /** Steward-operation lease duration in ms; defaults server-side. */
+  operationLeaseMs?: number | undefined;
   bridge: WorkbenchBridge;
   harness: Harness;
   /** Host-supplied context-size estimate; absent results fall back to pending-only evaluation. */
@@ -118,7 +155,7 @@ function messageText(message: Message): string {
 }
 
 export class BotWorker {
-  readonly sessionId: string | undefined;
+  readonly sessionId: string;
   private readonly bridge: WorkbenchBridge;
   private readonly harness: Harness;
   private readonly getContextTokens: BotWorkerOptions["getContextTokens"];
@@ -126,18 +163,24 @@ export class BotWorker {
   private readonly handoffInput: (() => HandoffInput) | undefined;
   private readonly clock: (() => number) | undefined;
   private readonly ambientContext: Context;
+  private readonly ownerToken: string;
+  private readonly operationLeaseMs: number | undefined;
+  private readonly primaryConversationIdOption: string | undefined;
+  private primaryConversationIdCache: string | undefined;
   private queue: Promise<void> = Promise.resolve();
   private readonly conversations = new Map<string, DurableConversation>();
   private readonly processedRunEnds = new Set<string>();
   private lastExecutedKey: string | null = null;
   private operationState: OperationState | null = null;
   private lastDecision: StewardDecision | null = null;
+  /** Instructions of the steward-initiated compaction in flight, if any (MF6 scoping). */
+  private stewardCompactionInstructions: string | null = null;
 
   constructor(options: BotWorkerOptions) {
     if (!options.bridge) throw new TypeError("bridge is required");
     if (!options.harness) throw new TypeError("harness is required");
-    if (options.sessionId !== undefined && (typeof options.sessionId !== "string" || options.sessionId.trim().length === 0)) {
-      throw new TypeError("sessionId must be a non-empty string when provided");
+    if (typeof options.sessionId !== "string" || options.sessionId.trim().length === 0) {
+      throw new TypeError("sessionId must be a non-empty string");
     }
     this.sessionId = options.sessionId;
     this.bridge = options.bridge;
@@ -147,6 +190,9 @@ export class BotWorker {
     this.handoffInput = options.handoffInput;
     this.clock = options.clock;
     this.ambientContext = options.context ?? {};
+    this.ownerToken = options.ownerToken ?? randomUUID();
+    this.operationLeaseMs = options.operationLeaseMs;
+    this.primaryConversationIdOption = options.primaryConversationId;
   }
 
   /** Resolves when every queued steward operation has settled. */
@@ -184,9 +230,15 @@ export class BotWorker {
         name,
         description: TOOL_DESCRIPTIONS[name],
         parameters: { type: "object", additionalProperties: true },
-        execute: async (args, api) => {
+        execute: async (args, api, context) => {
+          if (!(await this.isPrimaryConversation(api.conversationId, context))) {
+            return {
+              isError: true,
+              output: [{ type: "text", text: "Memory tools are available only in the Bot's primary conversation." }],
+            };
+          }
           const result = await this.bridge.memoryTool(
-            api.conversationId,
+            this.sessionId,
             name,
             args as unknown as MemoryToolInput,
           );
@@ -209,11 +261,12 @@ export class BotWorker {
   async beforeRequest(
     request: { readonly messages: readonly Message[] },
     api: HookApi,
-    _context: Context,
+    context: Context,
   ): Promise<{ messages: Message[] } | undefined> {
+    if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
     let rendered;
     try {
-      rendered = await this.bridge.renderContext(api.conversationId);
+      rendered = await this.bridge.renderContext(this.sessionId);
     } catch {
       return undefined;
     }
@@ -267,16 +320,31 @@ export class BotWorker {
   }
 
   /**
-   * Structured checkpoint for an in-place compaction, as a durable
-   * summary decision. Caller instructions win, then the latest steward
-   * decision's guidance, then a deterministic checkpoint.
+   * Structured checkpoint for a steward-initiated in-place compaction,
+   * as a durable summary decision. Scoped to this Bot's steward
+   * compactions only — returns `undefined` (Durable default compaction)
+   * when the conversation is not this Bot's primary conversation, when
+   * this worker's session is not a registered Bot, or when the
+   * compaction carries caller-supplied instructions that are not the
+   * steward's own (e.g. a manual `/compact` with custom instructions,
+   * whose summary must not be overwritten).
    */
   async beforeCompact(
     compaction: BeforeCompactRequest,
-    _api: HookApi,
-    _context: Context,
-  ): Promise<BeforeCompactResult> {
-    return { kind: "summary", summary: this.checkpointText(compaction.instructions) };
+    api: HookApi,
+    context: Context,
+  ): Promise<BeforeCompactResult | undefined> {
+    if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
+    try {
+      await this.bridge.resolveBot(this.sessionId);
+    } catch {
+      return undefined;
+    }
+    const instructions = compaction.instructions?.trim() ? compaction.instructions : undefined;
+    if (instructions !== undefined && instructions !== this.stewardCompactionInstructions) {
+      return undefined;
+    }
+    return { kind: "summary", summary: this.checkpointText(this.stewardCompactionInstructions ?? undefined) };
   }
 
   /**
@@ -296,16 +364,15 @@ export class BotWorker {
    * `onRunEnd` work on the same queue; never executes mid-turn.
    */
   async runIdleBoundary(metrics: Partial<RunEndMetrics> = {}): Promise<StewardDecision | null> {
-    const sessionId = this.requireSessionId();
     return this.enqueue(async () => {
       const resolved = await this.resolveMetrics(
-        { conversationId: sessionId, now: () => this.clock?.() ?? Date.now() },
+        { conversationId: this.sessionId, now: () => this.clock?.() ?? Date.now() },
         this.ambientContext,
         metrics.contextTokens,
         metrics,
       );
       if (!resolved) return null;
-      return this.evaluateAndExecute(sessionId, resolved, this.ambientContext);
+      return this.evaluateAndExecute(resolved, this.ambientContext);
     });
   }
 
@@ -318,9 +385,8 @@ export class BotWorker {
     decision: StewardDecision,
     options: { tokensAfterCompaction?: number | null | undefined } = {},
   ): Promise<BotSessionRecord | null> {
-    const sessionId = this.requireSessionId();
     return this.enqueue(() =>
-      this.executeClaimed(decision, sessionId, this.ambientContext, options.tokensAfterCompaction ?? null),
+      this.executeClaimed(decision, this.ambientContext, options.tokensAfterCompaction ?? null),
     );
   }
 
@@ -330,26 +396,25 @@ export class BotWorker {
     context: Context,
   ): Promise<StewardDecision | null> {
     if (!runEndAllowsStewardEvaluation(end)) return null;
+    if (!(await this.isPrimaryConversation(api.conversationId, context))) return null;
     if (this.processedRunEnds.has(end.taskId)) return null;
     this.processedRunEnds.add(end.taskId);
     const metrics = await this.resolveMetrics(api, context);
     if (!metrics) return null;
-    return this.evaluateAndExecute(api.conversationId, metrics, context);
+    return this.evaluateAndExecute(metrics, context);
   }
 
   private async evaluateAndExecute(
-    conversationId: string,
     metrics: RunEndMetrics,
     context: Context,
   ): Promise<StewardDecision> {
-    const decision = await this.evaluate(conversationId, metrics);
+    const decision = await this.evaluate(metrics);
     this.lastDecision = decision;
     if (decision.action === "none") return decision;
     const key = `${decision.action}:${metrics.contextTokens}`;
     if (this.lastExecutedKey === key) return decision;
     const executed = await this.executeClaimed(
       decision,
-      conversationId,
       context,
       metrics.tokensAfterCompaction ?? null,
     );
@@ -359,7 +424,6 @@ export class BotWorker {
 
   private async executeClaimed(
     decision: StewardDecision,
-    conversationId: string,
     context: Context,
     tokensAfterCompaction: number | null,
   ): Promise<BotSessionRecord | null> {
@@ -367,18 +431,22 @@ export class BotWorker {
     if (decision.action === "none") return null;
     const action = decision.action;
     let state = this.operationState?.action === action ? this.operationState : null;
+    const claimInput = {
+      action,
+      reason: decision.reason,
+      ownerToken: this.ownerToken,
+      leaseMs: this.operationLeaseMs ?? null,
+    };
     if (!state) {
-      const claim = await this.bridge.claimStewardOperation(conversationId, {
-        action,
-        reason: decision.reason,
-      });
+      const claim = await this.bridge.claimStewardOperation(this.sessionId, claimInput);
       if (!claim.granted) return null;
-      state = { operationId: claim.operationId, action, executed: false };
+      // A restarted worker taking over an `executed` row (lease expired
+      // after the previous worker died post-reset) resumes at bookkeeping.
+      state = { operationId: claim.operationId, action, executed: claim.state === "executed" };
       this.operationState = state;
     } else {
-      const claim = await this.bridge.claimStewardOperation(conversationId, {
-        action,
-        reason: decision.reason,
+      const claim = await this.bridge.claimStewardOperation(this.sessionId, {
+        ...claimInput,
         operationId: state.operationId,
       });
       if (!claim.granted) {
@@ -386,15 +454,33 @@ export class BotWorker {
         return null;
       }
       state.operationId = claim.operationId;
+      if (claim.state === "executed") state.executed = true;
     }
     if (!state.executed) {
-      const conversation = await this.resolveConversation(conversationId, context);
+      const conversation = await this.primaryConversation(context);
       if (action === "compact") {
         const instructions = this.checkpointText(
           decision.compaction?.instructions ?? decision.checkpointGuidance ?? undefined,
         );
+        // Remember the steward's instructions: `beforeCompact` recognizes
+        // a steward compaction by this exact text (the last one issued).
+        this.stewardCompactionInstructions = instructions;
         const taskId = await conversation.compact(instructions, context);
-        await this.harness.waitForTask(taskId, context);
+        const settled = await this.harness.waitForTask(taskId, context);
+        if (!compactionSettledCompleted(settled)) {
+          // No compaction landed: release the claim, never complete
+          // (epoch must not advance, no checkpoint episode written).
+          await this.bridge
+            .releaseStewardOperation(this.sessionId, {
+              operationId: state.operationId,
+              reason: `compaction task settled ${settled?.state?.status ?? "unknown"}`,
+            })
+            .catch(() => {});
+          this.operationState = null;
+          throw new Error(
+            `Compaction task ${taskId} did not complete (status: ${settled?.state?.status ?? "unknown"}); operation released without advancing epoch`,
+          );
+        }
       } else {
         const handoff =
           decision.handoff ??
@@ -402,16 +488,22 @@ export class BotWorker {
           buildHandoffPack(this.handoffInput?.() ?? {}).text;
         await conversation.reset(handoff, context);
       }
+      // Persist executed BEFORE completion bookkeeping: if this worker
+      // dies or completion fails, the next claim (same or restarted
+      // worker, after lease expiry) resumes by completing only.
+      await this.bridge.markStewardOperationExecuted(this.sessionId, {
+        operationId: state.operationId,
+      });
       state.executed = true;
     }
     const session =
       action === "compact"
-        ? await this.bridge.completeCompaction(conversationId, {
+        ? await this.bridge.completeCompaction(this.sessionId, {
             operationId: state.operationId,
             decision,
             tokensAfter: tokensAfterCompaction,
           })
-        : await this.bridge.completeRollover(conversationId, {
+        : await this.bridge.completeRollover(this.sessionId, {
             operationId: state.operationId,
             decision,
           });
@@ -419,7 +511,7 @@ export class BotWorker {
     return session;
   }
 
-  private async evaluate(conversationId: string, metrics: RunEndMetrics): Promise<StewardDecision> {
+  private async evaluate(metrics: RunEndMetrics): Promise<StewardDecision> {
     const handoff = this.handoffInput?.() ?? {};
     const input: StewardInput = {
       ...handoff,
@@ -438,7 +530,7 @@ export class BotWorker {
       isStale: metrics.isStale,
       now: metrics.now ?? this.clock?.(),
     };
-    return this.bridge.evaluateSteward(conversationId, input);
+    return this.bridge.evaluateSteward(this.sessionId, input);
   }
 
   /**
@@ -470,12 +562,12 @@ export class BotWorker {
       }
     }
     if (tokens == null) {
-      tokens = await this.estimateFromConversation(api.conversationId, context);
+      tokens = await this.estimateFromConversation(context);
     }
     if (tokens == null || !Number.isFinite(tokens) || tokens < 0) {
       let pending = false;
       try {
-        const session = await this.bridge.botSession(api.conversationId);
+        const session = await this.bridge.botSession(this.sessionId);
         pending = session.pending_rollover != null || session.pending_compaction != null;
       } catch {
         pending = false;
@@ -487,12 +579,9 @@ export class BotWorker {
     return { ...signals, contextTokens: Math.floor(tokens) };
   }
 
-  private async estimateFromConversation(
-    conversationId: string,
-    context: Context,
-  ): Promise<number | undefined> {
+  private async estimateFromConversation(context: Context): Promise<number | undefined> {
     try {
-      const conversation = await this.resolveConversation(conversationId, context);
+      const conversation = await this.primaryConversation(context);
       const view = await conversation.context?.(context);
       if (!view) return undefined;
       return estimateTokens(view.messages.map(messageText).join("\n"));
@@ -518,28 +607,132 @@ export class BotWorker {
     return result;
   }
 
-  private requireSessionId(): string {
-    if (!this.sessionId) throw new Error("BotWorker requires a sessionId for idle-boundary execution");
-    return this.sessionId;
+  /**
+   * The primary (root) conversation's Durable id: explicit option, else
+   * cached, else `harness.root(context).id` (pi-durable reserves the
+   * root conversation per session). `undefined` when the harness cannot
+   * name it — hooks then cannot disprove primacy and act.
+   */
+  private async primaryConversationId(context: Context): Promise<string | undefined> {
+    if (this.primaryConversationIdOption !== undefined) return this.primaryConversationIdOption;
+    if (this.primaryConversationIdCache !== undefined) return this.primaryConversationIdCache;
+    try {
+      const root = await this.harness.root?.(context);
+      if (root) {
+        this.primaryConversationIdCache = root.id;
+        this.conversations.set(root.id, root);
+        return root.id;
+      }
+    } catch {
+      // Fall through: unknown primary id.
+    }
+    return undefined;
   }
 
-  private async resolveConversation(
-    conversationId: string,
-    context: Context,
-  ): Promise<DurableConversation> {
-    const cached = this.conversations.get(conversationId);
-    if (cached) return cached;
-    const conversation = await this.harness.conversation(conversationId, context);
-    if (!conversation) throw new Error(`Unknown conversation: ${conversationId}`);
-    this.conversations.set(conversationId, conversation);
-    return conversation;
+  private async isPrimaryConversation(conversationId: string, context: Context): Promise<boolean> {
+    const primaryId = await this.primaryConversationId(context);
+    return primaryId === undefined || primaryId === conversationId;
+  }
+
+  /** This Bot's primary durable conversation (for compact/reset/context reads). */
+  private async primaryConversation(context: Context): Promise<DurableConversation> {
+    const id = await this.primaryConversationId(context);
+    if (id !== undefined) {
+      const cached = this.conversations.get(id);
+      if (cached) return cached;
+      const conversation = await this.harness.conversation(id, context);
+      if (conversation) {
+        this.conversations.set(id, conversation);
+        return conversation;
+      }
+    }
+    const root = await this.harness.root?.(context).catch(() => undefined);
+    if (root) {
+      this.primaryConversationIdCache = root.id;
+      this.conversations.set(root.id, root);
+      return root;
+    }
+    throw new Error(`Unknown primary conversation for bot session: ${this.sessionId}`);
   }
 }
 
+/** Registry tokens the production facet resolves (real Pi Roam tokens, or injected test tokens). */
+export interface WorkerFacetTokens {
+  sessionHarness: unknown;
+  harnessPlugins: unknown;
+  workerRuntime: unknown;
+  bridgeRegistry: unknown;
+}
+
+const FALLBACK_TOKENS: WorkerFacetTokens = {
+  sessionHarness: SessionHarness,
+  harnessPlugins: HarnessPlugins,
+  workerRuntime: WorkerRuntime,
+  bridgeRegistry: WorkbenchBridgeRegistry,
+};
+
+/**
+ * Load the real registry tokens from the optional
+ * `@earendil-works/pi-roam` peer (`/v1/worker/harness` + `/v1/worker`).
+ * Returns `null` when the peer is not installed (headless Node tests);
+ * the caller falls back to the local structural tokens. The peer is
+ * never a runtime dependency: resolution is a dynamic import of a
+ * variable specifier, so bundlers/type-checkers need no installed peer.
+ */
+async function loadRealWorkerTokens(): Promise<WorkerFacetTokens | null> {
+  try {
+    const harnessSpec = "@earendil-works/pi-roam/v1/worker/harness";
+    const workerSpec = "@earendil-works/pi-roam/v1/worker";
+    const harnessModule = (await import(/* @vite-ignore */ harnessSpec)) as Record<string, unknown>;
+    const workerModule = (await import(/* @vite-ignore */ workerSpec)) as Record<string, unknown>;
+    if (!harnessModule.SessionHarness || !harnessModule.HarnessPlugins) return null;
+    return {
+      sessionHarness: harnessModule.SessionHarness,
+      harnessPlugins: harnessModule.HarnessPlugins,
+      workerRuntime: (workerModule.WorkerRuntime as unknown) ?? FALLBACK_TOKENS.workerRuntime,
+      bridgeRegistry: FALLBACK_TOKENS.bridgeRegistry,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Test/production injection points for `setupWorkerFacet` (all optional). */
+export interface WorkerFacetDeps {
+  tokens?: WorkerFacetTokens;
+  bridge?: WorkbenchBridge;
+  sessionId?: string;
+  harness?: Harness;
+  primaryConversationId?: string;
+}
+
+/**
+ * Wire the worker facet against the real Pi Roam registry surface:
+ * read the open harness via `self.registry(SessionHarness)`, read this
+ * session's id via `self.registry(WorkerRuntime).value.session`, read
+ * the server bridge via the `WorkbenchBridgeRegistry` the server facet
+ * contributes, then `self.contribute(HarnessPlugins, [extension])`.
+ * Missing any piece (harness not open yet, no bridge, unknown session)
+ * contributes nothing — the facet simply does not install.
+ */
+export async function setupWorkerFacet(self: FacetSelf, deps: WorkerFacetDeps = {}): Promise<void> {
+  const tokens = deps.tokens ?? (await loadRealWorkerTokens()) ?? FALLBACK_TOKENS;
+  const read = <T,>(token: unknown): T | undefined =>
+    typeof self.registry === "function" ? self.registry<T>(token).value : undefined;
+  const open = deps.harness ? { durable: deps.harness } : read<OpenHarness>(tokens.sessionHarness);
+  const bridge = deps.bridge ?? read<WorkbenchBridge>(tokens.bridgeRegistry);
+  const runtime = read<{ readonly session?: string }>(tokens.workerRuntime);
+  const sessionId = deps.sessionId ?? runtime?.session;
+  if (!open?.durable || !bridge || !sessionId) return;
+  const worker = new BotWorker({
+    sessionId,
+    bridge,
+    harness: open.durable,
+    ...(deps.primaryConversationId !== undefined ? { primaryConversationId: deps.primaryConversationId } : {}),
+  });
+  self.contribute(tokens.harnessPlugins, [worker.extension()]);
+}
+
 export default defineFacet((_host, self) => {
-  const open = SessionHarness.read();
-  const bridge = serverBridge.read();
-  if (!open || !bridge) return;
-  const worker = new BotWorker({ bridge, harness: open.durable });
-  self.contribute(HarnessPlugins, [worker.extension()]);
+  void setupWorkerFacet(self);
 });

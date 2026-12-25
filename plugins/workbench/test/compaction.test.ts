@@ -21,7 +21,7 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
       assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1);
 
       const agent = tmp.fakeHost.agentFor("sess-1");
-      assert.deepEqual(agent.calls, [{ conversation: "sess-1", compaction: { enabled: false } }]);
+      assert.deepEqual(agent.calls, [{ conversation: "primary-of-sess-1", compaction: { enabled: false } }]);
 
       // Re-ensuring a bound session does not recreate it, but re-applies
       // the setting idempotently through the agent.
@@ -29,8 +29,8 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
       assert.equal(again.sessionId, "sess-1");
       assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1);
       assert.deepEqual(agent.calls, [
-        { conversation: "sess-1", compaction: { enabled: false } },
-        { conversation: "sess-1", compaction: { enabled: false } },
+        { conversation: "primary-of-sess-1", compaction: { enabled: false } },
+        { conversation: "primary-of-sess-1", compaction: { enabled: false } },
       ]);
     } finally {
       tmp.cleanup();
@@ -55,7 +55,7 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
           missing: [],
         });
         assert.equal(agent.calls.length, 2, "restart recovery must disable auto-compaction again");
-        assert.deepEqual(agent.calls[1], { conversation: "sess-1", compaction: { enabled: false } });
+        assert.deepEqual(agent.calls[1], { conversation: "primary-of-sess-1", compaction: { enabled: false } });
         assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 1, "recovery must not recreate sessions");
 
         assert.deepEqual(await restarted.recoverBotSessionsOnStartup(), {
@@ -92,7 +92,7 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
           missing: [],
         });
         assert.deepEqual(tmp.fakeHost.agentFor("sess-prebound").calls, [
-          { conversation: "sess-prebound", compaction: { enabled: false } },
+          { conversation: "primary-of-sess-prebound", compaction: { enabled: false } },
         ]);
         assert.equal(tmp.fakeHost.makeWorkspaceCalls.length, 0);
       } finally {
@@ -140,8 +140,8 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
         assert.deepEqual(summary.failed, [{ botId: "beta", error: "agent exploded" }]);
         assert.deepEqual(summary.missing, ["gamma"]);
         assert.deepEqual(good.calls, [
-          { conversation: "sess-alpha", compaction: { enabled: false } },
-          { conversation: "sess-delta", compaction: { enabled: false } },
+          { conversation: "primary-of-sess-alpha", compaction: { enabled: false } },
+          { conversation: "primary-of-sess-delta", compaction: { enabled: false } },
         ]);
       } finally {
         restarted.close();
@@ -158,6 +158,7 @@ describe("setCompaction({ conversation, compaction: { enabled: false } }) on the
       assert.ok(!source.includes("Conversation.configure"), `${file} must not use Conversation.configure`);
     }
     const server = readFileSync(`${pluginDir}server.ts`, "utf8");
-    assert.match(server, /setCompaction\(\{\s*conversation:/);
+    assert.match(server, /setCompaction\(/);
+    assert.match(server, /primaryConversationKey/);
   });
 });

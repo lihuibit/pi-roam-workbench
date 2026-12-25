@@ -37,15 +37,26 @@ import {
   type MemoryBookmarkResult,
   type MemoryToolInput,
   type MemoryToolName,
+  type MarkStewardOperationExecutedInput,
   type MemoryToolResult,
+  type ReleaseStewardOperationInput,
   type RenderedBotContext,
   type ResolvedBot,
   type StewardOperationClaim,
   type StewardOperationClaimInput,
   type WorkbenchBridge,
 } from "./contract.ts";
-import { defineFacet, type SessionHost } from "./host.ts";
+import {
+  defineFacet,
+  WorkbenchBridgeRegistry,
+  type Facet,
+  type FacetSelf,
+  type SessionHost,
+} from "./host.ts";
 import { WorkbenchStore } from "./store.ts";
+
+/** How long a timer-sweep `onBotIdle` notification suppresses repeats for the same operation. */
+export const IDLE_SWEEP_NOTIFY_TTL_MS = 30_000;
 
 /** Queries the host for a Bot's current context usage; `undefined` means unavailable. */
 export type BotContextUsageSource = (
@@ -86,6 +97,8 @@ export interface IdleBotSweepResult {
   pendingRollover: boolean;
   /** A compact decision is durably recorded: the worker executes it at its next boundary. */
   pendingCompaction: boolean;
+  /** The claimed operation backing a pending decision, when one was claimed/recorded. */
+  operationId: string | null;
   /** Usage the decision was based on; `null` when unavailable (evaluation skipped). */
   contextTokens: number | null;
   decision: StewardDecision | null;
@@ -113,6 +126,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   private readonly memories = new Map<string, Memory>();
   private readonly stewards = new Map<string, SessionSteward>();
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** Last `onBotIdle` notification per pending-operation key (timer dedup). */
+  private readonly notifiedSweepKeys = new Map<string, number>();
 
   constructor(options: WorkbenchServerOptions = {}) {
     this.store = new WorkbenchStore(options.dataDir !== undefined ? { dataDir: options.dataDir } : {});
@@ -185,14 +200,12 @@ export class WorkbenchServer implements WorkbenchBridge {
       try {
         this.memoryFor(bot.botId);
         const agent = this.sessionHost?.sessionAgent?.(bot.sessionId);
-        if (!agent) {
+        const conversation = this.sessionHost?.primaryConversationKey?.(bot.sessionId);
+        if (!agent || conversation === undefined) {
           result.missing.push(bot.botId);
           continue;
         }
-        await agent.setCompaction({
-          conversation: bot.sessionId,
-          compaction: { enabled: false },
-        });
+        await agent.setCompaction({ conversation, compaction: { enabled: false } });
         result.disabled.push(bot.sessionId);
       } catch (error) {
         result.failed.push({
@@ -252,6 +265,7 @@ export class WorkbenchServer implements WorkbenchBridge {
           reason: `Context usage unavailable for bot ${botId}; idle sweep skipped steward evaluation`,
           pendingRollover: false,
           pendingCompaction: false,
+          operationId: null,
           contextTokens: null,
           decision: null,
         });
@@ -266,12 +280,14 @@ export class WorkbenchServer implements WorkbenchBridge {
       });
       let pendingRollover = false;
       let pendingCompaction = false;
+      let operationId: string | null = null;
       if (decision.action === "switch" || decision.action === "compact") {
         const claim = memory.claimStewardOperation({
           action: decision.action,
           reason: decision.reason,
           initialState: "pending",
         });
+        operationId = claim.operation.operation_id;
         pendingRollover = decision.action === "switch" && claim.operation.action === "switch";
         pendingCompaction = decision.action === "compact" && claim.operation.action === "compact";
       }
@@ -282,6 +298,7 @@ export class WorkbenchServer implements WorkbenchBridge {
         reason: decision.reason,
         pendingRollover,
         pendingCompaction,
+        operationId,
         contextTokens: contextTokens ?? 0,
         decision,
       });
@@ -290,11 +307,15 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   /**
-   * Start the periodic idle sweep. Each tick sweeps the bots from
-   * `source` (default: `listIdleBots`, else every bound Bot) and wakes
-   * Bots with pending steward work through `onBotIdle` so their workers
-   * execute at the next boundary. Tick failures are recorded on
-   * `lastIdleSweepError`, never thrown into the timer.
+   * Start the periodic idle sweep. An explicit idle-bot source is
+   * required — the `source` argument or the `listIdleBots` host option —
+   * because sweeping every bound Bot would wake busy sessions. Each tick
+   * sweeps that source and wakes Bots with pending steward work through
+   * `onBotIdle` so their workers execute at the next boundary; repeat
+   * notifications for the same pending operation are deduplicated until
+   * the operation changes, completes, or its notification ages out
+   * (lease-scale). Tick failures are recorded on `lastIdleSweepError`,
+   * never thrown into the timer.
    */
   startIdleSweep(
     intervalMs: number,
@@ -303,6 +324,11 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
       throw new RangeError(`Invalid idle sweep interval: ${intervalMs}`);
     }
+    if (!source && !this.listIdleBots) {
+      throw new Error(
+        "startIdleSweep requires an explicit idle-bot source: pass `source` or configure the `listIdleBots` host option",
+      );
+    }
     this.stopIdleSweep();
     const tick = async (): Promise<void> => {
       try {
@@ -310,7 +336,14 @@ export class WorkbenchServer implements WorkbenchBridge {
         const results = await this.sweepIdleBotSessions(input);
         for (const result of results) {
           if (result.sessionId === null) continue;
-          if (!result.pendingRollover && !result.pendingCompaction && result.action === "none") continue;
+          const key = `${result.botId}\0${result.operationId ?? result.action}`;
+          if (!result.pendingRollover && !result.pendingCompaction && result.action === "none") {
+            this.notifiedSweepKeys.delete(key);
+            continue;
+          }
+          const notifiedAt = this.notifiedSweepKeys.get(key);
+          if (notifiedAt !== undefined && Date.now() - notifiedAt < IDLE_SWEEP_NOTIFY_TTL_MS) continue;
+          this.notifiedSweepKeys.set(key, Date.now());
           try {
             await this.onBotIdle?.(result.botId, result.sessionId, result);
           } catch (error) {
@@ -402,6 +435,8 @@ export class WorkbenchServer implements WorkbenchBridge {
       action: input.action,
       reason: input.reason ?? null,
       operationId: input.operationId ?? null,
+      ownerToken: input.ownerToken ?? null,
+      leaseMs: input.leaseMs ?? null,
     });
     const session = memory.getBotSession();
     return {
@@ -412,6 +447,26 @@ export class WorkbenchServer implements WorkbenchBridge {
       epoch: session?.epoch ?? result.operation.expected_epoch,
       part: session?.part ?? result.operation.expected_part,
     };
+  }
+
+  async markStewardOperationExecuted(
+    sessionId: string,
+    input: MarkStewardOperationExecutedInput,
+  ): Promise<BotSessionRecord> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    this.operationFor(memory, bot, input.operationId);
+    memory.markStewardOperationExecuted(input.operationId);
+    return this.requireBotSession(memory, bot.botId);
+  }
+
+  async releaseStewardOperation(
+    sessionId: string,
+    input: ReleaseStewardOperationInput,
+  ): Promise<BotSessionRecord> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    this.operationFor(memory, bot, input.operationId);
+    memory.releaseStewardOperation(input.operationId);
+    return this.requireBotSession(memory, bot.botId);
   }
 
   async completeCompaction(
@@ -510,21 +565,37 @@ export class WorkbenchServer implements WorkbenchBridge {
     return this.store.getBot(bound.botId) ?? bound;
   }
 
-  /** Disable automatic compaction via the session agent; false when the host has none. */
+  /**
+   * Disable automatic compaction via the session agent for the session's
+   * PRIMARY conversation (`ConversationKey` from the host adapter —
+   * never the raw Pi Roam `sessionId` cast as a key). False when the
+   * host has no agent or cannot name the primary conversation.
+   */
   private async disableAutoCompaction(sessionId: string): Promise<boolean> {
     const agent = this.sessionHost?.sessionAgent?.(sessionId);
     if (!agent) return false;
-    await agent.setCompaction({ conversation: sessionId, compaction: { enabled: false } });
+    const conversation = this.sessionHost?.primaryConversationKey?.(sessionId);
+    if (conversation === undefined) return false;
+    await agent.setCompaction({ conversation, compaction: { enabled: false } });
     return true;
   }
 
   private async defaultSweepInput(): Promise<IdleBotSweepInput> {
-    if (this.listIdleBots) {
-      return { idleBotIds: [...(await this.listIdleBots())] };
+    if (!this.listIdleBots) {
+      throw new Error(
+        "startIdleSweep requires an explicit idle-bot source: pass `source` or configure the `listIdleBots` host option",
+      );
     }
-    return {
-      idleBotIds: this.store.listBots().filter((bot) => bot.sessionId !== null).map((bot) => bot.botId),
-    };
+    return { idleBotIds: [...(await this.listIdleBots())] };
+  }
+
+  private operationFor(memory: Memory, bot: BotRecord, operationId: string) {
+    const operation = memory.getStewardOperation(operationId);
+    if (!operation) throw new Error(`Unknown steward operation: ${operationId}`);
+    if (operation.bot_id !== bot.botId) {
+      throw new Error(`Steward operation ${operationId} belongs to bot ${operation.bot_id}, not ${bot.botId}`);
+    }
+    return operation;
   }
 
   private claimedOperation(
@@ -533,11 +604,7 @@ export class WorkbenchServer implements WorkbenchBridge {
     operationId: string,
     action: "compact" | "switch",
   ) {
-    const operation = memory.getStewardOperation(operationId);
-    if (!operation) throw new Error(`Unknown steward operation: ${operationId}`);
-    if (operation.bot_id !== bot.botId) {
-      throw new Error(`Steward operation ${operationId} belongs to bot ${operation.bot_id}, not ${bot.botId}`);
-    }
+    const operation = this.operationFor(memory, bot, operationId);
     if (operation.action !== action) {
       throw new Error(`Steward operation ${operationId} is a ${operation.action}, not a ${action}`);
     }
@@ -626,8 +693,24 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 }
 
-// PR-3 skeleton facet: the `WorkbenchServer` class above is the server
-// object Pi Roam instantiates per Pi (its constructor runs startup
-// recovery); serving it as a local contract lands with the PR-5/PR-6
-// host wiring. The store/memory above are already the sole writers.
-export default defineFacet((_host, _self) => {});
+/**
+ * Publish the workbench bridge on the `WorkbenchBridgeRegistry` so the
+ * worker facet (same plugin, session worker) can reach the server
+ * facet in real Pi Roam. The bridge is a plain value contribution —
+ * the server object Pi Roam instantiates per Pi; its constructor runs
+ * startup recovery.
+ */
+export function serveWorkbenchBridge(self: FacetSelf, bridge: WorkbenchBridge): void {
+  self.contribute(WorkbenchBridgeRegistry, bridge);
+}
+
+/** The server facet (one per Pi): builds the server and serves its bridge. */
+export function createServerFacet(
+  makeServer: () => WorkbenchBridge = () => new WorkbenchServer(),
+): Facet {
+  return defineFacet((_host, self) => {
+    serveWorkbenchBridge(self, makeServer());
+  });
+}
+
+export default createServerFacet();

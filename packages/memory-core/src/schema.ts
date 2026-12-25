@@ -81,16 +81,23 @@ CREATE TABLE IF NOT EXISTS bot_sessions (
 
 -- PR-4 QA: one claimed steward operation per Bot at a time. 'pending'
 -- is sweep-recorded intent no executor has adopted yet; 'claimed' is
--- owned by the executing worker; 'completed' is terminal, so duplicate
--- completion calls by operationId never re-advance part/epoch.
+-- owned by the executing worker under a lease (owner_token +
+-- lease_expires_at); 'executed' means the worker already ran
+-- reset()/compact() locally and only bookkeeping completion remains;
+-- 'completed' is terminal, so duplicate completion calls by
+-- operationId never re-advance part/epoch. An expired lease may be
+-- taken over by a restarted worker (executed rows skip re-execution).
 CREATE TABLE IF NOT EXISTS steward_operations (
   operation_id    TEXT PRIMARY KEY,
   bot_id          TEXT NOT NULL,
   action          TEXT NOT NULL CHECK (action IN ('compact', 'switch')),
-  state           TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'completed')),
+  state           TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'executed', 'completed')),
   reason          TEXT,
   expected_epoch  INTEGER NOT NULL,
   expected_part   INTEGER NOT NULL,
+  owner_token     TEXT,
+  lease_expires_at INTEGER,
+  executed_at     INTEGER,
   created_at      INTEGER NOT NULL,
   completed_at    INTEGER
 );
@@ -143,6 +150,18 @@ function migrateBotSessionsColumns(db: DatabaseSync): void {
   }
 }
 
+/** PR-4 QA round 2: existing steward_operations gain lease/executed columns via ALTER. */
+function migrateStewardOperationColumns(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(steward_operations)").all() as Array<{
+    name: string;
+  }>;
+  for (const column of ["owner_token", "lease_expires_at", "executed_at"] as const) {
+    if (!columns.some((candidate) => candidate.name === column)) {
+      db.exec(`ALTER TABLE steward_operations ADD COLUMN ${column} ${column === "owner_token" ? "TEXT" : "INTEGER"}`);
+    }
+  }
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -150,6 +169,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
   db.exec(SCHEMA_SQL);
   migrateEpisodesSourceColumn(db);
   migrateBotSessionsColumns(db);
+  migrateStewardOperationColumns(db);
   return db;
 }
 
@@ -186,7 +206,10 @@ export interface BotSessionRecord {
 }
 
 export type StewardOperationAction = "compact" | "switch";
-export type StewardOperationState = "pending" | "claimed" | "completed";
+export type StewardOperationState = "pending" | "claimed" | "executed" | "completed";
+
+/** Default steward-operation lease: a restarted worker may take over after this. */
+export const STEWARD_OPERATION_LEASE_MS = 30_000;
 
 export interface StewardOperationRecord {
   operation_id: string;
@@ -196,6 +219,12 @@ export interface StewardOperationRecord {
   reason: string | null;
   expected_epoch: number;
   expected_part: number;
+  /** Worker instance owning the lease; `null` until claimed. */
+  owner_token: string | null;
+  /** Epoch-ms lease expiry; `null` means unleased (pending intent). */
+  lease_expires_at: number | null;
+  /** When the worker locally executed reset()/compact(); set before completion bookkeeping. */
+  executed_at: number | null;
   created_at: number;
   completed_at: number | null;
 }
@@ -208,6 +237,10 @@ export interface ClaimStewardOperationInput {
   reason?: string | null;
   /** `pending` records sweep intent for a later executor; default `claimed`. */
   initialState?: "pending" | "claimed" | undefined;
+  /** Lease owner (one token per worker instance). Absent resumes adopt the stored owner. */
+  ownerToken?: string | null;
+  /** Lease duration in ms from `now`; default `STEWARD_OPERATION_LEASE_MS`. */
+  leaseMs?: number | null;
   now?: number;
 }
 
@@ -583,9 +616,40 @@ function mapStewardOperation(row: Record<string, unknown>): StewardOperationReco
     reason: asStringOrNull(row.reason),
     expected_epoch: asNumber(row.expected_epoch),
     expected_part: asNumber(row.expected_part),
+    owner_token: asStringOrNull(row.owner_token),
+    lease_expires_at: asNumberOrNull(row.lease_expires_at),
+    executed_at: asNumberOrNull(row.executed_at),
     created_at: asNumber(row.created_at),
     completed_at: asNumberOrNull(row.completed_at),
   };
+}
+
+function leaseExpiry(input: ClaimStewardOperationInput, now: number): number {
+  const leaseMs = input.leaseMs ?? STEWARD_OPERATION_LEASE_MS;
+  if (!Number.isFinite(leaseMs) || leaseMs <= 0) {
+    throw new RangeError(`Invalid steward operation leaseMs: ${input.leaseMs}`);
+  }
+  return now + Math.floor(leaseMs);
+}
+
+function leaseExpired(operation: StewardOperationRecord, now: number): boolean {
+  return operation.lease_expires_at != null && operation.lease_expires_at <= now;
+}
+
+/** Take (or renew) the lease on an in-flight operation in an implicit transaction step. */
+function acquireLease(
+  db: DatabaseSync,
+  operation: StewardOperationRecord,
+  ownerToken: string | null,
+  leaseExpiresAt: number,
+  nextState?: StewardOperationState,
+): StewardOperationRecord {
+  db.prepare(
+    `UPDATE steward_operations
+     SET owner_token = COALESCE(?, owner_token), lease_expires_at = ?, state = ?
+     WHERE operation_id = ?`,
+  ).run(ownerToken, leaseExpiresAt, nextState ?? operation.state, operation.operation_id);
+  return requireStewardOperation(db, operation.operation_id);
 }
 
 export function getStewardOperation(
@@ -611,6 +675,15 @@ function requireStewardOperation(db: DatabaseSync, operationId: string): Steward
  * `claimed` returns it with `granted: false`. Passing `operationId`
  * resumes that exact operation — the retry path after local execution
  * succeeded but completion bookkeeping failed.
+ *
+ * Leases: a `claimed`/`executed` row is owned by `ownerToken` until
+ * `lease_expires_at`. Resuming with the same owner (or no stored owner)
+ * renews; a different owner is refused while the lease is live and
+ * takes over once it expires — the restarted-worker path. Taking over
+ * an `executed` row returns it still `executed`, so the new owner
+ * skips `reset()`/`compact()` and only completes the bookkeeping.
+ * A fresh claim likewise adopts an expired in-flight row (same action)
+ * instead of deadlocking on it forever.
  */
 export function claimStewardOperation(
   db: DatabaseSync,
@@ -621,6 +694,8 @@ export function claimStewardOperation(
     throw new RangeError(`Invalid steward operation action: ${input.action}`);
   }
   const now = resolveNow(input.now);
+  const expires = leaseExpiry(input, now);
+  const ownerToken = input.ownerToken ?? null;
   return inTransaction(db, () => {
     const session = requireBotSession(db, botId);
     if (input.operationId) {
@@ -630,40 +705,62 @@ export function claimStewardOperation(
       }
       if (existing.state === "completed") return { operation: existing, granted: false };
       if (existing.state === "pending") {
-        db.prepare("UPDATE steward_operations SET state = 'claimed' WHERE operation_id = ?").run(
-          existing.operation_id,
-        );
-        return { operation: requireStewardOperation(db, existing.operation_id), granted: true };
+        return {
+          operation: acquireLease(db, existing, ownerToken, expires, "claimed"),
+          granted: true,
+        };
       }
-      return { operation: existing, granted: true };
+      const ownedByCaller =
+        existing.owner_token === null || ownerToken === null || existing.owner_token === ownerToken;
+      if (!ownedByCaller && !leaseExpired(existing, now)) {
+        return { operation: existing, granted: false };
+      }
+      // Same-owner resume/renew, or takeover of an expired lease.
+      return { operation: acquireLease(db, existing, ownerToken, expires), granted: true };
     }
     const inFlight = db
       .prepare(
         `SELECT * FROM steward_operations
-         WHERE bot_id = ? AND state IN ('pending', 'claimed')
+         WHERE bot_id = ? AND state IN ('pending', 'claimed', 'executed')
          ORDER BY created_at ASC, operation_id ASC LIMIT 1`,
       )
       .get(botId) as Record<string, unknown> | undefined;
     if (inFlight) {
       const operation = mapStewardOperation(inFlight);
-      const adoptable =
-        operation.state === "pending" && operation.action === input.action && input.initialState !== "pending";
-      if (adoptable) {
-        db.prepare("UPDATE steward_operations SET state = 'claimed' WHERE operation_id = ?").run(
-          operation.operation_id,
-        );
-        return { operation: requireStewardOperation(db, operation.operation_id), granted: true };
+      if (operation.state === "pending") {
+        const adoptable = operation.action === input.action && input.initialState !== "pending";
+        if (!adoptable) return { operation, granted: false };
+        return {
+          operation: acquireLease(db, operation, ownerToken, expires, "claimed"),
+          granted: true,
+        };
+      }
+      // claimed/executed: takeover only after lease expiry, same action.
+      if (operation.action === input.action && leaseExpired(operation, now)) {
+        return { operation: acquireLease(db, operation, ownerToken, expires), granted: true };
       }
       return { operation, granted: false };
     }
     const operationId = randomUUID();
     const state: StewardOperationState = input.initialState ?? "claimed";
     const reason = input.reason ?? null;
+    const leased = state === "claimed";
     db.prepare(
       `INSERT INTO steward_operations
-         (operation_id, bot_id, action, state, reason, expected_epoch, expected_part, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(operationId, botId, input.action, state, reason, session.epoch, session.part, now);
+         (operation_id, bot_id, action, state, reason, expected_epoch, expected_part, owner_token, lease_expires_at, executed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+    ).run(
+      operationId,
+      botId,
+      input.action,
+      state,
+      reason,
+      session.epoch,
+      session.part,
+      leased ? ownerToken : null,
+      leased ? expires : null,
+      now,
+    );
     if (input.action === "compact") {
       db.prepare("UPDATE bot_sessions SET pending_compaction = ?, updated_at = ? WHERE bot_id = ?").run(
         JSON.stringify({ operationId, reason }),
@@ -677,7 +774,65 @@ export function claimStewardOperation(
         botId,
       );
     }
-    return { operation: requireStewardOperation(db, operationId), granted: state === "claimed" };
+    return { operation: requireStewardOperation(db, operationId), granted: leased };
+  });
+}
+
+/**
+ * Persist that the owning worker has locally executed `reset()` /
+ * `compact()` for this operation. Called immediately after execution,
+ * before completion bookkeeping, so a worker restart resumes by only
+ * completing — never re-executing. Idempotent.
+ */
+export function markStewardOperationExecuted(
+  db: DatabaseSync,
+  operationId: string,
+  now?: number,
+): StewardOperationRecord {
+  const existing = requireStewardOperation(db, operationId);
+  if (existing.state === "completed" || existing.state === "executed") return existing;
+  const at = resolveNow(now);
+  db.prepare(
+    "UPDATE steward_operations SET state = 'executed', executed_at = COALESCE(executed_at, ?) WHERE operation_id = ?",
+  ).run(at, operationId);
+  return requireStewardOperation(db, operationId);
+}
+
+/**
+ * Release an in-flight operation whose local execution failed (e.g. a
+ * compaction task settled non-completed): the row is deleted and its
+ * pending-compaction intent cleared, so a later retry starts fresh.
+ * Completed operations are untouched; returns whether a row was released.
+ */
+export function releaseStewardOperation(
+  db: DatabaseSync,
+  operationId: string,
+  now?: number,
+): boolean {
+  const existing = getStewardOperation(db, operationId);
+  if (!existing || existing.state === "completed") return false;
+  const at = resolveNow(now);
+  return inTransaction(db, () => {
+    db.prepare("DELETE FROM steward_operations WHERE operation_id = ?").run(operationId);
+    const pending = db
+      .prepare("SELECT pending_compaction FROM bot_sessions WHERE bot_id = ?")
+      .get(existing.bot_id) as Record<string, unknown> | undefined;
+    const raw = pending ? asStringOrNull(pending.pending_compaction) : null;
+    if (raw !== null) {
+      let ownsPending = false;
+      try {
+        ownsPending = (JSON.parse(raw) as { operationId?: unknown }).operationId === operationId;
+      } catch {
+        ownsPending = false;
+      }
+      if (ownsPending) {
+        db.prepare("UPDATE bot_sessions SET pending_compaction = NULL, updated_at = ? WHERE bot_id = ?").run(
+          at,
+          existing.bot_id,
+        );
+      }
+    }
+    return true;
   });
 }
 

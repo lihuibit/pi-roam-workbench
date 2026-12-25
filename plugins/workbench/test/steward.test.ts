@@ -165,9 +165,11 @@ describe("steward compact flow (boundary -> beforeCompact -> conversation.compac
       assert.notEqual(snapshotAfter, snapshotBefore, "next beforeRequest must refresh epochSnapshot");
       assert.match(snapshotAfter, /Compaction checkpoint/);
 
-      assert.deepEqual(await compactionHook(worker).beforeCompact({ instructions: "自定义检查点：保持目标" }, apiFor(sessionId), {}), {
+      // beforeCompact supplies the checkpoint for *steward* compactions:
+      // the instructions the worker itself passed to conversation.compact.
+      assert.deepEqual(await compactionHook(worker).beforeCompact({ instructions }, apiFor(sessionId), {}), {
         kind: "summary",
-        summary: "自定义检查点：保持目标",
+        summary: instructions,
       });
     } finally {
       tmp.cleanup();
@@ -485,6 +487,39 @@ describe("server idle fallback sweep", () => {
       } finally {
         restarted.close();
       }
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("startIdleSweep requires an explicit idle-bot source (never defaults to all bound Bots)", async () => {
+    const tmp = createTempWorkbench({ contextUsage: async () => 10 });
+    try {
+      assert.throws(() => tmp.server.startIdleSweep(5), /explicit idle-bot source/);
+      // An explicit source argument satisfies the requirement.
+      tmp.server.startIdleSweep(5, async () => ({ idleBotIds: [] }));
+      tmp.server.stopIdleSweep();
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("timer sweep deduplicates onBotIdle notifications for the same pending operation", async () => {
+    const wakeCalls: string[] = [];
+    const tmp = createTempWorkbench({
+      contextUsage: async () => 10,
+      listIdleBots: async () => ["planner"],
+      onBotIdle: async (botId) => {
+        wakeCalls.push(botId);
+      },
+    });
+    try {
+      await setupBot(tmp, "planner");
+      tmp.server.requestBotRollover("planner", "manual");
+      tmp.server.startIdleSweep(5);
+      await sleep(60);
+      tmp.server.stopIdleSweep();
+      assert.deepEqual(wakeCalls, ["planner"], "repeated ticks must not spam onBotIdle for the same pending operation");
     } finally {
       tmp.cleanup();
     }

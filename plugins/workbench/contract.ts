@@ -151,6 +151,21 @@ export interface StewardOperationClaimInput {
   reason?: string | null | undefined;
   /** Resume token of an operation this caller already claimed and executed locally. */
   operationId?: string | null | undefined;
+  /** Lease owner (stable per worker instance); a restarted worker takes over after expiry. */
+  ownerToken?: string | null | undefined;
+  /** Lease duration in ms; defaults server-side. */
+  leaseMs?: number | null | undefined;
+}
+
+/** Persist that the worker locally executed reset()/compact() for an operation, before completion. */
+export interface MarkStewardOperationExecutedInput {
+  operationId: string;
+}
+
+/** Release a failed in-flight operation so a retry can claim afresh (no epoch/part change). */
+export interface ReleaseStewardOperationInput {
+  operationId: string;
+  reason?: string | null | undefined;
 }
 
 /** The outcome of a steward operation claim. */
@@ -186,6 +201,8 @@ export interface WorkbenchBridge {
   memoryTool(sessionId: string, tool: MemoryToolName, input: MemoryToolInput): Promise<MemoryToolResult>;
   evaluateSteward(sessionId: string, input: StewardInput): Promise<StewardDecision>;
   claimStewardOperation(sessionId: string, input: StewardOperationClaimInput): Promise<StewardOperationClaim>;
+  markStewardOperationExecuted(sessionId: string, input: MarkStewardOperationExecutedInput): Promise<BotSessionRecord>;
+  releaseStewardOperation(sessionId: string, input: ReleaseStewardOperationInput): Promise<BotSessionRecord>;
   completeCompaction(sessionId: string, input: CompleteCompactionInput): Promise<BotSessionRecord>;
   completeRollover(sessionId: string, input: CompleteRolloverInput): Promise<BotSessionRecord>;
 }

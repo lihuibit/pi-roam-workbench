@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { openMemory, type Memory } from "../../../packages/memory-core/src/index.ts";
 import type {
   Context,
+  ConversationKey,
   DurableConversation,
   FacetSelf,
   Harness,
@@ -12,6 +13,7 @@ import type {
   SessionAgent,
   SessionHost,
   SetCompactionInput,
+  SettledTask,
   TaskId,
   ToolRegistration,
 } from "../host.ts";
@@ -95,6 +97,9 @@ export function createFakeSessionHost(
       sessionAgent(sessionId: string): SessionAgent | undefined {
         return respond ? respond(sessionId) : agentFor(sessionId);
       },
+      primaryConversationKey(sessionId: string): ConversationKey {
+        return `primary-of-${sessionId}`;
+      },
     },
   };
 }
@@ -143,6 +148,8 @@ export class FakeHarness implements Harness {
   readonly conversationId: string;
   readonly conversationFake: FakeConversation;
   readonly waitForTaskCalls: Array<{ taskId: TaskId; context: Context }> = [];
+  /** Terminal status `waitForTask` settles with; tests flip to "failed"/"aborted" for MF5. */
+  settledStatus = "completed";
 
   constructor(conversation: FakeConversation) {
     this.conversationFake = conversation;
@@ -153,18 +160,28 @@ export class FakeHarness implements Harness {
     return id === this.conversationId ? this.conversationFake : undefined;
   }
 
-  async waitForTask(taskId: TaskId, context: Context): Promise<unknown> {
+  async root(): Promise<DurableConversation> {
+    return this.conversationFake;
+  }
+
+  async waitForTask(taskId: TaskId, context: Context): Promise<SettledTask> {
     this.waitForTaskCalls.push({ taskId, context });
-    return { taskId, status: "done" };
+    return { state: { status: this.settledStatus } };
   }
 }
 
-/** Captures facet contributions for wiring assertions. */
+/** A registry-token world for facet wiring: contributions are readable back via `registry(token).value`. */
 export class FakeFacetSelf implements FacetSelf {
   readonly contributions: Array<{ registry: unknown; value: unknown }> = [];
+  private readonly values = new Map<unknown, unknown>();
+
+  registry<T>(token: unknown): { value: T | undefined } {
+    return { value: this.values.get(token) as T | undefined };
+  }
 
   contribute(registry: unknown, value: unknown): void {
     this.contributions.push({ registry, value });
+    this.values.set(registry, value);
   }
 }
 

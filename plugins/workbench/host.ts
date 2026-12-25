@@ -7,7 +7,7 @@
 // `{ kind: "summary", summary } | { kind: "decline" }`, `onRunEnd` is a
 // non-blocking observer over `RunEnd`, and `conversation.compact(...)`
 // returns a `TaskId` settled via `harness.waitForTask(...)`. The small
-// registry slots at the bottom stand in for the chord `Registry`
+// registry tokens at the bottom stand in for the chord `Registry`
 // constants Pi Roam provides (`SessionHarness`, `HarnessPlugins`) so
 // headless tests drive the exact contract real wiring uses.
 
@@ -18,9 +18,17 @@ export interface FacetHost {
   serve(type: unknown, factory: (...args: never[]) => unknown): void;
 }
 
-/** What a facet's setup may contribute to registries (Pi Roam `FacetSelf`, structural subset). */
+/**
+ * What a facet's setup may do with registries (Pi Roam `FacetSelf`,
+ * structural subset): `registry(token)` reads the token's current
+ * composed value (`{ value }`, still `undefined` until contributed),
+ * `contribute(token, value)` publishes this facet's value under it.
+ * Real registry tokens are the host's own objects; the `unknown` token
+ * parameter accepts them (and the local structural tokens below) alike.
+ */
 export interface FacetSelf {
-  contribute(registry: unknown, value: unknown): void;
+  registry<T>(token: unknown): { readonly value: T | undefined };
+  contribute(token: unknown, value: unknown): void;
 }
 
 /** A facet: the setup Pi Roam runs once per host (server per Pi, worker per session, web per tab). */
@@ -81,6 +89,14 @@ export interface SessionHost {
    * disables automatic compaction on creation and on startup recovery.
    */
   sessionAgent?(sessionId: string): SessionAgent | undefined;
+  /**
+   * The session's primary (root) conversation key, for `setCompaction`.
+   * The sessions contract takes a `ConversationKey` — the primary
+   * conversation's key as Durable spells it (decimal text) — never the
+   * Pi Roam `sessionId`. Hosts resolve it here; when a host cannot,
+   * the server skips `setCompaction` rather than casting `sessionId`.
+   */
+  primaryConversationKey?(sessionId: string): ConversationKey | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -290,10 +306,26 @@ export interface DurableConversation {
   context?(context: Context): Promise<{ readonly messages: readonly Message[] } | undefined>;
 }
 
+/**
+ * A settled task receipt (pi-durable `SettledTask`, structural subset):
+ * `state.status` is terminal — `"completed"` when the task ran its
+ * outcome, otherwise `"failed"` / `"aborted"` / `"faulted"` / …. (The
+ * graph-view spelling `{ status: "terminal", outcome: { status } }` is
+ * also accepted by `compactionSettledCompleted` in the worker.)
+ */
+export interface SettledTask {
+  readonly state: {
+    readonly status: string;
+    readonly outcome?: { readonly status?: string | undefined } | undefined;
+  };
+}
+
 /** Durable's harness, structural subset (pi-roam `OpenHarness.durable`). */
 export interface Harness {
   conversation(id: ConversationId, context: Context): Promise<DurableConversation | undefined>;
-  waitForTask(taskId: TaskId, context: Context): Promise<unknown>;
+  /** The reserved root (primary) conversation, created when absent (pi-durable `Harness.root`). */
+  root?(context: Context): Promise<DurableConversation | undefined>;
+  waitForTask(taskId: TaskId, context: Context): Promise<SettledTask>;
 }
 
 /** The session's open harness (pi-roam `OpenHarness`, structural subset). */
@@ -320,32 +352,35 @@ export interface RunEndMetrics {
 }
 
 // ---------------------------------------------------------------------------
-// Registry slots: structural stand-ins for the chord `Registry` constants
-// Pi Roam provides to facets (`SessionHarness`, `HarnessPlugins`) and for
-// this plugin's own server bridge. Real wiring substitutes the host's
-// registries; headless tests write/read the same slots.
+// Registry tokens: structural stand-ins for the chord `Registry`
+// constants Pi Roam provides to facets (`SessionHarness`,
+// `HarnessPlugins` from `@earendil-works/pi-roam/v1/worker/harness`)
+// and for this plugin's own server bridge. In production the worker
+// facet dynamically imports the real tokens from the optional
+// `@earendil-works/pi-roam` peer; these local tokens are the fallback
+// when the peer is absent (headless Node), and tests inject them
+// through a fake `FacetSelf` keyed by token identity.
 // ---------------------------------------------------------------------------
 
-export interface RegistrySlot<T> {
-  read(): T | undefined;
-  write(value: T): void;
+/** A chord registry token (structural subset): identity is the object itself. */
+export interface RegistryToken<T> {
+  readonly name: string;
+  /** Phantom carrier so `RegistryToken<OpenHarness>` reads as such against `FacetSelf.registry`. */
+  readonly phantom?: T | undefined;
 }
 
-export function createRegistrySlot<T>(): RegistrySlot<T> {
-  let value: T | undefined;
-  return {
-    read: () => value,
-    write: (next: T) => {
-      value = next;
-    },
-  };
+export function createRegistryToken<T>(name: string): RegistryToken<T> {
+  return Object.freeze({ name });
 }
 
 /** The open harness registry (real: pi-roam harness contract's `SessionHarness`). */
-export const SessionHarness = createRegistrySlot<OpenHarness>();
+export const SessionHarness = createRegistryToken<OpenHarness>("pi.harness.session");
 
 /** Extensions installed in every conversation of the session (real: harness contract's `HarnessPlugins`). */
-export const HarnessPlugins = createRegistrySlot<readonly Extension[]>();
+export const HarnessPlugins = createRegistryToken<readonly Extension[]>("pi.harness.plugins");
 
-/** This plugin's worker↔server bridge, served by the server facet. */
-export const serverBridge = createRegistrySlot<WorkbenchBridge>();
+/** The worker's process values registry (real: pi-roam `WorkerRuntime`, whose `value.session` is the session id). */
+export const WorkerRuntime = createRegistryToken<{ readonly session: string }>("pi.worker.runtime");
+
+/** This plugin's worker↔server bridge registry, contributed by the server facet (`WorkbenchBridge`). */
+export const WorkbenchBridgeRegistry = createRegistryToken<WorkbenchBridge>("lihui.workbench.bridge");

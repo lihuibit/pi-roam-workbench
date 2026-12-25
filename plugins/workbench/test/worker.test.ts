@@ -6,14 +6,15 @@ import { MEMORY_TOOL_NAMES } from "../contract.ts";
 import {
   HarnessPlugins,
   SessionHarness,
-  serverBridge,
+  WorkerRuntime,
   type CompactionHooks,
   type GenerationHooks,
   type HookApi,
   type Message,
   type RunEndApi,
 } from "../host.ts";
-import { BotWorker } from "../worker.ts";
+import { createServerFacet } from "../server.ts";
+import { BotWorker, setupWorkerFacet } from "../worker.ts";
 import workerFacet from "../worker.ts";
 import {
   FakeConversation,
@@ -21,6 +22,7 @@ import {
   FakeHarness,
   callTool,
   createTempWorkbench,
+  extensionTool,
   openSeedMemory,
   writeBotFile,
   type TempWorkbench,
@@ -153,6 +155,8 @@ describe("beforeRequest memory injection", () => {
           memoryTool: () => Promise.reject(new Error("unused")),
           evaluateSteward: () => Promise.reject(new Error("unused")),
           claimStewardOperation: () => Promise.reject(new Error("unused")),
+          markStewardOperationExecuted: () => Promise.reject(new Error("unused")),
+          releaseStewardOperation: () => Promise.reject(new Error("unused")),
           completeCompaction: () => Promise.reject(new Error("unused")),
           completeRollover: () => Promise.reject(new Error("unused")),
         },
@@ -389,21 +393,25 @@ describe("memory tool registration and scoping", () => {
 });
 
 describe("worker facet wiring", () => {
-  it("contributes the durable extension via HarnessPlugins when registries are populated", async () => {
+  it("contributes the durable extension through real-shaped registry reads and the server facet bridge, end-to-end", async () => {
     const tmp = createTempWorkbench();
     try {
       const { sessionId, conversation, harness } = await setupPlanner(tmp);
-      SessionHarness.write({ durable: harness });
-      serverBridge.write(tmp.server);
       const self = new FakeFacetSelf();
-      workerFacet.setup({ serve: () => {} }, self);
+      // The harness plugin contributes the open harness; the worker
+      // runtime carries this session's id; the server facet serves the
+      // workbench bridge — all through `self.registry(token).value`.
+      self.contribute(SessionHarness, { durable: harness });
+      self.contribute(WorkerRuntime, { session: sessionId });
+      createServerFacet(() => tmp.server).setup({ serve: () => {} }, self);
 
-      assert.equal(self.contributions.length, 1);
-      const contribution = self.contributions[0];
-      assert.equal(contribution?.registry, HarnessPlugins);
-      const extensions = contribution?.value as Array<{
+      await setupWorkerFacet(self);
+
+      const contribution = self.contributions.find((entry) => entry.registry === HarnessPlugins);
+      assert.ok(contribution, "worker facet must contribute to HarnessPlugins");
+      const extensions = contribution.value as Array<{
         name: string;
-        hooks?: Array<{ task: string }>;
+        hooks?: Array<{ task: string; handlers: GenerationHooks & CompactionHooks }>;
         tools?: Array<{ name: string }>;
       }>;
       assert.equal(extensions.length, 1);
@@ -416,12 +424,119 @@ describe("worker facet wiring", () => {
         [...MEMORY_TOOL_NAMES],
       );
 
-      const request = await requestWith(
-        new BotWorker({ sessionId, bridge: tmp.server, harness }),
-        conversation,
-        sessionId,
-      );
-      assert.match(joined(request), /<memory-snapshot/);
+      // End-to-end: the contributed extension's beforeRequest resolves Bot
+      // ownership through the server-facet bridge and injects memory.
+      const gen = extensions[0]?.hooks?.[0]?.handlers;
+      assert.ok(gen);
+      const result = await gen.beforeRequest({ messages: conversation.active }, apiFor(sessionId), {});
+      assert.ok(result);
+      assert.match(joined([...result.messages]), /<memory-snapshot/);
+      void workerFacet;
+    } finally {
+      tmp.cleanup();
+    }
+  });
+});
+
+describe("conversationId vs sessionId (QA MF2) and beforeCompact scoping (QA MF6)", () => {
+  async function setupMixedIds(tmp: TempWorkbench) {
+    tmp.server.store.registerBot({
+      botId: "planner",
+      name: "Planner",
+      workspaceId: "ws-a",
+      sessionId: "sess_abc123",
+    });
+    const bot = await tmp.server.ensureBotSession("planner");
+    assert.equal(bot.sessionId, "sess_abc123");
+    writeBotFile(tmp.dataDir, "planner", "conventions.md", "- 方案没经我确认之前，不要派 Agent 去改代码。\n");
+    const seed = openSeedMemory(tmp.dataDir, "planner", "ws-a");
+    const event = seed.append({ actor: "user", kind: "message", content: "先看方案对比：端口镜像验收口径" });
+    seed.rewriteCognition(`# 认知\n\n- 用户倾向先看方案对比 [#e${event.id}]\n`);
+    seed.close();
+    // Durable conversation id "2" (decimal) — NOT the Pi Roam sessionId.
+    const conversation = new FakeConversation("2", [SYSTEM, USER]);
+    const harness = new FakeHarness(conversation);
+    const worker = new BotWorker({
+      sessionId: "sess_abc123",
+      bridge: tmp.server,
+      harness,
+      getContextTokens: () => 10,
+    });
+    return { conversation, harness, worker };
+  }
+
+  it("hooks and tools resolve the Bot by bound sessionId while api.conversationId is \"2\"", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { conversation, worker } = await setupMixedIds(tmp);
+      const api2: HookApi & RunEndApi = { conversationId: "2", now: () => 0 };
+      const { gen, comp } = handlersOf(worker);
+
+      const request = await gen.beforeRequest({ messages: conversation.active }, api2, {});
+      assert.ok(request, "primary conversation \"2\" must inject for bot sess_abc123");
+      assert.match(joined([...request.messages]), /<memory-snapshot/);
+
+      const toolResult = await extensionTool(worker, "memory_search").execute({ query: "方案对比" }, api2, {});
+      assert.equal(toolResult.isError, undefined);
+      assert.ok(Array.isArray(toolResult.structuredOutput));
+
+      const compactResult = await comp.beforeCompact({}, api2, {});
+      assert.equal(compactResult?.kind, "summary");
+
+      tmp.server.requestBotRollover("planner", "manual");
+      gen.onRunEnd({ kind: "answered", taskId: "run-mixed-1" }, api2, {});
+      await worker.whenIdle();
+      assert.equal(conversation.resetCalls.length, 1, "onRunEnd on primary conversation executes pending rollover");
+      assert.equal((await tmp.server.botSession("sess_abc123")).part, 2);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("ignores hooks and tools from non-primary conversations", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { conversation, worker } = await setupMixedIds(tmp);
+      const aux: HookApi & RunEndApi = { conversationId: "7", now: () => 0 };
+      const { gen, comp } = handlersOf(worker);
+
+      assert.equal(await gen.beforeRequest({ messages: conversation.active }, aux, {}), undefined);
+
+      const toolResult = await extensionTool(worker, "memory_search").execute({ query: "方案对比" }, aux, {});
+      assert.equal(toolResult.isError, true, "tools must refuse non-primary conversations");
+
+      assert.equal(await comp.beforeCompact({}, aux, {}), undefined);
+
+      tmp.server.requestBotRollover("planner", "manual");
+      gen.onRunEnd({ kind: "answered", taskId: "run-aux-1" }, aux, {});
+      await worker.whenIdle();
+      assert.equal(conversation.resetCalls.length, 0, "onRunEnd from an auxiliary conversation must not act");
+      assert.equal((await tmp.server.botSession("sess_abc123")).pending_rollover, "manual");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("beforeCompact returns undefined for non-Bot sessions and manual /compact with custom instructions", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      const { worker } = await setupMixedIds(tmp);
+      const api2: HookApi & RunEndApi = { conversationId: "2", now: () => 0 };
+      const { comp } = handlersOf(worker);
+
+      // Manual /compact with caller-supplied custom instructions: not the
+      // steward's compaction, so Durable's default summary must win.
+      assert.equal(await comp.beforeCompact({ instructions: "请按我的大纲总结" }, api2, {}), undefined);
+
+      // A session that is not a registered Bot at all.
+      const stranger = new BotWorker({
+        sessionId: "sess_unknown",
+        bridge: tmp.server,
+        harness: new FakeHarness(new FakeConversation("2", [SYSTEM, USER])),
+      });
+      const strangerComp = handlersOf(stranger).comp;
+      assert.equal(await strangerComp.beforeCompact({}, api2, {}), undefined);
+      assert.equal(await strangerComp.beforeCompact({ instructions: "请按我的大纲总结" }, api2, {}), undefined);
     } finally {
       tmp.cleanup();
     }

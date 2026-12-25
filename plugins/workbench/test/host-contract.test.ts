@@ -13,7 +13,7 @@ import {
   type SetCompactionInput,
   type ToolRegistration,
 } from "../host.ts";
-import { BotWorker, runEndAllowsStewardEvaluation } from "../worker.ts";
+import { BotWorker, compactionSettledCompleted, runEndAllowsStewardEvaluation } from "../worker.ts";
 import { FakeConversation, FakeHarness } from "./helpers.ts";
 
 /**
@@ -45,6 +45,8 @@ function stubBridge(): WorkbenchBridge {
     memoryTool: reject,
     evaluateSteward: reject,
     claimStewardOperation: reject,
+    markStewardOperationExecuted: reject,
+    releaseStewardOperation: reject,
     completeCompaction: reject,
     completeRollover: reject,
   };
@@ -139,6 +141,23 @@ describe("pi-durable contract alignment", () => {
 
     // onRunEnd is a non-blocking observer: returns void synchronously.
     assert.equal(gen.onRunEnd({ kind: "answered", taskId: "t-1" }, API, {}), undefined);
+  });
+
+  it("compaction completion requires a completed settled task (never failed/aborted)", () => {
+    assert.equal(compactionSettledCompleted({ state: { status: "completed" } }), true);
+    assert.equal(compactionSettledCompleted({ state: { status: "failed" } }), false);
+    assert.equal(compactionSettledCompleted({ state: { status: "aborted" } }), false);
+    assert.equal(compactionSettledCompleted({ state: { status: "faulted" } }), false);
+    assert.equal(compactionSettledCompleted(undefined), false);
+    assert.equal(
+      compactionSettledCompleted({ state: { status: "terminal", outcome: { status: "completed" } } }),
+      true,
+      "graph-view spelling with a completed outcome also counts",
+    );
+    assert.equal(
+      compactionSettledCompleted({ state: { status: "terminal", outcome: { status: "failed" } } }),
+      false,
+    );
   });
 
   it("RunEnd status policy: only clean answered ends allow steward evaluation", () => {
