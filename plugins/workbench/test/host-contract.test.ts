@@ -926,6 +926,10 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
               },
             };
           }
+          if (name === "pi.things.one") {
+            // The seeded ThisDevice thing: the local machine id.
+            return { thing: { value: "this-device-mf1" } };
+          }
           throw new Error(`unexpected root contract ${String(name)}`);
         },
       };
@@ -1063,6 +1067,11 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
           provider: "acme",
           model: "dev-1",
           thinking: "medium",
+        });
+        // MF-A: the workspace folder is bound on the local machine — never location: null.
+        assert.deepEqual((madeArgs[0]?.input as { location?: unknown })?.location, {
+          kind: "folder",
+          location: { machine: "this-device-mf1", folder: projectDir },
         });
         assert.deepEqual(madeArgs[0]?.by, { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" });
         const execControl = controlFor(delegated.execSession ?? "");

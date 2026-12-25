@@ -8,7 +8,10 @@
 //   `makeWorkspace(things, SessionWorkspace, { workspace, name,
 //   input: { model, location, shared }, by }, ctx)`, made right below
 //   the Pi workspace (`things.pi`), by this plugin; a session's
-//   workspace id IS its session id.
+//   workspace id IS its session id. A requested workspace folder is
+//   bound as a folder `LocationChoice` on the local machine (resolved
+//   via the seeded `ThisDevice` thing through `OneThing`, placed via
+//   the peer `placedLocation`) — never `location: null` (scratch).
 // - `SessionControl` is reached the way server recipes do:
 //   `runtime.host.root(async (root) => (await
 //   root.get(SessionControl, { session })).send(input, root), ctx)`
@@ -39,6 +42,12 @@ export interface PiRoamServerPeerModules {
   ServerRuntime: unknown;
   Things: unknown;
   makeWorkspace?: unknown;
+  OneThing?: unknown;
+}
+
+/** The peer `/v1/environments` surface this adapter uses (null when absent). */
+export interface PiRoamEnvironmentsPeerModules {
+  ThisDevice?: unknown;
 }
 
 /** The peer `/v1/sessions` surface this adapter uses (null when the peer is absent). */
@@ -74,6 +83,19 @@ export const piRoamSessionsPeer: PiRoamSessionsPeerModules | null = (await loadP
   ["SessionControl", "SessionWorkspace"],
 )) as PiRoamSessionsPeerModules | null;
 
+/** `@earendil-works/pi-roam/v1/environments` when installed; `null` headlessly. */
+export const piRoamEnvironmentsPeer: PiRoamEnvironmentsPeerModules | null = (await loadPeerModule(
+  "@earendil-works/pi-roam/v1/environments",
+  [],
+)) as PiRoamEnvironmentsPeerModules | null;
+
+/** The peer `placedLocation` helper (`/v1/server/environments`), when present. */
+const piRoamPlacedLocation: unknown = (
+  (await loadPeerModule("@earendil-works/pi-roam/v1/server/environments", ["placedLocation"])) as {
+    placedLocation?: unknown;
+  } | null
+)?.placedLocation;
+
 /**
  * The `ServerRuntime` registry token (`pi.server-runtime` v1): the
  * real peer token when present, else the shared-by-name structural
@@ -101,8 +123,23 @@ export interface PiRoamSessionHostDeps {
     | undefined;
   /** Pi workspace id; otherwise resolved once via `things.pi({}, ctx)`. */
   piWorkspaceId?: string | undefined;
-  /** Machine id for folder locations; absent → session-default locations (`null`). */
+  /**
+   * Machine id for folder locations, when explicitly configured.
+   * Absent → resolved from the runtime (the seeded `ThisDevice` thing
+   * via `OneThing`, the canonical server-side resolution); a folder
+   * location with no resolvable machine fails loudly instead of
+   * silently degrading to a scratch `location: null`.
+   */
   machineId?: string | undefined;
+  /** Local-machine resolution override (after `machineId`, before `OneThing`). */
+  resolveMachineIdFn?: (() => Promise<string | undefined>) | undefined;
+  /** Placed-folder helper override; defaults to the peer `placedLocation`. */
+  placedLocationFn?:
+    | ((parent: string, location: { machine: string; folder: string }, ctx: unknown) => Promise<{ machine: string; folder: string }>)
+    | undefined;
+  oneThingContract?: unknown;
+  /** Kind name for the local machine thing; defaults to the peer `ThisDevice` name. */
+  thisDeviceKindName?: string | undefined;
   /** Maker source (`by`); defaults to this plugin as trusted server code. */
   by?: unknown;
   /** Chord context supplier; defaults to the bridge background-context resolution. */
@@ -227,20 +264,89 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
 
   const agentThingIds = new Map<string, string>();
 
+  const oneThingContract = deps.oneThingContract ?? piRoamServerPeer?.OneThing;
+  const thisDeviceKindName =
+    deps.thisDeviceKindName ??
+    contractName(piRoamEnvironmentsPeer?.ThisDevice) ??
+    "pi.environments.this-device";
+  let cachedMachineId: string | undefined = deps.machineId;
+  /**
+   * The local machine id, resolved the canonical server-side way: the
+   * one seeded `ThisDevice` thing (`OneThing { kind: ThisDevice.name }`,
+   * `""` when absent), reached through the server runtime root. An
+   * explicit `machineId` dep or `resolveMachineIdFn` wins first.
+   */
+  const resolveLocalMachineId = async (): Promise<string | undefined> => {
+    if (cachedMachineId !== undefined) return cachedMachineId;
+    let resolved: string | undefined;
+    if (deps.resolveMachineIdFn) {
+      resolved = await deps.resolveMachineIdFn();
+    }
+    if (resolved === undefined && oneThingContract !== undefined) {
+      try {
+        resolved = await rootFn(async (root) => {
+          const ref = await root.get(oneThingContract, { kind: thisDeviceKindName });
+          const thing = ref?.thing;
+          if (typeof thing?.value === "string") return thing.value.length > 0 ? thing.value : undefined;
+          if (typeof thing?.watch === "function") {
+            const watched = await thing.watch(root);
+            try {
+              const value: unknown = watched?.value;
+              return typeof value === "string" && value.length > 0 ? value : undefined;
+            } finally {
+              watched?.stop?.();
+            }
+          }
+          return undefined;
+        });
+      } catch {
+        resolved = undefined;
+      }
+    }
+    if (resolved !== undefined) cachedMachineId = resolved;
+    return resolved;
+  };
+
+  const placedLocationFn =
+    deps.placedLocationFn ??
+    (typeof piRoamPlacedLocation === "function"
+      ? (piRoamPlacedLocation as NonNullable<PiRoamSessionHostDeps["placedLocationFn"]>)
+      : undefined);
+
   return {
     async makeWorkspace(input) {
       const things = resolveThings();
       const pi = await piWorkspace();
+      // Location semantics (docs/sessions.md): an OMITTED field inherits
+      // the nearest session defaults; an explicit `null` means a blank
+      // scratch folder on This device — never acceptable when a target
+      // workspace directory was requested. Bind the folder instead.
+      const sessionInput: Record<string, unknown> = {
+        model: (deps.modelChoice ?? piRoamModelChoice)(input.model),
+        shared: false,
+      };
+      if (typeof input.location === "string" && input.location.length > 0) {
+        const machine = await resolveLocalMachineId();
+        if (machine === undefined) {
+          throw new Error(
+            `Cannot bind session "${input.name}" to workspace folder ${input.location}: ` +
+              "no local machine id resolvable (ThisDevice via OneThing) and no machineId configured",
+          );
+        }
+        let placed = { machine, folder: input.location };
+        if (placedLocationFn) {
+          try {
+            placed = (await placedLocationFn(pi, placed, ctx())) ?? placed;
+          } catch {
+            // Unplaced folder: the make commit still binds the raw folder.
+          }
+        }
+        sessionInput.location = { kind: "folder", location: placed };
+      }
       const args: Record<string, unknown> = {
         workspace: pi,
         name: input.name,
-        input: {
-          model: (deps.modelChoice ?? piRoamModelChoice)(input.model),
-          location: deps.machineId
-            ? { kind: "folder", location: { machine: deps.machineId, folder: input.location } }
-            : null,
-          shared: false,
-        },
+        input: sessionInput,
         by: deps.by ?? { kind: "plugin", plugin: workbenchPlugin.name, name: "Workbench" },
       };
       let made: { workspace: string };

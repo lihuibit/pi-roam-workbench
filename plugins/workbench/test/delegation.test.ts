@@ -338,7 +338,8 @@ describe("bot-to-agent delegation (PR-5)", () => {
   });
 
   it("failed vs stopped vs idle-no-answer are distinguished, exec session preserved, each delivered once", async () => {
-    const tmp = createTempWorkbench();
+    // Grace 0: the idle-no-answer row fails immediately (legacy classification).
+    const tmp = createTempWorkbench({ delegationStartupGraceMs: 0 });
     try {
       const { botSession } = await setupBot(tmp);
       const failedView = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "will fail" });
@@ -819,6 +820,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
       sessionWorkspaceKind: { name: "pi.sessions.session" },
       workspaceContract: { name: "pi.things.workspace" },
       context: () => ({}),
+      machineId: "machine-1",
     });
 
     const made = await host.makeWorkspace({
@@ -834,7 +836,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
       name: "workbench-exec-exec-1",
       input: {
         model: { provider: "acme", model: "dev-1", thinking: "medium" },
-        location: null,
+        location: { kind: "folder", location: { machine: "machine-1", folder: "/proj" } },
         shared: false,
       },
       by: { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" },
@@ -860,5 +862,90 @@ describe("bot-to-agent delegation (PR-5)", () => {
       host.primaryConversationKey?.("made-1"),
       typeof piRoamSessionsPeer?.ROOT_MAIN === "string" ? piRoamSessionsPeer.ROOT_MAIN : undefined,
     );
+
+    // No machine resolvable (the fake root has no OneThing/ThisDevice):
+    // folder binding fails loudly instead of silently passing location: null.
+    const unbound = createPiRoamSessionHost({
+      things: things as never,
+      runtime: { host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(root) } },
+      sessionControlContract: { name: "pi.sessions.control" },
+      sessionWorkspaceKind: { name: "pi.sessions.session" },
+      workspaceContract: { name: "pi.things.workspace" },
+      context: () => ({}),
+    });
+    await assert.rejects(
+      () => unbound.makeWorkspace({ name: "unbound", model: null, location: "/proj", shared: false }),
+      /no local machine id resolvable/,
+    );
+    assert.equal(madeArgs.length, 1, "the unbound make never reached makeWorkspace");
+  });
+
+  it("MF-B1: idle sweeps inside startup grace stay running; a later answer completes + delivers once", async () => {
+    const tmp = createTempWorkbench({ delegationStartupGraceMs: 60_000 });
+    try {
+      const { botSession } = await setupBot(tmp);
+      const view = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "slow starter" });
+      const execControl = tmp.fakeHost.controlFor(view.execSession ?? "");
+      execControl.setAnswerResult({ state: "idle", answers: [] });
+
+      for (let sweep = 0; sweep < 3; sweep += 1) {
+        await tmp.server.reconcileDelegations();
+        const current = (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation;
+        assert.equal(current?.status, "running", `sweep ${sweep + 1}: unstarted idle session must not fail yet`);
+        assert.equal(current?.delivered, false);
+      }
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${view.execId}`).length, 0);
+
+      execControl.setAnswerText("started late, finished clean");
+      await tmp.server.reconcileDelegations();
+      const done = (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation;
+      assert.equal(done?.status, "done");
+      assert.equal(done?.delivered, true);
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${view.execId}`).length, 1);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("MF-B2: observed working then idle-no-answer fails immediately (no grace wait)", async () => {
+    const tmp = createTempWorkbench({ delegationStartupGraceMs: 60_000 });
+    try {
+      const { botSession } = await setupBot(tmp);
+      const view = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "dies mid-run" });
+      const execControl = tmp.fakeHost.controlFor(view.execSession ?? "");
+
+      // Fake default answer state is `working`: the sweep observes it.
+      await tmp.server.reconcileDelegations();
+      assert.equal((await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation?.status, "running");
+
+      execControl.setAnswerResult({ state: "idle", answers: [] });
+      await tmp.server.reconcileDelegations();
+      const failed = (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation;
+      assert.equal(failed?.status, "failed", "seen-working + idle-no-answer fails at once, grace notwithstanding");
+      assert.equal(failed?.delivered, true);
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${view.execId}`).length, 1);
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("MF-B3: idle-no-answer past delegationStartupGraceMs fails as never-started", async () => {
+    const tmp = createTempWorkbench({ delegationStartupGraceMs: 30 });
+    try {
+      const { botSession } = await setupBot(tmp);
+      const view = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "never starts" });
+      const execControl = tmp.fakeHost.controlFor(view.execSession ?? "");
+      execControl.setAnswerResult({ state: "idle", answers: [] });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await tmp.server.reconcileDelegations();
+      const failed = (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation;
+      assert.equal(failed?.status, "failed", "startup grace elapsed with no working observation and no answer");
+      assert.match(failed?.summary ?? "", /never started|idle without/);
+      assert.equal(failed?.delivered, true);
+      assert.equal(tmp.fakeHost.controlFor(botSession).inputsWithRequestId(`result:${view.execId}`).length, 1);
+    } finally {
+      tmp.cleanup();
+    }
   });
 });

@@ -105,6 +105,16 @@ export type BotContextUsageSource = (
  */
 export const DEFAULT_DELEGATION_RECONCILE_INTERVAL_MS = 1_000;
 
+/**
+ * Startup grace for a dispatched execution session: an `idle` session
+ * with no matching answer is NOT failed until the session has either
+ * been observed `working` (then idle-without-answer is a real empty
+ * end) or this window has elapsed since dispatch (a session that
+ * never started). Without it, a 1s reconciler would fail a session
+ * that simply has not begun processing yet.
+ */
+export const DEFAULT_DELEGATION_STARTUP_GRACE_MS = 30_000;
+
 export interface WorkbenchServerOptions {
   /** Defaults to `~/.config/pi/workbench/` (see `WorkbenchStore`). */
   dataDir?: string;
@@ -118,6 +128,13 @@ export interface WorkbenchServerOptions {
    * `0` explicitly disables it.
    */
   delegationReconcileIntervalMs?: number;
+  /**
+   * How long a just-dispatched execution session may stay `idle` with
+   * no answer before it is failed as never-started (see
+   * `DEFAULT_DELEGATION_STARTUP_GRACE_MS`). `0` restores immediate
+   * idle classification (deterministic tests).
+   */
+  delegationStartupGraceMs?: number;
   /** Optional lightweight steward model, consulted only in the gray zone. */
   stewardModelCallback?: StewardModelCallback;
   /** Real context-usage source for the idle sweep; absent results skip evaluation. */
@@ -216,6 +233,20 @@ export function delegationAnswerMatches(
   return hasTimestamp;
 }
 
+/** Whether a `SessionControl.answer` result shows a run still in progress. */
+function delegationAnswerIsWorking(answer: SessionControlAnswerResult): boolean {
+  const state = String(answer?.state ?? "").toLowerCase();
+  const run = String(answer?.run ?? "").toLowerCase();
+  return (
+    state === "working" ||
+    state === "busy" ||
+    state === "running" ||
+    run === "working" ||
+    run === "busy" ||
+    run === "running"
+  );
+}
+
 /** The newest answer belonging to the delegation's brief, if any (answers are oldest-first). */
 export function matchingDelegationAnswer(
   answers: readonly SessionControlAnswerRecord[],
@@ -254,6 +285,11 @@ export class WorkbenchServer implements WorkbenchBridge {
   private delegationTimer: ReturnType<typeof setInterval> | null = null;
   /** In-flight dispatch per delegation; concurrent delegate/sweep calls for one `exec_id` coalesce onto it. */
   private readonly dispatchInFlight = new Map<string, Promise<string | null>>();
+  /** Delegations whose execution session a sweep has observed in `working` state. */
+  private readonly delegationObservedWorking = new Set<string>();
+  /** Dispatch time (epoch ms) per delegation this process dispatched; restart fallback is the row's `created_at`. */
+  private readonly delegationDispatchedAt = new Map<string, number>();
+  private readonly delegationStartupGraceMs: number;
   /** In-flight reconciliation sweep; concurrent callers coalesce onto it (serialized sweeps). */
   private reconcileInFlight: Promise<ReconcileDelegationsResult> | null = null;
   /** Last dispatch/delivery failure per delegation (pending rows awaiting recovery). */
@@ -266,6 +302,11 @@ export class WorkbenchServer implements WorkbenchBridge {
     this.contextUsage = options.contextUsage;
     this.listIdleBots = options.listIdleBots;
     this.onBotIdle = options.onBotIdle;
+    const startupGraceMs = options.delegationStartupGraceMs ?? DEFAULT_DELEGATION_STARTUP_GRACE_MS;
+    if (!Number.isFinite(startupGraceMs) || startupGraceMs < 0) {
+      throw new RangeError(`Invalid delegation startup grace: ${options.delegationStartupGraceMs}`);
+    }
+    this.delegationStartupGraceMs = startupGraceMs;
     // Startup recovery: re-disable automatic compaction for every Bot
     // that already has a bound session, so the setting survives restarts,
     // and run delegation crash recovery (creating/running/undelivered
@@ -285,6 +326,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   close(): void {
     this.stopIdleSweep();
     this.stopDelegationReconciler();
+    this.delegationObservedWorking.clear();
+    this.delegationDispatchedAt.clear();
     for (const memory of this.memories.values()) {
       try {
         memory.close();
@@ -801,6 +844,7 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (cancelled.status !== "cancelled") {
       return this.delegationView(memory, cancelled);
     }
+    this.forgetDelegationTracking(execId);
     let error: string | null = null;
     if (cancelled.exec_session !== null) {
       try {
@@ -904,13 +948,19 @@ export class WorkbenchServer implements WorkbenchBridge {
       error,
     });
     try {
-      if (current.status === "cancelled") return outcome("unchanged", null);
+      if (current.status === "cancelled") {
+          this.forgetDelegationTracking(current.exec_id);
+          return outcome("unchanged", null);
+        }
 
       let dispatchedThisSweep = false;
       if (current.status === "creating" || (current.status === "running" && current.exec_session === null)) {
         const dispatchError = await this.dispatchDelegation(memory, current);
         current = memory.getDelegation(current.exec_id) ?? current;
-        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (current.status === "cancelled") {
+          this.forgetDelegationTracking(current.exec_id);
+          return outcome("unchanged", null);
+        }
         if (dispatchError !== null) return outcome("unchanged", dispatchError);
         if (current.status === "creating") return outcome("unchanged", "dispatch did not reach running");
         dispatchedThisSweep = true;
@@ -941,12 +991,29 @@ export class WorkbenchServer implements WorkbenchBridge {
           return outcome("unchanged", message);
         }
         current = memory.getDelegation(current.exec_id) ?? current;
-        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (current.status === "cancelled") {
+          this.forgetDelegationTracking(current.exec_id);
+          return outcome("unchanged", null);
+        }
         if (current.status !== "running") {
           // Raced terminal transition: fall through to delivery below.
+          this.forgetDelegationTracking(current.exec_id);
         } else {
-          const verdict = this.classifyAnswer(answer, current);
-          if (verdict === null) return outcome("unchanged", null); // still working/busy
+          if (delegationAnswerIsWorking(answer)) {
+            this.delegationObservedWorking.add(current.exec_id);
+            return outcome("unchanged", null);
+          }
+          // Idle with no matching answer fails only when the session was
+          // seen working (a real empty end) or the startup grace since
+          // dispatch has elapsed (never started); a merely unstarted
+          // session inside its grace stays `running` for the next sweep.
+          const idleNoAnswer = this.delegationObservedWorking.has(current.exec_id)
+            ? "failed"
+            : Date.now() - this.dispatchedAtFor(current) >= this.delegationStartupGraceMs
+              ? "startup-timeout"
+              : "wait";
+          const verdict = this.classifyAnswer(answer, current, idleNoAnswer);
+          if (verdict === null) return outcome("unchanged", null);
           const finished = memory.finishDelegation(current.exec_id, {
             status: verdict.status,
             content: verdict.content,
@@ -954,7 +1021,11 @@ export class WorkbenchServer implements WorkbenchBridge {
             summary: conciseDelegationSummary(verdict.content),
           });
           current = finished.delegation;
-          if (current.status === "cancelled") return outcome("unchanged", null);
+          if (current.status === "cancelled") {
+            this.forgetDelegationTracking(current.exec_id);
+            return outcome("unchanged", null);
+          }
+          this.forgetDelegationTracking(current.exec_id);
           if (finished.applied) this.delegationErrors.delete(current.exec_id);
           // Fall through to exactly-once delivery of the terminal summary.
         }
@@ -966,7 +1037,10 @@ export class WorkbenchServer implements WorkbenchBridge {
       ) {
         const deliveryError = await this.deliverDelegationSummary(memory, current);
         current = memory.getDelegation(current.exec_id) ?? current;
-        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (current.status === "cancelled") {
+          this.forgetDelegationTracking(current.exec_id);
+          return outcome("unchanged", null);
+        }
         if (deliveryError !== null) return outcome("unchanged", deliveryError);
         return outcome("delivered", null);
       }
@@ -985,27 +1059,23 @@ export class WorkbenchServer implements WorkbenchBridge {
 
   /**
    * Classify a `SessionControl.answer` result for a running delegation:
-   * `null` while still working/busy; otherwise the terminal status and
-   * result content. Failed vs stopped comes from the summary run kind
-   * (`run`/`state` failed/stopped/aborted); idle with a brief-matching
-   * final answer is done; idle with no valid answer is failed (the
-   * session is preserved either way so it can still be opened).
+   * `null` while still working/busy (or while an unstarted idle session
+   * is inside its startup grace, `idleNoAnswer: "wait"`); otherwise the
+   * terminal status and result content. Failed vs stopped comes from
+   * the summary run kind (`run`/`state` failed/stopped/aborted); idle
+   * with a brief-matching final answer is done; idle with no valid
+   * answer is failed only once the caller allows it (observed working,
+   * or startup grace elapsed — the session is preserved either way).
    */
   private classifyAnswer(
     answer: SessionControlAnswerResult,
     delegation: DelegationRecord,
+    idleNoAnswer: "wait" | "failed" | "startup-timeout",
   ): { status: DelegationTerminalStatus; content: string } | null {
     const state = String(answer?.state ?? "").toLowerCase();
     const run = String(answer?.run ?? "").toLowerCase();
     const reason = String(answer?.reason ?? "").toLowerCase();
-    if (
-      state === "working" ||
-      state === "busy" ||
-      state === "running" ||
-      run === "working" ||
-      run === "busy" ||
-      run === "running"
-    ) {
+    if (delegationAnswerIsWorking(answer)) {
       return null;
     }
     const match = matchingDelegationAnswer(answer?.answers ?? [], delegation);
@@ -1027,10 +1097,25 @@ export class WorkbenchServer implements WorkbenchBridge {
       };
     }
     if (match) return { status: "done", content: match.text };
+    if (idleNoAnswer === "wait") return null;
     return {
       status: "failed",
-      content: `Execution session ${execLabel} ended idle without a final answer to the brief.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`,
+      content:
+        idleNoAnswer === "startup-timeout"
+          ? `Execution session ${execLabel} never started within the startup grace window and produced no final answer to the brief.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`
+          : `Execution session ${execLabel} ended idle without a final answer to the brief.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`,
     };
+  }
+
+  /** Drop in-memory startup tracking for a delegation (terminal, cancelled, or closed). */
+  private forgetDelegationTracking(execId: string): void {
+    this.delegationObservedWorking.delete(execId);
+    this.delegationDispatchedAt.delete(execId);
+  }
+
+  /** When this process dispatched the brief, else the persisted creation time (restart fallback). */
+  private dispatchedAtFor(delegation: DelegationRecord): number {
+    return this.delegationDispatchedAt.get(delegation.exec_id) ?? delegation.created_at;
   }
 
   /**
@@ -1134,6 +1219,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       if (current.status === "running") {
         // Already running (a row recovered mid-dispatch): the retried
         // send above is the idempotent re-dispatch, nothing to transition.
+        this.delegationDispatchedAt.set(current.exec_id, Date.now());
         this.delegationErrors.delete(current.exec_id);
         return null;
       }
@@ -1144,6 +1230,7 @@ export class WorkbenchServer implements WorkbenchBridge {
         await control.stop().catch(() => undefined);
         return null;
       }
+      this.delegationDispatchedAt.set(current.exec_id, Date.now());
       this.delegationErrors.delete(current.exec_id);
       return null;
     } catch (error) {
