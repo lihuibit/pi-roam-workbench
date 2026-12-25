@@ -2,6 +2,14 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  appendEvent,
+  createEpisode,
+  getEvent,
+  mapEpisode,
+  type EpisodeRecord,
+  type EventRecord,
+} from "./events.ts";
 
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS events (
@@ -116,6 +124,29 @@ CREATE TABLE IF NOT EXISTS parts (
   ended_at    INTEGER,
   PRIMARY KEY (bot_id, part)
 );
+
+-- Bot-to-agent delegations (PR-5). CREATE TABLE IF NOT EXISTS makes this
+-- an idempotent migration: opening a pre-PR-5 database adds the table
+-- (and indexes) without touching events/episodes, and reopening a
+-- migrated database is a no-op. The plugin server is the sole writer.
+CREATE TABLE IF NOT EXISTS delegations (
+  exec_id         TEXT PRIMARY KEY,
+  bot_id          TEXT NOT NULL,
+  bot_session     TEXT NOT NULL,
+  workspace_id    TEXT NOT NULL,
+  exec_session    TEXT,
+  role            TEXT NOT NULL CHECK (role IN ('dev', 'review', 'research')),
+  status          TEXT NOT NULL CHECK (status IN ('creating', 'running', 'done', 'failed', 'stopped', 'cancelled')),
+  brief_event     INTEGER NOT NULL,
+  result_event    INTEGER,
+  request_id      TEXT NOT NULL,
+  delivered       INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
+  dispatched_part INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  ended_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS delegations_bot_created ON delegations (bot_id, created_at);
+CREATE INDEX IF NOT EXISTS delegations_status_delivered ON delegations (status, delivered);
 `;
 
 export function applyPragmas(db: DatabaseSync): void {
@@ -892,4 +923,436 @@ export function completeStewardOperation(
     "UPDATE steward_operations SET state = 'completed', completed_at = ? WHERE operation_id = ?",
   ).run(resolveNow(now), operationId);
   return requireStewardOperation(db, operationId);
+}
+
+// ---------------------------------------------------------------------------
+// Delegations (PR-5): one row per Bot -> execution-agent dispatch. The row
+// is persisted (status `creating`) BEFORE any host side effect, so a crash
+// at any point after creation is recoverable by reconciliation: `creating`
+// rows resume creation/dispatch with the same idempotency key
+// (`request_id = exec_id`), `running` rows reconcile against the execution
+// session, and terminal rows with `delivered = 0` re-deliver their concise
+// summary exactly once (`request_id = "result:" + exec_id`).
+//
+// Transition law, enforced here in SQL guards (never by caller convention):
+// - `cancelled` is a lock: once cancelled, NO transition overwrites it to
+//   `done`/`failed`/`stopped` (or anything else), and cancelled rows are
+//   never delivered.
+// - Terminal `done`/`failed`/`stopped` rows never transition again; only
+//   the idempotent `delivered` 0 -> 1 flip remains for them.
+// - `delivered` 0 -> 1 is strictly idempotent.
+// ---------------------------------------------------------------------------
+
+export type DelegationRole = "dev" | "review" | "research";
+export type DelegationStatus =
+  | "creating"
+  | "running"
+  | "done"
+  | "failed"
+  | "stopped"
+  | "cancelled";
+
+export type DelegationTerminalStatus = "done" | "failed" | "stopped";
+
+export interface DelegationRecord {
+  exec_id: string;
+  bot_id: string;
+  bot_session: string;
+  workspace_id: string;
+  exec_session: string | null;
+  role: DelegationRole;
+  status: DelegationStatus;
+  brief_event: number;
+  result_event: number | null;
+  request_id: string;
+  delivered: number;
+  dispatched_part: number;
+  created_at: number;
+  ended_at: number | null;
+}
+
+export interface CreateDelegationInput {
+  execId?: string | undefined;
+  botId: string;
+  botSession: string;
+  workspaceId: string;
+  role: DelegationRole;
+  briefEvent: number;
+  dispatchedPart: number;
+  now?: number;
+}
+
+export interface ListDelegationsInput {
+  botId?: string | undefined;
+  workspaceId?: string | undefined;
+  status?: DelegationStatus | undefined;
+  limit?: number | undefined;
+}
+
+export interface TransitionDelegationInput {
+  to: DelegationStatus;
+  resultEvent?: number | null | undefined;
+  endedAt?: number | null | undefined;
+  now?: number;
+}
+
+export interface FinishDelegationInput {
+  status: DelegationTerminalStatus;
+  /** Full result text stored in the `agent_result` event (secret-redacted on write). */
+  content: string;
+  /** Episode title; defaults from the terminal status. */
+  title?: string | undefined;
+  /** Concise episode summary; defaults to a truncated `content`. */
+  summary?: string | undefined;
+  now?: number;
+}
+
+export interface FinishDelegationResult {
+  delegation: DelegationRecord;
+  event: EventRecord | undefined;
+  episode: EpisodeRecord | undefined;
+  /** True only when THIS call performed the terminal transition. */
+  applied: boolean;
+}
+
+const DELEGATION_ROLES: ReadonlySet<string> = new Set(["dev", "review", "research"]);
+const DELEGATION_STATUSES: ReadonlySet<string> = new Set([
+  "creating",
+  "running",
+  "done",
+  "failed",
+  "stopped",
+  "cancelled",
+]);
+
+/** Valid forward transitions. `cancelled` and terminal rows have none: they are locks. */
+const DELEGATION_TRANSITIONS: Readonly<Record<DelegationStatus, readonly DelegationStatus[]>> = {
+  creating: ["running", "done", "failed", "stopped", "cancelled"],
+  running: ["done", "failed", "stopped", "cancelled"],
+  done: [],
+  failed: [],
+  stopped: [],
+  cancelled: [],
+};
+
+function mapDelegation(row: Record<string, unknown>): DelegationRecord {
+  return {
+    exec_id: String(row.exec_id),
+    bot_id: String(row.bot_id),
+    bot_session: String(row.bot_session),
+    workspace_id: String(row.workspace_id),
+    exec_session: asStringOrNull(row.exec_session),
+    role: row.role as DelegationRole,
+    status: row.status as DelegationStatus,
+    brief_event: asNumber(row.brief_event),
+    result_event: asNumberOrNull(row.result_event),
+    request_id: String(row.request_id),
+    delivered: asNumber(row.delivered),
+    dispatched_part: asNumber(row.dispatched_part),
+    created_at: asNumber(row.created_at),
+    ended_at: asNumberOrNull(row.ended_at),
+  };
+}
+
+export function getDelegation(db: DatabaseSync, execId: string): DelegationRecord | undefined {
+  const row = db.prepare("SELECT * FROM delegations WHERE exec_id = ?").get(execId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapDelegation(row) : undefined;
+}
+
+function requireDelegation(db: DatabaseSync, execId: string): DelegationRecord {
+  const delegation = getDelegation(db, execId);
+  if (!delegation) throw new Error(`Unknown delegation: ${execId}`);
+  return delegation;
+}
+
+/**
+ * Persist a new delegation in `creating` (delivered = 0, request_id =
+ * exec_id) BEFORE any host side effect. `execId` is generated when absent.
+ */
+export function createDelegation(db: DatabaseSync, input: CreateDelegationInput): DelegationRecord {
+  const botId = requireNonEmpty(input.botId, "botId");
+  const botSession = requireNonEmpty(input.botSession, "botSession");
+  const workspaceId = requireNonEmpty(input.workspaceId, "workspaceId");
+  if (!DELEGATION_ROLES.has(input.role)) {
+    throw new RangeError(`Invalid delegation role: ${input.role}`);
+  }
+  if (!Number.isInteger(input.briefEvent) || input.briefEvent <= 0) {
+    throw new RangeError(`Invalid briefEvent: ${input.briefEvent}`);
+  }
+  if (!Number.isInteger(input.dispatchedPart) || input.dispatchedPart < 1) {
+    throw new RangeError(`Invalid dispatchedPart: ${input.dispatchedPart}`);
+  }
+  const execId =
+    input.execId != null && String(input.execId).trim().length > 0
+      ? String(input.execId).trim()
+      : `exec-${randomUUID()}`;
+  const now = resolveNow(input.now);
+  db.prepare(
+    `INSERT INTO delegations
+       (exec_id, bot_id, bot_session, workspace_id, exec_session, role, status,
+        brief_event, result_event, request_id, delivered, dispatched_part, created_at, ended_at)
+     VALUES (?, ?, ?, ?, NULL, ?, 'creating', ?, NULL, ?, 0, ?, ?, NULL)`,
+  ).run(execId, botId, botSession, workspaceId, input.role, input.briefEvent, execId, input.dispatchedPart, now);
+  return requireDelegation(db, execId);
+}
+
+/** Recent delegations first (oldest-created last); filters are ANDed. */
+export function listDelegations(db: DatabaseSync, input: ListDelegationsInput = {}): DelegationRecord[] {
+  if (input.status !== undefined && !DELEGATION_STATUSES.has(input.status)) {
+    throw new RangeError(`Invalid delegation status: ${input.status}`);
+  }
+  const bounded = Math.max(1, Math.min(1000, Math.floor(input.limit ?? 20) || 20));
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (input.botId !== undefined) {
+    clauses.push("bot_id = ?");
+    params.push(input.botId);
+  }
+  if (input.workspaceId !== undefined) {
+    clauses.push("workspace_id = ?");
+    params.push(input.workspaceId);
+  }
+  if (input.status !== undefined) {
+    clauses.push("status = ?");
+    params.push(input.status);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db
+    .prepare(
+      `SELECT * FROM delegations ${where} ORDER BY created_at DESC, exec_id DESC LIMIT ?`,
+    )
+    .all(...params, bounded) as Array<Record<string, unknown>>;
+  return rows.map(mapDelegation);
+}
+
+/**
+ * The reconciliation scan: in-flight rows (`creating`/`running`) plus
+ * terminal rows still awaiting delivery (`delivered = 0`), oldest first.
+ * Cancelled rows are never scanned: they must never finish or deliver.
+ */
+export function listDelegationsNeedingReconciliation(
+  db: DatabaseSync,
+  input: {
+    botId?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  } = {},
+): DelegationRecord[] {
+  const bounded = Math.max(1, Math.min(1000, Math.floor(input.limit ?? 1000) || 1000));
+  const offset = Math.max(0, Math.floor(input.offset ?? 0) || 0);
+  const params: Array<string | number> = [];
+  // The Bot filter must parenthesize the whole OR: without parens AND
+  // binds only to the second branch and other Bots' in-flight rows leak
+  // into this Bot's scan.
+  let where =
+    "WHERE (status IN ('creating', 'running') OR (status IN ('done', 'failed', 'stopped') AND delivered = 0))";
+  if (input.botId !== undefined) {
+    where += " AND bot_id = ?";
+    params.push(input.botId);
+  }
+  const rows = db
+    .prepare(`SELECT * FROM delegations ${where} ORDER BY created_at ASC, exec_id ASC LIMIT ? OFFSET ?`)
+    .all(...params, bounded, offset) as Array<Record<string, unknown>>;
+  return rows.map(mapDelegation);
+}
+
+/**
+ * Bind the execution session id right after `makeWorkspace` succeeds.
+ * Only an in-flight row (`creating`/`running`) with no (or the same)
+ * session takes it: a cancelled row is never rebound, and a second
+ * session id never overwrites the first (no duplicate-session recovery).
+ */
+export function setDelegationExecSession(
+  db: DatabaseSync,
+  execId: string,
+  execSession: string,
+  now?: number,
+): DelegationRecord {
+  requireDelegation(db, execId);
+  const session = requireNonEmpty(execSession, "execSession");
+  void resolveNow(now);
+  db.prepare(
+    `UPDATE delegations SET exec_session = ?
+     WHERE exec_id = ? AND status IN ('creating', 'running')
+       AND (exec_session IS NULL OR exec_session = ?)`,
+  ).run(session, execId, session);
+  return requireDelegation(db, execId);
+}
+
+/**
+ * Guarded status transition. Returns the updated record, or `undefined`
+ * when the transition is not valid from the current status — above all
+ * when the row is `cancelled` (the lock reconciliation must never break)
+ * or already terminal. `ended_at` is stamped for terminal/cancelled
+ * targets unless explicitly supplied; `result_event` is set when given.
+ */
+export function transitionDelegation(
+  db: DatabaseSync,
+  execId: string,
+  input: TransitionDelegationInput,
+): DelegationRecord | undefined {
+  const current = requireDelegation(db, execId);
+  if (!DELEGATION_STATUSES.has(input.to)) {
+    throw new RangeError(`Invalid delegation status: ${input.to}`);
+  }
+  if (!DELEGATION_TRANSITIONS[current.status].includes(input.to)) return undefined;
+  const now = resolveNow(input.now);
+  const terminal = input.to === "done" || input.to === "failed" || input.to === "stopped" || input.to === "cancelled";
+  const endedAt = input.endedAt !== undefined ? input.endedAt : terminal ? now : current.ended_at;
+  // The SQL guard repeats the from-status so a concurrent cancel landing
+  // between read and write can never be overwritten.
+  const result = db
+    .prepare(
+      `UPDATE delegations
+       SET status = ?, result_event = COALESCE(?, result_event), ended_at = ?
+       WHERE exec_id = ? AND status = ?`,
+    )
+    .run(input.to, input.resultEvent ?? null, endedAt, execId, current.status);
+  if (Number(result.changes) === 0) return undefined;
+  return requireDelegation(db, execId);
+}
+
+/**
+ * Lock a delegation as `cancelled`. Idempotent when already cancelled;
+ * a no-op (returns the row unchanged) when already terminal
+ * `done`/`failed`/`stopped` — callers report that status instead of
+ * rewriting history. Once cancelled, no transition can leave the state.
+ */
+export function cancelDelegation(db: DatabaseSync, execId: string, now?: number): DelegationRecord {
+  const current = requireDelegation(db, execId);
+  if (current.status === "cancelled") return current;
+  if (current.status === "done" || current.status === "failed" || current.status === "stopped") {
+    return current;
+  }
+  const at = resolveNow(now);
+  const result = db
+    .prepare(
+      "UPDATE delegations SET status = 'cancelled', ended_at = ? WHERE exec_id = ? AND status IN ('creating', 'running')",
+    )
+    .run(at, execId);
+  if (Number(result.changes) === 0) {
+    // Lost a race with a terminal transition: re-read and report truth.
+    return requireDelegation(db, execId);
+  }
+  return requireDelegation(db, execId);
+}
+
+/**
+ * Flip `delivered` 0 -> 1 for a terminal row. Strictly idempotent:
+ * calling it on an already-delivered (or non-terminal/cancelled) row is
+ * a no-op returning the row unchanged. Callers must only invoke this
+ * AFTER the delivery send succeeded, so retries keep the same
+ * idempotency key and deliver exactly once.
+ */
+export function markDelegationDelivered(db: DatabaseSync, execId: string, now?: number): DelegationRecord {
+  const current = requireDelegation(db, execId);
+  void resolveNow(now);
+  if (
+    current.delivered === 1 ||
+    (current.status !== "done" && current.status !== "failed" && current.status !== "stopped")
+  ) {
+    return current;
+  }
+  db.prepare(
+    "UPDATE delegations SET delivered = 1 WHERE exec_id = ? AND delivered = 0 AND status IN ('done', 'failed', 'stopped')",
+  ).run(execId);
+  return requireDelegation(db, execId);
+}
+
+function findDelegationEpisode(
+  db: DatabaseSync,
+  delegation: DelegationRecord,
+): EpisodeRecord | undefined {
+  if (delegation.result_event == null) return undefined;
+  const row = db
+    .prepare("SELECT * FROM episodes WHERE start_event_id = ? AND end_event_id = ? ORDER BY id ASC LIMIT 1")
+    .get(delegation.brief_event, delegation.result_event) as Record<string, unknown> | undefined;
+  return row ? mapEpisode(row) : undefined;
+}
+
+/**
+ * Atomically finish an in-flight delegation: append the `agent_result`
+ * event, write the `agent_run` episode, and transition to the terminal
+ * status (setting `result_event`/`ended_at`) in ONE transaction — a
+ * crash mid-finish leaves either all of it or none of it, so recovery
+ * can never duplicate the event/episode or lose the result anchor.
+ *
+ * Guarded by the same law as `transitionDelegation`: a `cancelled` row
+ * is returned unchanged (`applied: false`, no event written); an
+ * already-terminal row returns its existing event (creating the episode
+ * if a manual transition skipped it) with `applied: false`.
+ */
+export function finishDelegation(
+  db: DatabaseSync,
+  execId: string,
+  input: FinishDelegationInput,
+): FinishDelegationResult {
+  if (input.status !== "done" && input.status !== "failed" && input.status !== "stopped") {
+    throw new RangeError(`Invalid terminal delegation status: ${input.status}`);
+  }
+  if (typeof input.content !== "string" || input.content.trim().length === 0) {
+    throw new TypeError("finishDelegation requires non-empty content");
+  }
+  const now = resolveNow(input.now);
+  return inTransaction(db, () => {
+    const current = requireDelegation(db, execId);
+    if (current.status === "cancelled") {
+      return { delegation: current, event: undefined, episode: undefined, applied: false };
+    }
+    if (current.status === "done" || current.status === "failed" || current.status === "stopped") {
+      const existingEvent =
+        current.result_event != null ? getEvent(db, current.result_event) : undefined;
+      let episode = findDelegationEpisode(db, current);
+      if (existingEvent && !episode) {
+        episode = createEpisode(db, {
+          scope: "bot",
+          workspaceId: current.workspace_id,
+          botId: current.bot_id,
+          sessionId: current.exec_session,
+          kind: "agent_run",
+          title: input.title ?? `Delegation ${current.exec_id} ${current.status}`,
+          summary: input.summary ?? existingEvent.content.slice(0, 500),
+          startEventId: current.brief_event,
+          endEventId: existingEvent.id,
+        });
+      }
+      return { delegation: current, event: existingEvent, episode, applied: false };
+    }
+    const event = appendEvent(db, {
+      scope: "bot",
+      workspaceId: current.workspace_id,
+      botId: current.bot_id,
+      sessionId: current.exec_session,
+      actor: "agent",
+      kind: "agent_result",
+      content: input.content,
+      meta: { exec_id: current.exec_id, status: input.status, role: current.role },
+    });
+    const episode = createEpisode(db, {
+      scope: "bot",
+      workspaceId: current.workspace_id,
+      botId: current.bot_id,
+      sessionId: current.exec_session,
+      kind: "agent_run",
+      title: input.title ?? `Delegation ${current.exec_id} ${input.status}`,
+      summary: input.summary ?? input.content.slice(0, 500),
+      startEventId: current.brief_event,
+      endEventId: event.id,
+    });
+    const result = db
+      .prepare(
+        `UPDATE delegations
+         SET status = ?, result_event = ?, ended_at = ?
+         WHERE exec_id = ? AND status IN ('creating', 'running')`,
+      )
+      .run(input.status, event.id, now, execId);
+    if (Number(result.changes) === 0) {
+      // Status changed under us despite the immediate transaction: roll
+      // the event/episode back with it (the caller retries next sweep).
+      throw new Error(`Delegation ${execId} changed status during finish; rolled back`);
+    }
+    return { delegation: requireDelegation(db, execId), event, episode, applied: true };
+  });
 }

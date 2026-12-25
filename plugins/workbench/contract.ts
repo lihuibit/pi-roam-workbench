@@ -5,6 +5,9 @@
 import { markDeclaredContract } from "./host.ts";
 import type {
   BotSessionRecord,
+  DelegationRecord,
+  DelegationRole,
+  DelegationStatus,
   EpisodeCard,
   EventWindow,
   ListEpisodesInput,
@@ -19,6 +22,8 @@ import type {
   StewardOperationAction,
   StewardOperationState,
 } from "../../packages/memory-core/src/index.ts";
+
+export type { DelegationRecord, DelegationRole, DelegationStatus };
 
 /** A registered project workspace (M1), as stored. */
 export interface WorkspaceRecord {
@@ -194,6 +199,79 @@ export interface CompleteRolloverInput {
   decision: StewardDecision;
 }
 
+// ---------------------------------------------------------------------------
+// Bot-to-agent delegation (PR-5). Every call is scoped by the calling
+// Bot's `sessionId` (server reverse-resolves `(botId, workspaceId)`);
+// delegation rows are only ever visible to their owning Bot.
+// ---------------------------------------------------------------------------
+
+/** The delegation tools registered alongside the memory tools, in registration order. */
+export const DELEGATION_TOOL_NAMES = [
+  "delegate_to_agent",
+  "check_delegation",
+  "cancel_delegation",
+] as const;
+
+export type DelegationToolName = (typeof DELEGATION_TOOL_NAMES)[number];
+
+/** `delegate_to_agent` input. `workspaceId` defaults to the Bot's bound workspace. */
+export interface DelegateToAgentInput {
+  workspaceId?: string | null | undefined;
+  role: DelegationRole;
+  brief: string;
+  /** Explicit model; else the workspace role default, else the Bot's main model. */
+  model?: string | null | undefined;
+}
+
+/** `check_delegation` input: one `execId`, or a recent list when omitted. */
+export interface CheckDelegationInput {
+  execId?: string | null | undefined;
+  limit?: number | null | undefined;
+}
+
+/** `cancel_delegation` input. */
+export interface CancelDelegationInput {
+  execId: string;
+}
+
+/**
+ * The Bot-facing view of one delegation: status/role/workspace, the
+ * execution session link, `[#e…]` anchors for the brief and result
+ * events, whether the concise summary was delivered, and a concise
+ * summary (never raw logs/diffs). `error` carries the last dispatch /
+ * delivery failure when a `creating`/undelivered row is awaiting
+ * recovery, so the Bot can see why it is still pending.
+ */
+export interface DelegationView {
+  execId: string;
+  botId: string;
+  botSession: string;
+  workspaceId: string;
+  execSession: string | null;
+  role: DelegationRole;
+  status: DelegationStatus;
+  briefEvent: number;
+  resultEvent: number | null;
+  briefAnchor: string;
+  resultAnchor: string | null;
+  requestId: string;
+  delivered: boolean;
+  dispatchedPart: number;
+  createdAt: number;
+  endedAt: number | null;
+  summary: string;
+  error: string | null;
+}
+
+/** `delegate_to_agent` / `cancel_delegation` result: the delegation's current view. */
+export type DelegationResult = DelegationView;
+
+/** `check_delegation` result: the single delegation, or the calling Bot's recent list. */
+export interface CheckDelegationResult {
+  delegation: DelegationView | null;
+  delegations: DelegationView[];
+}
+
 /** The typed worker -> server bridge; implemented by `WorkbenchServer`. Every call is scoped by `sessionId`. */
 export interface WorkbenchBridge {
   resolveBot(sessionId: string): Promise<ResolvedBot>;
@@ -206,6 +284,9 @@ export interface WorkbenchBridge {
   releaseStewardOperation(sessionId: string, input: ReleaseStewardOperationInput): Promise<BotSessionRecord>;
   completeCompaction(sessionId: string, input: CompleteCompactionInput): Promise<BotSessionRecord>;
   completeRollover(sessionId: string, input: CompleteRolloverInput): Promise<BotSessionRecord>;
+  delegateToAgent(sessionId: string, input: DelegateToAgentInput): Promise<DelegationResult>;
+  checkDelegation(sessionId: string, input: CheckDelegationInput): Promise<CheckDelegationResult>;
+  cancelDelegation(sessionId: string, input: CancelDelegationInput): Promise<DelegationResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +396,9 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "releaseStewardOperation",
   "completeCompaction",
   "completeRollover",
+  "delegateToAgent",
+  "checkDelegation",
+  "cancelDelegation",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -322,11 +406,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 10 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 13 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 10 methods are declared, so
+ * `hostAddress` is a function and all 13 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -337,7 +421,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 10 bridge methods, declared. */
+  /** All 13 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -357,6 +441,9 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       releaseStewardOperation: method(args()),
       completeCompaction: method(args()),
       completeRollover: method(args()),
+      delegateToAgent: method(args()),
+      checkDelegation: method(args()),
+      cancelDelegation: method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -415,5 +502,8 @@ export function createWorkbenchBridgeClient(
     releaseStewardOperation: (sessionId, input) => call("releaseStewardOperation", { sessionId, input }),
     completeCompaction: (sessionId, input) => call("completeCompaction", { sessionId, input }),
     completeRollover: (sessionId, input) => call("completeRollover", { sessionId, input }),
+    delegateToAgent: (sessionId, input) => call("delegateToAgent", { sessionId, input }),
+    checkDelegation: (sessionId, input) => call("checkDelegation", { sessionId, input }),
+    cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
   };
 }

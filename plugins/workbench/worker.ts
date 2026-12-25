@@ -41,11 +41,13 @@ import { randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
   createWorkbenchBridgeClient,
+  DELEGATION_TOOL_NAMES,
   isChordContext,
   MEMORY_TOOL_NAMES,
   piRoamPeer,
   resolveBridgeContext,
   WorkbenchBridgeContract,
+  type DelegationToolName,
   type MemoryToolInput,
   type MemoryToolName,
   type WorkbenchBridge,
@@ -88,6 +90,12 @@ const TOOL_DESCRIPTIONS: Record<MemoryToolName, string> = {
   memory_episodes: messages.en.memoryEpisodes,
   memory_query: messages.en.memoryQuery,
   memory_bookmark: messages.en.memoryBookmark,
+};
+
+const DELEGATION_TOOL_DESCRIPTIONS: Record<DelegationToolName, string> = {
+  delegate_to_agent: messages.en.delegateToAgent,
+  check_delegation: messages.en.checkDelegation,
+  cancel_delegation: messages.en.cancelDelegation,
 };
 
 /**
@@ -239,7 +247,7 @@ export class BotWorker {
             this.beforeCompact(compaction, api, context),
         }),
       ],
-      tools: this.memoryTools(),
+      tools: [...this.memoryTools(), ...this.delegationTools()],
     });
   }
 
@@ -267,6 +275,51 @@ export class BotWorker {
             name,
             args as unknown as MemoryToolInput,
           );
+          return {
+            output: [{ type: "text", text: JSON.stringify(result) }],
+            structuredOutput: result,
+          };
+        },
+      }),
+    );
+  }
+
+  /**
+   * The three Bot-to-agent delegation tools (PR-5), primary-conversation
+   * only like the memory tools. Execution crosses the server bridge
+   * scoped by the calling session — the server reverse-resolves Bot
+   * ownership from it, so a Bot can only ever act on its own delegations.
+   */
+  delegationTools(): ToolRegistration[] {
+    return DELEGATION_TOOL_NAMES.map((name) =>
+      defineTool({
+        name,
+        description: DELEGATION_TOOL_DESCRIPTIONS[name],
+        parameters: { type: "object", additionalProperties: true },
+        execute: async (args, api, context) => {
+          this.noteBridgeContext(context);
+          if (!(await this.isPrimaryConversation(api.conversationId, context))) {
+            return {
+              isError: true,
+              output: [{ type: "text", text: "Delegation tools are available only in the Bot's primary conversation." }],
+            };
+          }
+          const result =
+            name === "delegate_to_agent"
+              ? await this.bridge.delegateToAgent(this.sessionId, {
+                  workspaceId: (args.workspaceId as string | null | undefined) ?? undefined,
+                  role: args.role as "dev" | "review" | "research",
+                  brief: args.brief as string,
+                  model: (args.model as string | null | undefined) ?? undefined,
+                })
+              : name === "check_delegation"
+                ? await this.bridge.checkDelegation(this.sessionId, {
+                    execId: (args.execId as string | null | undefined) ?? undefined,
+                    limit: (args.limit as number | null | undefined) ?? undefined,
+                  })
+                : await this.bridge.cancelDelegation(this.sessionId, {
+                    execId: args.execId as string,
+                  });
           return {
             output: [{ type: "text", text: JSON.stringify(result) }],
             structuredOutput: result,
