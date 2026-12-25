@@ -21,6 +21,7 @@ export const obj = fail("obj");
 export const opt = fail("opt");
 export const str = fail("str");
 export const unknown = fail("unknown");
+export const bool = fail("bool");
 
 // @earendil-works/pi-roam/v1/server (piroam-host)
 export const ServerRuntime = Object.freeze({ kind: "registry", name: "pi.server-runtime", version: 1 });
@@ -44,15 +45,23 @@ export const placedLocation = fail("placedLocation");
 export const useHeld = fail("useHeld");
 export const useCommand = fail("useCommand");
 export const useLinks = fail("useLinks");
+export const appView = fail("appView");
+export const homePath = fail("homePath");
+export const useRegistry = fail("useRegistry");
 export const command = fail("command");
 export const pageHold = fail("pageHold");
 export const Commands = Object.freeze({ kind: "registry", name: "pi.command-declarations", version: 1 });
 
 // @earendil-works/pi-roam/v1/web/coding
 export const CodingRailSections = Object.freeze({ kind: "registry", name: "pi.coding.rail-sections", version: 1 });
+export const SessionFrame = Object.freeze({ part: "pi.coding.session-frame" });
 
 // @earendil-works/pi-roam/v1/web/transcript
 export const SessionParts = Object.freeze({ kind: "registry", name: "pi.transcript.session-parts", version: 1 });
+export const TerminalsPane = Object.freeze({ part: "pi.terminals.pane" });
+export const FilesPane = Object.freeze({ part: "pi.files.pane" });
+export const FilePane = Object.freeze({ part: "pi.files.file" });
+export const MainConversationOf = fail("MainConversationOf");
 
 // react
 export const createElement = fail("createElement");

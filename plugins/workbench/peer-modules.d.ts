@@ -20,6 +20,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export const opt: any;
   export const str: any;
   export const unknown: any;
+  export const bool: any;
 }
 
 declare module "@earendil-works/pi-roam/v1/server" {
@@ -51,6 +52,9 @@ declare module "@earendil-works/pi-roam/v1/web" {
   export const command: any;
   export const pageHold: any;
   export const Commands: any;
+  export const appView: any;
+  export const homePath: any;
+  export const useRegistry: any;
 }
 
 declare module "@earendil-works/pi-roam/v1/web/coding" {
@@ -59,6 +63,19 @@ declare module "@earendil-works/pi-roam/v1/web/coding" {
 
 declare module "@earendil-works/pi-roam/v1/web/transcript" {
   export const SessionParts: any;
+}
+
+declare module "@earendil-works/pi-roam/v1/web/terminals" {
+  export const TerminalsPane: any;
+}
+
+declare module "@earendil-works/pi-roam/v1/web/files" {
+  export const FilesPane: any;
+  export const FilePane: any;
+}
+
+declare module "@earendil-works/pi-roam/v1/web/sessions" {
+  export const MainConversationOf: any;
 }
 
 declare module "@earendil-works/pi-roam/v1/testing" {
@@ -73,4 +90,9 @@ declare module "react" {
   export const useRef: any;
   const React: any;
   export default React;
+}
+
+declare module "*.css" {
+  const content: string;
+  export default content;
 }

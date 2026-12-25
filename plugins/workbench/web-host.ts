@@ -25,6 +25,9 @@
 
 import * as v1Module from "@earendil-works/pi-roam/v1";
 import * as codingModule from "@earendil-works/pi-roam/v1/web/coding";
+import * as filesModule from "@earendil-works/pi-roam/v1/web/files";
+import * as sessionsModule from "@earendil-works/pi-roam/v1/web/sessions";
+import * as terminalsModule from "@earendil-works/pi-roam/v1/web/terminals";
 import * as transcriptModule from "@earendil-works/pi-roam/v1/web/transcript";
 import * as webModule from "@earendil-works/pi-roam/v1/web";
 import * as reactModule from "react";
@@ -49,6 +52,9 @@ export const descriptorElementFactory: ElementFactory = (type, props, ...childre
 
 const v1Peer = realPeerModule(v1Module);
 const codingPeer = realPeerModule(codingModule);
+const filesPeer = realPeerModule(filesModule);
+const sessionsPeer = realPeerModule(sessionsModule);
+const terminalsPeer = realPeerModule(terminalsModule);
 const transcriptPeer = realPeerModule(transcriptModule);
 const webPeerModule = realPeerModule(webModule);
 const reactPeer = realPeerModule(reactModule);
@@ -266,6 +272,47 @@ export const elementFactory: ElementFactory =
     ? (reactPeer["createElement"] as ElementFactory)
     : descriptorElementFactory;
 
+/** React's `useContext` when the host React loaded (wrappers only). */
+export const realUseContext: ((context: unknown) => unknown) | undefined =
+  typeof reactPeer?.["useContext"] === "function"
+    ? (reactPeer["useContext"] as (context: unknown) => unknown)
+    : undefined;
+
+/**
+ * Headless stand-in for the standalone-app context provider (descriptor
+ * tests never invoke function components; a real React page always has
+ * `createContext`).
+ */
+export function FallbackStandaloneProvider(props: { children?: unknown }): unknown {
+  return props?.children ?? null;
+}
+
+/**
+ * Whether the mounting surface is the standalone Workbench App (QA round
+ * 2): inside it, the Coding App's Bot header item, memory side pane and
+ * composer badge must NOT mount — the app's own right inspector already
+ * shows that state, and the placed `SessionFrame` would otherwise crush
+ * the transcript with duplicate panels. Provided `true` only by
+ * `WorkbenchAppWrapper`; `false` (default) in the Coding App, where all
+ * three wrappers render normally. Created once from the host React
+ * (member call, `this` preserved); headlessly a structural fallback.
+ */
+export const WorkbenchStandaloneContext: { Provider: unknown } = ((): { Provider: unknown } => {
+  const createContext = (reactPeer as { createContext?: unknown } | undefined)?.createContext;
+  if (typeof createContext === "function") {
+    const created = (reactPeer as { createContext: (value: boolean) => unknown }).createContext(false) as {
+      Provider?: unknown;
+    } | null;
+    if (created !== null && typeof created === "object" && "Provider" in created) {
+      return { Provider: created.Provider };
+    }
+  }
+  return { Provider: FallbackStandaloneProvider };
+})();
+
+/** The standalone context's provider component (see above). */
+export const WorkbenchStandaloneProvider: unknown = WorkbenchStandaloneContext.Provider;
+
 /** React's `useState`/`useEffect` when the host React loaded (wrappers only). */
 export const reactHooks: {
   useState?: (initial: unknown) => [unknown, (next: unknown) => void];
@@ -426,6 +473,104 @@ export function registerWebCommand(self: WebContributeSelf, cmd: unknown): void 
  */
 export function registerTranslations(self: WebContributeSelf, payload: unknown = workbenchTranslations): void {
   self.contribute(TranslationsToken, payload);
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Workbench app (PR #10): `lihui.workbench.app` via the
+// peer's `appView(self, { id, title, icon, component })` — the exact
+// registration `plugins/coding/web.tsx` (Pi Roam 1.10.0 and 1.11.0)
+// uses for `pi.coding.app`, minus `route`/`settingsPiece` (this app
+// declares no address piece of its own) — plus the native session
+// views the app's center embeds: the coding app's `SessionFrame`
+// component token (`<SessionFrame session={id} />`, the placed
+// frame other apps show sessions with), the composed `SessionParts`
+// side entries for Terminals/Files (found by token part in the
+// registry, rendered with the host props `sidePart`'s hosted
+// component takes: `{ session, conversation, piece, onPiece }`),
+// and `MainConversationOf` (how the transcript's own session view
+// learns the main conversation key).
+// ---------------------------------------------------------------------------
+
+/** This plugin's standalone app id (`lihui.workbench.app`), via its maker. */
+export const WorkbenchAppId: string = workbenchPlugin.id("app");
+
+/** Headless fallback destination for `appView` registrations. */
+export const FallbackAppView = createRegistryToken<unknown>(workbenchPlugin.id("app-view"), 1);
+
+/** The peer's `appView` registrar, when the web peer loaded. */
+export const realAppViewFn: ((self: WebContributeSelf, app: unknown) => void) | undefined =
+  typeof webPeerModule?.["appView"] === "function"
+    ? (webPeerModule["appView"] as (self: WebContributeSelf, app: unknown) => void)
+    : undefined;
+
+/**
+ * Register the standalone Workbench app exactly as the peer's
+ * `appView()` does (member call on the peer module namespace, `this`
+ * preserved); headlessly it collects into the fallback token above.
+ */
+export function registerAppView(self: WebContributeSelf, app: unknown): void {
+  if (realAppViewFn !== undefined) {
+    (webPeerModule as { appView: (s: unknown, a: unknown) => void })["appView"](self, app);
+    return;
+  }
+  self.contribute(FallbackAppView, [app]);
+}
+
+/** The real `SessionFrame` component token (`pi.coding.session-frame`), when loaded. */
+export const realSessionFrame: unknown = codingPeer?.["SessionFrame"];
+
+/** Headless fallback for the `SessionFrame` token contributions use. */
+export const FallbackSessionFrame: { readonly part: string } = { part: "pi.coding.session-frame" };
+
+/** The `SessionFrame` token the app wrapper embeds: real peer when present, fallback otherwise. */
+export const SessionFrameToken: unknown = realSessionFrame ?? FallbackSessionFrame;
+
+/** The Terminals side entry's part (`pi.terminals.pane`), from its token when loaded. */
+export const TerminalsPanePart: string =
+  typeof (terminalsPeer?.["TerminalsPane"] as { part?: unknown } | undefined)?.part === "string"
+    ? ((terminalsPeer?.["TerminalsPane"] as { part: string }).part as string)
+    : "pi.terminals.pane";
+
+/** The Files side entry's part (`pi.files.pane`), from its token when loaded. */
+export const FilesPanePart: string =
+  typeof (filesPeer?.["FilesPane"] as { part?: unknown } | undefined)?.part === "string"
+    ? ((filesPeer?.["FilesPane"] as { part: string }).part as string)
+    : "pi.files.pane";
+
+/** The peer's `MainConversationOf` component, when loaded (tells the main conversation key). */
+export const realMainConversationOf: unknown = sessionsPeer?.["MainConversationOf"];
+
+/** The peer's `useRegistry` hook, when loaded (browser only; wrappers call it there). */
+export const realUseRegistry: ((token: unknown) => unknown) | undefined =
+  typeof webPeerModule?.["useRegistry"] === "function"
+    ? (webPeerModule["useRegistry"] as (token: unknown) => unknown)
+    : undefined;
+
+/**
+ * The Pi Roam home address for the app's back button: the peer's
+ * `homePath([], undefined)` when loaded, else `"/"` (home is always
+ * the page root; see docs/apps.md, "Home (`/`)").
+ */
+export function workbenchHomeHref(): string {
+  if (webPeerModule && typeof webPeerModule["homePath"] === "function") {
+    try {
+      // Member call on the peer module namespace (`this` preserved).
+      const href = (webPeerModule as { homePath: (piece: readonly string[], app?: unknown) => unknown })[
+        "homePath"
+      ]([], undefined);
+      if (typeof href === "string" && href.length > 0) return href;
+    } catch {
+      // fall through to the plain home root below
+    }
+  }
+  return "/";
+}
+
+/** A peer icon component by export name, else a null-drawing stand-in (headless). */
+export function workbenchWebIcon(name: string): unknown {
+  const icon = webPeerModule?.[name];
+  if (typeof icon === "function" || (typeof icon === "object" && icon !== null)) return icon;
+  return () => null;
 }
 
 /** Mount one page-life component exactly as the peer's `pageHold()` does. */

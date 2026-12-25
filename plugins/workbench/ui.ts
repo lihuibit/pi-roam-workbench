@@ -201,8 +201,8 @@ export interface UiEnv {
   onEnsureBotSession?: ((botId: string) => void) | undefined;
   /**
    * The composer badge was pressed: open this Bot session's memory
-   * side panel (the wrapper resolves `useSessionSide().open(token)`,
-   * falling back to a rollover request outside a session area).
+   * side panel (the wrapper resolves `useSessionSide().open(token)`;
+   * with no session side available the press is a safe no-op).
    */
   onComposerPress?: ((sessionId: string) => void) | undefined;
 }
@@ -345,6 +345,7 @@ export function groupWorkbenchSnapshot(snapshot: WorkbenchSnapshot): WorkbenchWo
     .map((group) => ({
       workspace: group.workspace,
       bots: [...group.bots].sort((a, b) => a.bot.name.localeCompare(b.bot.name)),
+      agentSessions: [...(group.agentSessions ?? [])],
     }))
     .sort((a, b) => a.workspace.name.localeCompare(b.workspace.name));
 }
@@ -783,6 +784,7 @@ export function BotComposerBadge(props: BotComposerBadgeProps, env: UiEnv): unkn
     "span",
     {
       "data-bot-composer-badge": props.header.botId,
+      "data-workbench-composer-badge": "true",
       style: {
         display: "inline-flex",
         alignItems: "center",
@@ -1101,6 +1103,8 @@ export interface WorkbenchWebRegistrationDeps {
     readonly icon: unknown;
     readonly component: unknown;
     readonly commands?: unknown;
+    readonly placement?: "beside" | "below" | "grouped" | undefined;
+    readonly opens?: "menu" | "open" | undefined;
   }) => unknown) | undefined;
   /** The side entry's token (`{ part }`); defaults to `<plugin>.memory`. */
   sideToken?: { readonly part: string } | undefined;
@@ -1188,6 +1192,13 @@ export function registerWorkbenchWeb(
       title: deps.titleFor("memoryTitle"),
       icon: deps.sideIcon,
       component: deps.botSideComponent,
+      // Explicit (not just the builder's defaults): the Coding App's
+      // "+" (Add a view) menu offers exactly the side entries whose
+      // `opens` is `"menu"` (`frameParts` in coding/session-parts.ts,
+      // `addable` in add-view.tsx), so "Workbench memory" is
+      // discoverable there beside the transcript.
+      placement: "beside" as const,
+      opens: "menu" as const,
       ...(deps.botSideCommandsComponent === undefined ? {} : { commands: deps.botSideCommandsComponent }),
     };
     const sideEntry =
@@ -1236,4 +1247,47 @@ export function registerWorkbenchWeb(
     commandIds: WORKBENCH_COMMANDS.map((def) => def.id),
     translationsContributed,
   };
+}
+
+/** Deps for `registerWorkbenchApp` (host-resolved in `web.tsx`). */
+export interface WorkbenchAppRegistrationDeps {
+  /** Registers one standalone app (peer `appView()` or the headless fallback). */
+  appViewFn: (self: { contribute(token: unknown, value: unknown): void }, app: unknown) => void;
+  /** The app id (`lihui.workbench.app`); defaults to the plugin maker's `app`. */
+  appId?: string | undefined;
+  titleFor: (key: keyof typeof messages.en) => unknown;
+  /** The Home-card / title-bar icon component (peer icon or stand-in). */
+  icon?: unknown;
+  /** The standalone app root component. */
+  component: unknown;
+}
+
+/** What `registerWorkbenchApp` declared, for callers/tests that audit registration. */
+export interface WorkbenchAppRegistration {
+  readonly appId: string;
+}
+
+/**
+ * Register the standalone Workbench app (`lihui.workbench.app`) on the
+ * Pi Roam Home screen beside Coding, through the official `appView`
+ * API (Pi Roam 1.10.0/1.11.0 `docs/apps.md` + `plugins/coding/web.tsx`:
+ * `{ id, title, icon, component, extendIntoTitleBar }`; without a
+ * `route` the component receives `AppProps<undefined>` — this app
+ * declares no address piece of its own). Additive only: the Coding App
+ * integration above is untouched, so users who open Coding are
+ * unaffected.
+ */
+export function registerWorkbenchApp(
+  self: { contribute(token: unknown, value: unknown): void },
+  deps: WorkbenchAppRegistrationDeps,
+): WorkbenchAppRegistration {
+  const appId = deps.appId ?? workbenchPlugin.id("app");
+  deps.appViewFn(self, {
+    id: appId,
+    title: deps.titleFor("title"),
+    icon: deps.icon,
+    component: deps.component,
+    extendIntoTitleBar: true,
+  });
+  return { appId };
 }

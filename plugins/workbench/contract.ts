@@ -87,6 +87,61 @@ export interface UpdateBotInput {
   sessionId?: string | null;
 }
 
+/**
+ * A first-class Workspace Agent Session (PR #10), as stored: a real Pi
+ * Roam session created directly under a Workspace's local directory,
+ * independent of any Bot. `kind` is always `"agent"` here — Bot-
+ * delegated Worker Sessions are delegations, surfaced through the
+ * unified list view below, never as rows of this table.
+ */
+export interface WorkspaceSessionRecord {
+  sessionRecordId: string;
+  workspaceId: string;
+  /** The Pi Roam session id, once the host created it; null only mid-creation. */
+  sessionId: string | null;
+  /** User-given title, or null (the UI names it in the active locale). */
+  title: string | null;
+  status: "active" | "archived";
+  createdAt: number;
+  /** The Bot this session was handed off to for follow-up, once handed off. */
+  handedOffToBotId: string | null;
+}
+
+export interface RegisterWorkspaceSessionInput {
+  sessionRecordId: string;
+  workspaceId: string;
+  title?: string | null | undefined;
+  sessionId?: string | null | undefined;
+}
+
+/** `createWorkspace` input: a Workspace alone (no Bot required). */
+export type CreateWorkspaceInput = RegisterWorkspaceInput;
+
+/**
+ * `createBot` input: bind a Bot to an existing Workspace
+ * (`bot.workspaceId`), optionally creating that Workspace in the same
+ * call (`workspace`, whose id must match `bot.workspaceId` when both
+ * are given). Registration of everything this call created rolls back
+ * when Bot-session creation fails.
+ */
+export interface CreateBotInput {
+  bot: RegisterBotInput;
+  workspace?: RegisterWorkspaceInput | null | undefined;
+}
+
+/** `createWorkspaceAgentSession` input; the server mints the record id when omitted. */
+export interface CreateWorkspaceAgentSessionInput {
+  workspaceId: string;
+  title?: string | null | undefined;
+  sessionRecordId?: string | null | undefined;
+}
+
+/** `handOffAgentSessionToBot` input: an explicit Bot, or null/omitted to pick the Workspace's first Bot. */
+export interface HandOffAgentSessionInput {
+  sessionRecordId: string;
+  botId?: string | null | undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Worker <-> server bridge (PR-4). `events.sqlite` and `registry.sqlite`
 // are written exclusively by the server facet: a worker never opens either
@@ -351,6 +406,8 @@ export interface PiRoamPeerModules {
   str(): unknown;
   opt(schema: unknown): unknown;
   unknown(): unknown;
+  /** The peer's boolean schema builder (present in 1.10.0 and 1.11.0). */
+  bool?: (() => unknown) | undefined;
 }
 
 function loadPiRoamPeer(): PiRoamPeerModules | null {
@@ -571,6 +628,37 @@ export interface WorkbenchBotView {
 export interface WorkbenchWorkspaceGroup {
   workspace: WorkspaceRecord;
   bots: WorkbenchBotView[];
+  /** The Workspace's active first-class Agent Sessions (never Bot sessions). */
+  agentSessions: WorkspaceSessionRecord[];
+}
+
+/**
+ * One row of a Workspace's unified session list (PR #10): either a
+ * user-created first-class Agent Session (`kind: "agent"`, no source
+ * Bot) or a Bot-delegated Worker Session (`kind: "worker"`, with its
+ * source Bot and delegation status). `title` is always present: agent
+ * sessions without a user title fall back to their record id here.
+ */
+export interface WorkspaceSessionListItem {
+  recordId: string;
+  kind: "agent" | "worker";
+  workspaceId: string;
+  sessionId: string | null;
+  title: string;
+  status: string;
+  sourceBotId: string | null;
+  sourceBotName: string | null;
+  execId: string | null;
+  role: DelegationRole | null;
+  createdAt: number;
+  handedOffToBotId: string | null;
+}
+
+/** The result of handing an Agent Session off to a Bot for follow-up. */
+export interface HandOffAgentSessionResult {
+  session: WorkspaceSessionRecord;
+  botId: string;
+  botName: string;
 }
 
 /** The full sidebar snapshot: every registered workspace with its Bots and executions. */
@@ -651,6 +739,39 @@ export interface WorkbenchUiBridge {
    * `bot.sessionId` is the newly bound session.
    */
   ensureBotSession(botId: string): Promise<WorkbenchBotView>;
+  /** PR #10: register a Workspace alone — fully usable with zero Bots. */
+  createWorkspace(input: CreateWorkspaceInput): Promise<WorkspaceRecord>;
+  /**
+   * PR #10: register a Bot bound to an existing Workspace, or create
+   * the Workspace alongside it; rolls back on Bot-session failure.
+   */
+  createBot(input: CreateBotInput): Promise<WorkbenchBotView>;
+  /** PR #10: create a first-class Agent Session in a Workspace's folder. */
+  createWorkspaceAgentSession(
+    input: CreateWorkspaceAgentSessionInput,
+  ): Promise<WorkspaceSessionRecord>;
+  /**
+   * PR #10: a Workspace's sessions — always its user-created Agent
+   * Sessions, plus (when `showBotSessions`) the Worker Sessions its
+   * Bots delegated there, each badged with its source Bot.
+   */
+  listWorkspaceSessions(
+    workspaceId: string,
+    showBotSessions: boolean,
+  ): Promise<WorkspaceSessionListItem[]>;
+  /** PR #10: archive a first-class Agent Session. */
+  archiveWorkspaceAgentSession(sessionRecordId: string): Promise<WorkspaceSessionRecord>;
+  /**
+   * PR #10: hand an independent Agent Session off to a Bot (the given
+   * one, else the Workspace's first Bot) for follow-up: records the
+   * handoff, audits it into the Bot's memory, and notifies the Bot
+   * session when a session control is reachable.
+   */
+  handOffAgentSessionToBot(
+    input: HandOffAgentSessionInput,
+  ): Promise<HandOffAgentSessionResult>;
+  /** PR #10: cancel one of a Bot's delegations from the UI (tasks panel). */
+  cancelDelegation(botId: string, execId: string): Promise<DelegationView>;
 }
 
 /** The UI bridge contract's method names, in interface order. */
@@ -664,6 +785,13 @@ export const WORKBENCH_UI_METHODS = [
   "rollbackCognition",
   "createWorkspaceBot",
   "ensureBotSession",
+  "createWorkspace",
+  "createBot",
+  "createWorkspaceAgentSession",
+  "listWorkspaceSessions",
+  "archiveWorkspaceAgentSession",
+  "handOffAgentSessionToBot",
+  "cancelDelegation",
 ] as const;
 
 export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
@@ -672,9 +800,9 @@ export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
  * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
  * the server host). Declared through the real peer when present —
  * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
- * hostAddress: () => Server(), methods: { …all 9 } })` — so real chord
+ * hostAddress: () => Server(), methods: { …all 16 } })` — so real chord
  * `setUp`/`contractData` accept it; headlessly the marked structural
- * fallback below (function `hostAddress`, all 9 methods) is used.
+ * fallback below (function `hostAddress`, all 16 methods) is used.
  */
 export interface WorkbenchUiContractShape {
   readonly kind: "remote";
@@ -694,7 +822,11 @@ function declareUiContract(): WorkbenchUiContractShape {
     // {sessionId, reason}, readConventions {botId}, saveConventions
     // {botId, content}, cognitionPanel {botId}, rollbackCognition
     // {botId, historyName}, createWorkspaceBot {input},
-    // ensureBotSession {botId}.
+    // ensureBotSession {botId}, createWorkspace {input},
+    // createBot {input}, createWorkspaceAgentSession {input},
+    // listWorkspaceSessions {workspaceId, showBotSessions},
+    // archiveWorkspaceAgentSession {sessionRecordId},
+    // handOffAgentSessionToBot {input}, cancelDelegation {botId, execId}.
     const args = (): unknown =>
       piRoamPeer.obj({
         botId: piRoamPeer.opt(piRoamPeer.str()),
@@ -703,6 +835,12 @@ function declareUiContract(): WorkbenchUiContractShape {
         content: piRoamPeer.opt(piRoamPeer.str()),
         historyName: piRoamPeer.opt(piRoamPeer.str()),
         input: piRoamPeer.opt(piRoamPeer.unknown()),
+        workspaceId: piRoamPeer.opt(piRoamPeer.str()),
+        sessionRecordId: piRoamPeer.opt(piRoamPeer.str()),
+        execId: piRoamPeer.opt(piRoamPeer.str()),
+        showBotSessions: piRoamPeer.opt(
+          typeof piRoamPeer.bool === "function" ? piRoamPeer.bool() : piRoamPeer.unknown(),
+        ),
       });
     const methods = {
       workbenchSnapshot: piRoamPeer.method(args()),
@@ -714,6 +852,13 @@ function declareUiContract(): WorkbenchUiContractShape {
       rollbackCognition: piRoamPeer.method(args()),
       createWorkspaceBot: piRoamPeer.method(args()),
       ensureBotSession: piRoamPeer.method(args()),
+      createWorkspace: piRoamPeer.method(args()),
+      createBot: piRoamPeer.method(args()),
+      createWorkspaceAgentSession: piRoamPeer.method(args()),
+      listWorkspaceSessions: piRoamPeer.method(args()),
+      archiveWorkspaceAgentSession: piRoamPeer.method(args()),
+      handOffAgentSessionToBot: piRoamPeer.method(args()),
+      cancelDelegation: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,
@@ -766,5 +911,14 @@ export function createWorkbenchUiClient(
     rollbackCognition: (botId, historyName) => call("rollbackCognition", { botId, historyName }),
     createWorkspaceBot: (input) => call("createWorkspaceBot", { input }),
     ensureBotSession: (botId) => call("ensureBotSession", { botId }),
+    createWorkspace: (input) => call("createWorkspace", { input }),
+    createBot: (input) => call("createBot", { input }),
+    createWorkspaceAgentSession: (input) => call("createWorkspaceAgentSession", { input }),
+    listWorkspaceSessions: (workspaceId, showBotSessions) =>
+      call("listWorkspaceSessions", { workspaceId, showBotSessions }),
+    archiveWorkspaceAgentSession: (sessionRecordId) =>
+      call("archiveWorkspaceAgentSession", { sessionRecordId }),
+    handOffAgentSessionToBot: (input) => call("handOffAgentSessionToBot", { input }),
+    cancelDelegation: (botId, execId) => call("cancelDelegation", { botId, execId }),
   };
 }

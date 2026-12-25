@@ -291,7 +291,7 @@ function snapshotFixture(): WorkbenchSnapshot {
           defaultReviewModel: null,
           agentsMdPath: null,
         },
-        bots: [
+        agentSessions: [], bots: [
           {
             bot: {
               botId: "zeta",
@@ -316,7 +316,7 @@ function snapshotFixture(): WorkbenchSnapshot {
           defaultReviewModel: null,
           agentsMdPath: "/tmp/alpha/AGENTS.md",
         },
-        bots: [
+        agentSessions: [], bots: [
           {
             bot: {
               botId: "planner",

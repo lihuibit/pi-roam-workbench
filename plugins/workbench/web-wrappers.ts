@@ -28,6 +28,7 @@ import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages
 import {
   BotComposerBadge,
   BotSessionHeader,
+  slugifyWorkbenchId,
   CognitionPanel,
   ConventionsPanel,
   CreateWorkspaceBotModal,
@@ -50,10 +51,35 @@ import {
   realUseHeld,
   realUseLinks,
   realUseSessionSide,
+  FilesPanePart,
+  SessionFrameToken,
+  SessionPartsToken,
+  TerminalsPanePart,
   WorkbenchMemorySideToken,
+  WorkbenchStandaloneContext,
+  WorkbenchStandaloneProvider,
+  realMainConversationOf,
+  realUseContext,
+  realUseRegistry,
+  workbenchHomeHref,
+  workbenchWebIcon,
   webMessageTitle,
   type ElementFactory,
 } from "./web-host.ts";
+import {
+  WorkbenchApp,
+  filterWorkbenchPaletteItems,
+  initialWorkbenchAppModalValues,
+  selectedAgentSession,
+  selectedBotView,
+  workbenchPaletteItems,
+  type WorkbenchAppMode,
+  type WorkbenchAppModal,
+  type WorkbenchAppModalValues,
+  type WorkbenchAppInspTab,
+  type WorkbenchAppMemTab,
+  type WorkbenchSelection,
+} from "./app-ui.ts";
 
 /**
  * Module-level refresh signal shared by the three wrappers mounted
@@ -67,6 +93,20 @@ import {
 const workbenchRefreshListeners = new Set<() => void>();
 
 /** Subscribe to workbench refreshes; returns the unsubscribe function. */
+/**
+ * Whether this mount sits inside the standalone Workbench App (see
+ * `WorkbenchStandaloneContext` in `web-host.ts`): the Bot header item,
+ * the memory side pane and the composer badge render `null` there
+ * (the app's inspector owns that state; the placed frame must stay a
+ * clean transcript + composer). The context value is stable for a
+ * mount's lifetime, so reading it top-level and returning `null` when
+ * true keeps hook order consistent within the instance.
+ */
+function readStandaloneContext(deps: WebWrapperDeps): boolean {
+  const useContextHook = deps.useContext ?? realUseContext;
+  return useContextHook === undefined ? false : useContextHook(WorkbenchStandaloneContext) === true;
+}
+
 export function subscribeWorkbenchRefresh(listener: () => void): () => void {
   workbenchRefreshListeners.add(listener);
   return () => {
@@ -92,6 +132,8 @@ export interface WebWrapperDeps {
   useHeld?: ((contract: unknown, params: unknown, read: readonly string[]) => unknown) | undefined;
   useCommand?: ((cmd: unknown, handler: unknown) => void) | undefined;
   useLinks?: (() => { open?: (target: unknown) => void } | undefined) | undefined;
+  /** `useContext` override (tests); production uses the host React hook. */
+  useContext?: ((context: unknown) => unknown) | undefined;
   /** `useSessionSide` override (tests); production uses the peer hook. */
   useSessionSide?: (() => { open: (token: unknown, value?: unknown, options?: unknown) => void } | undefined) | undefined;
   useState?: (<T>(initial: T) => [T, (next: T) => void]) | undefined;
@@ -103,6 +145,17 @@ export interface WebWrapperDeps {
    * `Translations` titles so body copy never mixes EN/ZH.
    */
   locale?: MessageLocale | undefined;
+  /** `useRegistry(SessionParts)` override (native Terminal/Files embedding; tests). */
+  useRegistry?: ((token: unknown) => unknown) | undefined;
+  /** Placed Coding `SessionFrame` component token for the Chat view. */
+  sessionFrameToken?: unknown;
+  /** Side-part ids of the native Terminal / Files panes. */
+  terminalsPart?: string | undefined;
+  filesPart?: string | undefined;
+  /** `MainConversationOf` component (Files pane conversation capture). */
+  mainConversationOf?: unknown;
+  /** Home href override (tests); production uses the peer `homePath`. */
+  homeHref?: string | undefined;
 }
 
 type UseStateHook = <T>(initial: T) => [T, (next: T) => void];
@@ -321,6 +374,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   if (hooks === null) return null;
   const { h, useStateHook, useEffectHook } = hooks;
   const locale = resolveWorkbenchLocale(props.locale ?? deps.locale);
+  if (readStandaloneContext(deps)) return null;
   // Top-level `useHeld` (host hook presence is a module constant in a
   // real page, so this runs unconditionally in the same order on every
   // render): `[]` subscribes no state members up front; the ready hold's
@@ -729,14 +783,16 @@ export interface BotComposerBadgeWrapperProps {
  * `Unknown bot session` refusal) or a session-less composer
  * (new-session screen) renders nothing — untouched. Pressing the
  * badge opens the memory side panel in this view's area
- * (`useSessionSide().open(token)`); outside a session area it falls
- * back to requesting the Bot's rollover.
+ * (`useSessionSide().open(token)`); outside a session area
+ * (`useSessionSide()` null/unavailable) the press is a safe NO-OP —
+ * it never falls back to requesting a rollover (PR #10 polish).
  */
 export function BotComposerBadgeWrapper(props: BotComposerBadgeWrapperProps, deps: WebWrapperDeps = {}): unknown {
   const hooks = resolveWrapperHooks(deps);
   if (hooks === null) return null;
   const { h, useStateHook, useEffectHook } = hooks;
   const locale = resolveWorkbenchLocale(props.locale ?? deps.locale);
+  if (readStandaloneContext(deps)) return null;
   const sessionId = props.where?.session ?? props.session;
   // Top-level hooks (see the file head): `useHeld` first with `[]`
   // subscribed members, then the session-area opener.
@@ -773,19 +829,12 @@ export function BotComposerBadgeWrapper(props: BotComposerBadgeWrapperProps, dep
   }, [plain, sessionId]);
   if (sessionId === undefined) return null;
   const press = (): void => {
-    if (side !== undefined) {
-      // Member call on the side holder (`this` = side).
-      side.open(WorkbenchMemorySideToken);
-      return;
-    }
-    void (async () => {
-      try {
-        await callUi(plain, "requestBotRollover", { sessionId, reason: "manual" });
-        notifyWorkbenchRefresh();
-      } catch (caught) {
-        setError(errorText(caught));
-      }
-    })();
+    // No session side area (`useSessionSide()` null/unavailable):
+    // a safe no-op. The badge must never fall back to requesting a
+    // rollover — pressing it only ever opens the memory panel.
+    if (side === undefined) return;
+    // Member call on the side holder (`this` = side).
+    side.open(WorkbenchMemorySideToken);
   };
   const shownError = visibleError(error, holdErrorText(hold, locale));
   if (header === null && shownError === null) return null;
@@ -796,4 +845,813 @@ export function BotComposerBadgeWrapper(props: BotComposerBadgeWrapperProps, dep
     ...(header === null ? [] : [BotComposerBadge({ session: sessionId, header }, env)]),
     ...(shownError === null ? [] : [errorNode(h, shownError)]),
   );
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Standalone Workbench App (PR #10: `lihui.workbench.app`)
+// ---------------------------------------------------------------------------
+
+const WORKBENCH_APP_ICONS = [
+  "SearchIcon",
+  "FolderIcon",
+  "AddIcon",
+  "CloseIcon",
+  "ChevronRightIcon",
+  "ArchiveIcon",
+  "TerminalIcon",
+  "ArrowBackIcon",
+  "BoltIcon",
+  "DockToRightIcon",
+  "ChatBubbleIcon",
+  "DescriptionIcon",
+  "SmartToyIcon",
+  "LayersIcon",
+  "VisibilityIcon",
+  "CheckIcon",
+  "HistoryIcon",
+  "MenuBookIcon",
+  "InfoIcon",
+  "PolicyIcon",
+  "AutoAwesomeIcon",
+] as const;
+
+/** The `createWorkspaceAgentSession` result the wrapper selects after creation. */
+interface CreatedWorkspaceAgentSession {
+  sessionRecordId: string;
+  workspaceId: string;
+  title: string | null;
+}
+
+/**
+ * Selection shown by the app: the explicit user selection when it still
+ * exists in the snapshot, otherwise a derived default (first Bot, else the
+ * first Workspace Agent Session, else none). Exported for tests.
+ */
+export function effectiveWorkbenchSelection(
+  snapshot: WorkbenchSnapshot | null,
+  selection: WorkbenchSelection,
+): WorkbenchSelection {
+  if (snapshot === null) return selection;
+  if (selection.kind === "bot") {
+    for (const group of snapshot.workspaces) {
+      if (group.bots.some((view) => view.bot.botId === selection.botId)) return selection;
+    }
+  } else if (selection.kind === "worker") {
+    for (const group of snapshot.workspaces) {
+      const view = group.bots.find((candidate) => candidate.bot.botId === selection.botId);
+      if (view !== undefined && view.executions.some((exec) => exec.execId === selection.execId)) {
+        return selection;
+      }
+    }
+  } else if (selection.kind === "agent") {
+    for (const group of snapshot.workspaces) {
+      if (group.agentSessions.some((record) => record.sessionRecordId === selection.sessionRecordId)) {
+        return selection;
+      }
+    }
+  }
+  if (selection.kind === "workspace") {
+    for (const group of snapshot.workspaces) {
+      if (group.workspace.workspaceId === selection.workspaceId) return selection;
+    }
+  }
+  for (const group of snapshot.workspaces) {
+    const first = group.bots[0];
+    if (first !== undefined) return { kind: "bot", botId: first.bot.botId };
+  }
+  for (const group of snapshot.workspaces) {
+    const record = group.agentSessions[0];
+    if (record !== undefined) {
+      return { kind: "agent", workspaceId: record.workspaceId, sessionRecordId: record.sessionRecordId };
+    }
+  }
+  return { kind: "none" };
+}
+
+const WORKBENCH_LOCALE_STORAGE_KEY = "lihui.workbench.app-locale";
+
+/** The user's manually chosen app locale from `localStorage`, when available. */
+function storedWorkbenchLocale(): MessageLocale | null {
+  try {
+    const store = (globalThis as { localStorage?: { getItem?: unknown } }).localStorage;
+    if (store === undefined || typeof store.getItem !== "function") return null;
+    const value = (store.getItem as (key: string) => unknown)(WORKBENCH_LOCALE_STORAGE_KEY);
+    return value === "zh" || value === "en" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist a manual locale choice (best-effort; headless/SSR-safe). */
+function persistWorkbenchLocale(locale: MessageLocale): void {
+  try {
+    const store = (globalThis as { localStorage?: { setItem?: unknown } }).localStorage;
+    if (store === undefined || typeof store.setItem !== "function") return;
+    (store.setItem as (key: string, value: string) => void)(WORKBENCH_LOCALE_STORAGE_KEY, locale);
+  } catch {
+    // Storage unavailable (private mode/headless): the choice still
+    // applies for this page life via component state.
+  }
+}
+
+function detectWorkbenchTheme(): "light" | "dark" {
+  try {
+    const scope = globalThis as {
+      document?: { documentElement?: { dataset?: { theme?: string } } };
+      matchMedia?: (query: string) => { matches: boolean };
+    };
+    const hostTheme = scope.document?.documentElement?.dataset?.theme;
+    if (hostTheme === "dark" || hostTheme === "light") return hostTheme;
+    if (scope.matchMedia !== undefined && scope.matchMedia("(prefers-color-scheme: dark)").matches) {
+      return "dark";
+    }
+  } catch {
+    // Headless/test environments have no host theme; default to light.
+  }
+  return "light";
+}
+
+function uniqueWorkbenchSlug(base: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(base)) return base;
+  for (let n = 2; n < 1000; n += 1) {
+    const candidate = `${base}-${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return base;
+}
+
+function propsLocaleOf(props: unknown): string | undefined {
+  if (props === null || typeof props !== "object") return undefined;
+  const locale = (props as { locale?: unknown }).locale;
+  return typeof locale === "string" ? locale : undefined;
+}
+
+/**
+ * The standalone Workbench App component (registered via the official
+ * `appView` API — see `registerWorkbenchWeb`'s app companion in `ui.ts`).
+ * Same hook discipline as the Coding App wrappers: top-level hooks only,
+ * `held.plain` passed as a plain value into effects/handlers, Chord member
+ * calls preserved. Native Chat/Terminal/Files views are embedded from the
+ * host's composed `SessionParts` registry (Chat via the placed
+ * `SessionFrame`, Terminal/Files via the `pi.terminals.pane` /
+ * `pi.files.pane` side parts); when the peer/entry/session is unavailable
+ * the presentational center shows its graceful fallback panel instead.
+ */
+export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): unknown {
+  const hooks = resolveWrapperHooks(deps);
+  if (hooks === null) return null;
+  const { h, useStateHook, useEffectHook } = hooks;
+  const explicitLocale = propsLocaleOf(props) ?? deps.locale;
+  const [locale, setLocale] = useStateHook<MessageLocale>(
+    explicitLocale !== undefined
+      ? resolveWorkbenchLocale(explicitLocale)
+      : (storedWorkbenchLocale() ?? resolveWorkbenchLocale()),
+  );
+  const m = messages[locale];
+  const useHeldHook = deps.useHeld ?? realUseHeld;
+  const hold = useHeldHook === undefined ? undefined : useHeldHook(WorkbenchUiContract, {}, []);
+  const plain = plainOf(hold);
+  const useRegistryHook = deps.useRegistry ?? realUseRegistry;
+  // Composed `SessionParts` entries (host hook, top-level). Absent in
+  // headless/test rendering without an injected registry → fallback views.
+  const composedParts: unknown =
+    useRegistryHook === undefined ? undefined : useRegistryHook(SessionPartsToken);
+  const partEntries: readonly { slot?: unknown; part?: unknown; component?: unknown }[] =
+    Array.isArray(composedParts)
+      ? (composedParts as { slot?: unknown; part?: unknown; component?: unknown }[])
+      : [];
+
+  const [snapshot, setSnapshot] = useStateHook<WorkbenchSnapshot | null>(null);
+  const [search, setSearch] = useStateHook("");
+  const [wsFilter, setWsFilter] = useStateHook<string | null>(null);
+  const [showBotSessions, setShowBotSessions] = useStateHook(true);
+  const [expandedBots, setExpandedBots] = useStateHook<readonly string[]>([]);
+  const [selection, setSelection] = useStateHook<WorkbenchSelection>({ kind: "none" });
+  const [mode, setMode] = useStateHook<WorkbenchAppMode>("chat");
+  const [inspTab, setInspTab] = useStateHook<WorkbenchAppInspTab>("tasks");
+  const [memTab, setMemTab] = useStateHook<WorkbenchAppMemTab>("cog");
+  const [inspectorOpen, setInspectorOpen] = useStateHook(true);
+  const [theme, setTheme] = useStateHook<"light" | "dark">(detectWorkbenchTheme());
+  const [header, setHeader] = useStateHook<BotHeaderView | null>(null);
+  const [conventions, setConventions] = useStateHook<ConventionsView | null>(null);
+  const [conventionsDraft, setConventionsDraft] = useStateHook<string | null>(null);
+  // Scratch owner of the conventions draft (mutated in the memory effect;
+  // never setState'd, so it never re-renders): the draft is cleared only
+  // when this owner stops matching the selected Bot.
+  const [draftOwner] = useStateHook<{ botId: string | null }>({ botId: null });
+  const [cognition, setCognition] = useStateHook<CognitionPanelView | null>(null);
+  const [selectedHistoryName, setSelectedHistoryName] = useStateHook("");
+  const [pendingChecksDone, setPendingChecksDone] = useStateHook<readonly string[]>([]);
+  const [handoffBotId, setHandoffBotId] = useStateHook("");
+  const [confirmingArchiveFor, setConfirmingArchiveFor] = useStateHook<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useStateHook(false);
+  const [paletteQuery, setPaletteQuery] = useStateHook("");
+  const [paletteHighlight, setPaletteHighlight] = useStateHook(0);
+  const [modal, setModal] = useStateHook<WorkbenchAppModal>(null);
+  const [modalValues, setModalValues] = useStateHook<WorkbenchAppModalValues>(initialWorkbenchAppModalValues);
+  const [error, setError] = useStateHook<string | null>(null);
+  const [notice, setNotice] = useStateHook<string | null>(null);
+  const [rolloverNotice, setRolloverNotice] = useStateHook<string | null>(null);
+  const [mainConversation, setMainConversation] = useStateHook<string | undefined>(undefined);
+  const [refreshTick, setRefreshTick] = useStateHook(0);
+
+  const effectiveSelection = effectiveWorkbenchSelection(snapshot, selection);
+  const botView = selectedBotView(snapshot, effectiveSelection);
+  const agentSel = selectedAgentSession(snapshot, effectiveSelection);
+  const agentRecord = agentSel?.record ?? null;
+
+  useEffectHook(() => {
+    let live = true;
+    void (async () => {
+      if (plain === null) return;
+      try {
+        const next = await callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {});
+        if (!live) return;
+        setSnapshot(next);
+        setError(null);
+      } catch (caught) {
+        if (live) setError(errorText(caught));
+      }
+    })();
+    const unsubscribe = subscribeWorkbenchRefresh(() => {
+      setRefreshTick(refreshTick + 1);
+    });
+    return () => {
+      live = false;
+      unsubscribe();
+    };
+  }, [plain, refreshTick]);
+
+  // Bot header / conventions / cognition for the selected Bot (or a Worker
+  // session's source Bot), mirroring the side panel. Independent Workspace
+  // Agent Sessions never enter this effect (no Bot memory attached).
+  const memoryBotId = botView?.bot.botId ?? null;
+  const memorySessionId = botView?.bot.sessionId ?? null;
+  useEffectHook(() => {
+    // Clear the conventions draft ONLY when the selected Bot changes (or a
+    // save succeeds, in `saveConventions`): a background `refreshTick`
+    // re-runs this effect with the same Bot and must never overwrite text
+    // the user is actively typing.
+    if (draftOwner.botId !== memoryBotId) {
+      draftOwner.botId = memoryBotId;
+      setConventionsDraft(null);
+    }
+    let live = true;
+    void (async () => {
+      if (plain === null || memoryBotId === null) {
+        setHeader(null);
+        setConventions(null);
+        setCognition(null);
+        return;
+      }
+      try {
+        const [nextConventions, nextCognition] = await Promise.all([
+          callUi<ConventionsView>(plain, "readConventions", { botId: memoryBotId }),
+          callUi<CognitionPanelView>(plain, "cognitionPanel", { botId: memoryBotId }),
+        ]);
+        if (!live) return;
+        setConventions(nextConventions);
+        setCognition(nextCognition);
+        if (memorySessionId !== null) {
+          const nextHeader = await callUi<BotHeaderView>(plain, "botHeader", { sessionId: memorySessionId });
+          if (live) setHeader(nextHeader ?? null);
+        } else {
+          setHeader(null);
+        }
+      } catch (caught) {
+        if (live) setError(errorText(caught));
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [plain, memoryBotId, memorySessionId, refreshTick]);
+
+  const refresh = (): void => {
+    setRefreshTick(refreshTick + 1);
+  };
+
+  const runGuarded = async (run: () => Promise<void>): Promise<void> => {
+    try {
+      await run();
+    } catch (caught) {
+      setError(errorText(caught));
+    }
+  };
+
+  const findBotView = (botId: string): WorkbenchBotView | null => {
+    if (snapshot === null) return null;
+    for (const group of snapshot.workspaces) {
+      const found = group.bots.find((view) => view.bot.botId === botId);
+      if (found !== undefined) return found;
+    }
+    return null;
+  };
+
+  const selectBot = (botId: string): void => {
+    setConfirmingArchiveFor(null);
+    const view = findBotView(botId);
+    if (view === null) return;
+    if (view.bot.sessionId === null) {
+      // Auto-initialize the Bot's main session (mirrors the Coding rail).
+      void runGuarded(async () => {
+        await callUi(plain, "ensureBotSession", { botId });
+        setSelection({ kind: "bot", botId });
+        refresh();
+      });
+      return;
+    }
+    setSelection({ kind: "bot", botId });
+  };
+
+  const selectAgentByRecord = (sessionRecordId: string): void => {
+    setSelection({ kind: "agent", workspaceId: agentRecord?.workspaceId ?? "", sessionRecordId });
+    // Resolve the owning workspace from the snapshot (selection carries it
+    // for breadcrumb/context; `selectedAgentSession` matches by record id).
+    if (snapshot !== null) {
+      for (const group of snapshot.workspaces) {
+        if (group.agentSessions.some((record) => record.sessionRecordId === sessionRecordId)) {
+          setSelection({
+            kind: "agent",
+            workspaceId: group.workspace.workspaceId,
+            sessionRecordId,
+          });
+          return;
+        }
+      }
+    }
+  };
+
+  const openMode = (next: WorkbenchAppMode): void => {
+    setMode(next);
+    setMainConversation(undefined);
+  };
+
+  const isAbsoluteDir = (dir: string): boolean => dir.startsWith("/") || dir.startsWith("~");
+
+  const submitModal = (): void => {
+    if (modal === null || snapshot === null) return;
+    if (modal.kind === "newWorkspace") {
+      const name = modalValues.workspaceName.trim();
+      const dir = modalValues.workspaceDir.trim();
+      if (name === "" || dir === "") return;
+      if (!isAbsoluteDir(dir)) {
+        setError(m.errAbsolutePath);
+        return;
+      }
+      if (snapshot.workspaces.some((group) => group.workspace.name === name)) {
+        setError(m.errDuplicateWorkspace);
+        return;
+      }
+      const workspaceId = uniqueWorkbenchSlug(
+        slugifyWorkbenchId(name),
+        new Set(snapshot.workspaces.map((group) => group.workspace.workspaceId)),
+      );
+      void runGuarded(async () => {
+        await callUi(plain, "createWorkspace", { input: { workspaceId, name, dir } });
+        setNotice(`${m.createdWorkspace} ${name}`);
+        setModal(null);
+        setModalValues(initialWorkbenchAppModalValues);
+        setSelection({ kind: "workspace", workspaceId });
+        setWsFilter(workspaceId);
+        refresh();
+      });
+      return;
+    }
+    if (modal.kind === "newBot") {
+      const botName = modalValues.botName.trim();
+      if (botName === "") return;
+      const allBots = snapshot.workspaces.flatMap((group) => group.bots);
+      if (allBots.some((view) => view.bot.name === botName)) {
+        setError(m.errDuplicateBot);
+        return;
+      }
+      const botId = uniqueWorkbenchSlug(
+        slugifyWorkbenchId(botName),
+        new Set(allBots.map((view) => view.bot.botId)),
+      );
+      if (modal.mode === "existing") {
+        const workspaceId =
+          modalValues.workspacePick || snapshot.workspaces[0]?.workspace.workspaceId || "";
+        if (workspaceId === "") return;
+        void runGuarded(async () => {
+          await callUi(plain, "createBot", { input: { bot: { botId, name: botName, workspaceId } } });
+          setNotice(`${m.createdBot} ${botName}`);
+          setModal(null);
+          setSelection({ kind: "bot", botId });
+          refresh();
+        });
+        return;
+      }
+      const wsName = modalValues.workspaceName.trim();
+      const dir = modalValues.workspaceDir.trim();
+      if (wsName === "" || dir === "") return;
+      if (!isAbsoluteDir(dir)) {
+        setError(m.errAbsolutePath);
+        return;
+      }
+      if (snapshot.workspaces.some((group) => group.workspace.name === wsName)) {
+        setError(m.errDuplicateWorkspace);
+        return;
+      }
+      const workspaceId = uniqueWorkbenchSlug(
+        slugifyWorkbenchId(wsName),
+        new Set(snapshot.workspaces.map((group) => group.workspace.workspaceId)),
+      );
+      void runGuarded(async () => {
+        await callUi(plain, "createBot", {
+          input: { bot: { botId, name: botName, workspaceId }, workspace: { workspaceId, name: wsName, dir } },
+        });
+        setNotice(`${m.createdBot} ${botName}`);
+        setModal(null);
+        setSelection({ kind: "bot", botId });
+        refresh();
+      });
+      return;
+    }
+    const workspaceId = modal.workspaceId;
+    const title = modalValues.sessionTitle.trim();
+    void runGuarded(async () => {
+      const created = (await callUi(plain, "createWorkspaceAgentSession", {
+        input: { workspaceId, title: title === "" ? null : title },
+      })) as CreatedWorkspaceAgentSession | null;
+      if (created !== null) {
+        setNotice(created.title !== null ? `${m.createdSession}: ${created.title}` : m.createdSession);
+        setSelection({ kind: "agent", workspaceId, sessionRecordId: created.sessionRecordId });
+      }
+      setModal(null);
+      setModalValues(initialWorkbenchAppModalValues);
+      refresh();
+    });
+  };
+
+  const setLocaleAndPersist = (next: MessageLocale): void => {
+    setLocale(next);
+    persistWorkbenchLocale(next);
+  };
+
+  const saveConventions = (botId: string, content: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "saveConventions", { botId, content });
+      setConventionsDraft(null);
+      refresh();
+    });
+  };
+
+  const rollbackCognition = (botId: string, historyName: string): void => {
+    if (historyName === "") return;
+    void runGuarded(async () => {
+      await callUi(plain, "rollbackCognition", { botId, historyName });
+      setNotice(m.rolledBackMsg);
+      setSelectedHistoryName("");
+      refresh();
+    });
+  };
+
+  const requestRollover = (sessionId: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "requestBotRollover", { sessionId, reason: "manual" });
+      setRolloverNotice(
+        header !== null
+          ? `${m.rolloverDone} · ${m.part} ${header.part} · ${m.epoch} ${header.epoch}`
+          : m.rolloverDone,
+      );
+      refresh();
+    });
+  };
+
+  const cancelDelegation = (botId: string, execId: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "cancelDelegation", { botId, execId });
+      refresh();
+    });
+  };
+
+  /** First tap on 归档会话 only arms the in-app confirmation (no RPC yet). */
+  const requestArchiveAgent = (sessionRecordId: string): void => {
+    setConfirmingArchiveFor(sessionRecordId);
+  };
+
+  const cancelArchiveAgent = (): void => {
+    setConfirmingArchiveFor(null);
+  };
+
+  /**
+   * Confirmed archive: archive the record, then STAY in its workspace —
+   * select the next remaining active Agent Session there, or that
+   * workspace's empty/overview state — and reset the centre tab to Chat.
+   */
+  const confirmArchiveAgent = (sessionRecordId: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "archiveWorkspaceAgentSession", { sessionRecordId });
+      setNotice(m.archivedSession);
+      setConfirmingArchiveFor(null);
+      const group = snapshot?.workspaces.find((candidate) =>
+        candidate.agentSessions.some((record) => record.sessionRecordId === sessionRecordId),
+      );
+      const workspaceId = group?.workspace.workspaceId ?? agentRecord?.workspaceId ?? null;
+      const remaining = group?.agentSessions.find(
+        (record) => record.sessionRecordId !== sessionRecordId && record.status === "active",
+      );
+      if (workspaceId !== null && remaining !== undefined) {
+        setSelection({ kind: "agent", workspaceId, sessionRecordId: remaining.sessionRecordId });
+      } else if (workspaceId !== null) {
+        setSelection({ kind: "workspace", workspaceId });
+        setWsFilter(workspaceId);
+      } else {
+        setSelection({ kind: "none" });
+      }
+      setMode("chat");
+      setMainConversation(undefined);
+      refresh();
+    });
+  };
+
+  const selectWorkspace = (workspaceId: string): void => {
+    setConfirmingArchiveFor(null);
+    setSelection({ kind: "workspace", workspaceId });
+    setWsFilter(workspaceId);
+  };
+
+  const handOffAgent = (sessionRecordId: string, botId: string | null): void => {
+    void runGuarded(async () => {
+      const result = (await callUi(plain, "handOffAgentSessionToBot", {
+        sessionRecordId,
+        botId,
+      })) as { botId?: unknown; botName?: unknown } | null;
+      const resultBotId = typeof result?.botId === "string" ? result.botId : (botId ?? "");
+      const resultBotName = typeof result?.botName === "string" ? result.botName : "";
+      setNotice(resultBotName === "" ? m.handedOffTo : `${m.handedOffTo} ${resultBotName}`);
+      if (resultBotId !== "") setSelection({ kind: "bot", botId: resultBotId });
+      refresh();
+    });
+  };
+
+  const allPaletteItems = workbenchPaletteItems(snapshot, effectiveSelection, { locale });
+  const paletteItems = filterWorkbenchPaletteItems(allPaletteItems, paletteQuery);
+
+  const runPaletteItem = (id: string): void => {
+    setPaletteOpen(false);
+    setPaletteQuery("");
+    setPaletteHighlight(0);
+    if (id === "new-workspace") {
+      setModal({ kind: "newWorkspace" });
+      setModalValues(initialWorkbenchAppModalValues);
+    } else if (id === "new-bot") {
+      setModal({ kind: "newBot", mode: snapshot !== null && snapshot.workspaces.length > 0 ? "existing" : "new" });
+      setModalValues({
+        ...initialWorkbenchAppModalValues,
+        workspacePick: snapshot?.workspaces[0]?.workspace.workspaceId ?? "",
+      });
+    } else if (id === "toggle-bot-sessions") {
+      setShowBotSessions(!showBotSessions);
+    } else if (id === "toggle-locale") {
+      setLocaleAndPersist(locale === "zh" ? "en" : "zh");
+    } else if (id === "toggle-theme") {
+      setTheme(theme === "dark" ? "light" : "dark");
+    } else if (id === "toggle-inspector") {
+      setInspectorOpen(!inspectorOpen);
+    } else if (id === "edit-conventions") {
+      setInspectorOpen(true);
+      setInspTab("memory");
+      setMemTab("conv");
+    } else if (id === "open-tasks" || id === "open-memory" || id === "open-session") {
+      setInspectorOpen(true);
+      setInspTab(id === "open-tasks" ? "tasks" : id === "open-memory" ? "memory" : "session");
+    } else if (id === "new-agent-session") {
+      const target =
+        agentRecord?.workspaceId ?? snapshot?.workspaces[0]?.workspace.workspaceId ?? null;
+      if (target !== null) {
+        setModal({ kind: "newAgentSession", workspaceId: target });
+        setModalValues(initialWorkbenchAppModalValues);
+      } else {
+        setModal({ kind: "newWorkspace" });
+        setModalValues(initialWorkbenchAppModalValues);
+      }
+    } else if (id.startsWith("bot:")) {
+      selectBot(id.slice("bot:".length));
+    } else if (id.startsWith("agent:")) {
+      selectAgentByRecord(id.slice("agent:".length));
+    } else if (id.startsWith("workspace:")) {
+      selectWorkspace(id.slice("workspace:".length));
+    }
+  };
+
+  useEffectHook(() => {
+    const doc = (globalThis as { document?: { addEventListener?: unknown; removeEventListener?: unknown } }).document;
+    if (doc === undefined || typeof doc.addEventListener !== "function" || typeof doc.removeEventListener !== "function") {
+      return undefined;
+    }
+    const add = doc.addEventListener.bind(doc) as (type: string, handler: (e: never) => void) => void;
+    const remove = doc.removeEventListener.bind(doc) as (type: string, handler: (e: never) => void) => void;
+    const handler = (event: {
+      key: string;
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      preventDefault?: () => void;
+    }): void => {
+      const mod = event.ctrlKey === true || event.metaKey === true;
+      if (mod && event.key.toLowerCase() === "k") {
+        event.preventDefault?.();
+        setPaletteOpen(!paletteOpen);
+        setPaletteHighlight(0);
+        return;
+      }
+      if (!paletteOpen) return;
+      if (event.key === "Escape") {
+        setPaletteOpen(false);
+        setPaletteQuery("");
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault?.();
+        if (paletteItems.length > 0) setPaletteHighlight((paletteHighlight + 1) % paletteItems.length);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault?.();
+        if (paletteItems.length > 0) {
+          setPaletteHighlight((paletteHighlight - 1 + paletteItems.length) % paletteItems.length);
+        }
+      } else if (event.key === "Enter") {
+        const item = paletteItems[paletteHighlight] ?? paletteItems[0];
+        if (item !== undefined) runPaletteItem(item.id);
+      }
+    };
+    add("keydown", handler as never);
+    return () => remove("keydown", handler as never);
+  }, [paletteOpen, paletteItems, paletteHighlight, snapshot, showBotSessions, theme, inspectorOpen]);
+
+  // -- native Pi Roam views (Chat / Terminal / Files) -------------------------
+
+  let nativeSessionId: string | null = null;
+  if (effectiveSelection.kind === "agent") {
+    nativeSessionId = agentRecord?.sessionId ?? null;
+  } else if (effectiveSelection.kind === "worker" && botView !== null) {
+    const exec = botView.executions.find((candidate) => candidate.execId === effectiveSelection.execId);
+    nativeSessionId = exec?.execSession ?? null;
+  } else {
+    nativeSessionId = botView?.bot.sessionId ?? null;
+  }
+
+  let nativeView: unknown = null;
+  if (nativeSessionId !== null) {
+    if (mode === "chat") {
+      const frameToken = deps.sessionFrameToken ?? SessionFrameToken;
+      if (frameToken !== null && frameToken !== undefined) {
+        nativeView = h(frameToken as never, { session: nativeSessionId, key: nativeSessionId });
+      }
+    } else {
+      const part = mode === "terminal" ? (deps.terminalsPart ?? TerminalsPanePart) : (deps.filesPart ?? FilesPanePart);
+      const entry = partEntries.find((candidate) => candidate.slot === "side" && candidate.part === part);
+      const component = entry?.component;
+      if (typeof component === "function" || (component !== null && typeof component === "object")) {
+        const pane = h(component as never, {
+          session: nativeSessionId,
+          conversation: mainConversation,
+          piece: [] as string[],
+          onPiece: (): void => undefined,
+          key: `${mode}:${nativeSessionId}`,
+        });
+        if (mode === "terminal") {
+          nativeView = pane;
+        } else {
+          const tell = deps.mainConversationOf ?? realMainConversationOf;
+          const capture =
+            tell === null || tell === undefined
+              ? null
+              : h(tell as never, {
+                  session: nativeSessionId,
+                  onTold: (told: { main?: unknown } | null): void => {
+                    const next = typeof told?.main === "string" ? told.main : undefined;
+                    if (next !== mainConversation) setMainConversation(next);
+                  },
+                });
+          nativeView = capture === null ? pane : [capture, pane];
+        }
+      }
+    }
+  }
+
+  const icons: Record<string, unknown> = {};
+  for (const name of WORKBENCH_APP_ICONS) {
+    const icon = workbenchWebIcon(name);
+    if (icon !== undefined) icons[name] = icon;
+  }
+
+  const renderedTree = WorkbenchApp(
+    {
+      locale,
+      theme,
+      snapshot,
+      search,
+      wsFilter,
+      showBotSessions,
+      expandedBots,
+      selection: effectiveSelection,
+      mode,
+      inspTab,
+      memTab,
+      inspectorOpen,
+      header,
+      conventions,
+      conventionsDraft,
+      cognition,
+      selectedHistoryName,
+      pendingChecksDone,
+      handoffBotId,
+      confirmingArchiveRecordId: confirmingArchiveFor,
+      paletteOpen,
+      paletteQuery,
+      paletteHighlight,
+      paletteItems,
+      modal,
+      modalValues,
+      error,
+      notice,
+      rolloverNotice,
+      nativeView,
+      homeHref: deps.homeHref ?? workbenchHomeHref(),
+    },
+    {
+      h,
+      locale,
+      icons,
+      onSearch: setSearch,
+      onToggleBotSessions: () => setShowBotSessions(!showBotSessions),
+      onOpenNewWorkspace: () => {
+        setModal({ kind: "newWorkspace" });
+        setModalValues(initialWorkbenchAppModalValues);
+      },
+      onOpenNewBot: () => {
+        setModal({ kind: "newBot", mode: snapshot !== null && snapshot.workspaces.length > 0 ? "existing" : "new" });
+        setModalValues({
+          ...initialWorkbenchAppModalValues,
+          workspacePick: snapshot?.workspaces[0]?.workspace.workspaceId ?? "",
+        });
+      },
+      onOpenNewAgentSession: (workspaceId) => {
+        setModal({ kind: "newAgentSession", workspaceId });
+        setModalValues(initialWorkbenchAppModalValues);
+      },
+      onSelectBot: selectBot,
+      onSelectWorker: (botId, execId) => setSelection({ kind: "worker", botId, execId }),
+      onSelectAgentSession: selectAgentByRecord,
+      onArchiveAgentSession: requestArchiveAgent,
+      onConfirmArchive: confirmArchiveAgent,
+      onCancelArchive: cancelArchiveAgent,
+      onSelectWorkspace: selectWorkspace,
+      onToggleWorkspaceFilter: (workspaceId) =>
+        setWsFilter(wsFilter === workspaceId ? null : workspaceId),
+      onClearWorkspaceFilter: () => setWsFilter(null),
+      onToggleBotWorkers: (botId) =>
+        setExpandedBots(
+          expandedBots.includes(botId)
+            ? expandedBots.filter((id) => id !== botId)
+            : [...expandedBots, botId],
+        ),
+      onMode: openMode,
+      onInspTab: setInspTab,
+      onMemTab: setMemTab,
+      onToggleInspector: () => setInspectorOpen(!inspectorOpen),
+      onToggleTheme: () => setTheme(theme === "dark" ? "light" : "dark"),
+      onSetLocale: setLocaleAndPersist,
+      onOpenPalette: () => {
+        setPaletteOpen(true);
+        setPaletteHighlight(0);
+      },
+      onPaletteQuery: (query) => {
+        setPaletteQuery(query);
+        setPaletteHighlight(0);
+      },
+      onPaletteRun: runPaletteItem,
+      onPaletteIndex: setPaletteHighlight,
+      onClosePalette: () => {
+        setPaletteOpen(false);
+        setPaletteQuery("");
+      },
+      onSaveConventions: saveConventions,
+      onConventionsDraft: (content) => setConventionsDraft(content),
+      onSelectHistory: (name) => setSelectedHistoryName(name),
+      onRollbackCognition: rollbackCognition,
+      onRollover: requestRollover,
+      onCancelDelegation: cancelDelegation,
+      onTogglePendingCheck: (checkId) =>
+        setPendingChecksDone(
+          pendingChecksDone.includes(checkId)
+            ? pendingChecksDone.filter((id) => id !== checkId)
+            : [...pendingChecksDone, checkId],
+        ),
+      onHandoffBotChange: setHandoffBotId,
+      onHandOffAgentSession: handOffAgent,
+      onModalField: (field, value) => setModalValues({ ...modalValues, [field]: value }),
+      onModalMode: (modeValue) => {
+        if (modal !== null && modal.kind === "newBot") setModal({ kind: "newBot", mode: modeValue });
+      },
+      onSubmitModal: submitModal,
+      onCloseModal: () => setModal(null),
+    },
+  );
+  // Everything mounted below this root (the placed SessionFrame's Bot
+  // header item, memory side pane and composer badge) reads this
+  // context and stands down; the app's own inspector owns that state.
+  return h(WorkbenchStandaloneProvider as never, { value: true }, renderedTree);
 }
