@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { MEMORY_TOOL_NAMES, WorkbenchBridgeContract } from "../contract.ts";
+import { DELEGATION_TOOL_NAMES, MEMORY_TOOL_NAMES, WorkbenchBridgeContract } from "../contract.ts";
 import {
   HarnessPlugins,
   SessionHarness,
@@ -160,6 +160,9 @@ describe("beforeRequest memory injection", () => {
           releaseStewardOperation: () => Promise.reject(new Error("unused")),
           completeCompaction: () => Promise.reject(new Error("unused")),
           completeRollover: () => Promise.reject(new Error("unused")),
+          delegateToAgent: () => Promise.reject(new Error("unused")),
+          checkDelegation: () => Promise.reject(new Error("unused")),
+          cancelDelegation: () => Promise.reject(new Error("unused")),
         },
         harness: new FakeHarness(new FakeConversation(sessionId, [SYSTEM, USER])),
       });
@@ -250,18 +253,21 @@ describe("beforeRequest memory injection", () => {
 });
 
 describe("memory tool registration and scoping", () => {
-  it("registers the 4 read-only tools + memory_bookmark as extension tools scoped by session", async () => {
+  it("registers the 4 read-only tools + memory_bookmark + delegation tools as extension tools scoped by session", async () => {
     const tmp = createTempWorkbench();
     try {
       const { worker, sessionId, eventId } = await setupPlanner(tmp);
       const tools = worker.extension().tools ?? [];
-      assert.deepEqual(tools.map((tool) => tool.name), [...MEMORY_TOOL_NAMES]);
+      assert.deepEqual(tools.map((tool) => tool.name), [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES]);
       assert.deepEqual(tools.map((tool) => tool.name), [
         "memory_search",
         "memory_read",
         "memory_episodes",
         "memory_query",
         "memory_bookmark",
+        "delegate_to_agent",
+        "check_delegation",
+        "cancel_delegation",
       ]);
       for (const tool of tools) {
         assert.equal(tool.parameters.type, "object");
@@ -444,7 +450,7 @@ describe("worker facet wiring (real chord shape)", () => {
       );
       assert.deepEqual(
         extensions[0]?.tools?.map((tool) => tool.name),
-        [...MEMORY_TOOL_NAMES],
+        [...MEMORY_TOOL_NAMES, ...DELEGATION_TOOL_NAMES],
       );
 
       // End-to-end across the contract boundary: beforeRequest injects via

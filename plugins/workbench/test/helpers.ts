@@ -13,6 +13,12 @@ import type {
   MakeWorkspaceInput,
   Message,
   SessionAgent,
+  SessionControl,
+  SessionControlAnswerInput,
+  SessionControlAnswerResult,
+  SessionControlAuthor,
+  SessionControlSendInput,
+  SessionControlStopInput,
   SessionHost,
   SetCompactionInput,
   SettledTask,
@@ -68,17 +74,95 @@ export class FakeSessionAgent implements SessionAgent {
   }
 }
 
+/**
+ * A `SessionControl` fake modelling the real contract's idempotency:
+ * sends are deduped by author + `requestId` (retries are placed once,
+ * `sendCalls` counts attempts, `inputs` counts logical placements).
+ * Tests script `answer` via `setAnswer*`; `sendError`/`answerError`
+ * make the next calls throw (crash/delivery-failure simulation).
+ */
+export class FakeSessionControl implements SessionControl {
+  readonly sendCalls: SessionControlSendInput[] = [];
+  readonly inputs: SessionControlSendInput[] = [];
+  readonly answerCalls: Array<SessionControlAnswerInput | undefined> = [];
+  readonly stopCalls: Array<SessionControlStopInput | undefined> = [];
+  sendError: Error | null = null;
+  answerError: Error | null = null;
+  answerValue: SessionControlAnswerResult = { state: "working", answers: [] };
+  private readonly seen = new Set<string>();
+  readonly sessionId: string;
+
+  constructor(sessionId: string) {
+    this.sessionId = sessionId;
+  }
+
+  /** Script an idle final answer authored by the last placed input (the real `answer()` author rule). */
+  setAnswerText(text: string, at = Date.now()): void {
+    const author: SessionControlAuthor =
+      this.inputs[this.inputs.length - 1]?.author ?? { kind: "plugin", plugin: "lihui.workbench", name: "Workbench" };
+    this.answerValue = { state: "idle", answers: [{ text, at, author }] };
+  }
+
+  setAnswerResult(result: SessionControlAnswerResult): void {
+    this.answerValue = result;
+  }
+
+  async send(input: SessionControlSendInput): Promise<null> {
+    this.sendCalls.push(input);
+    if (this.sendError) throw this.sendError;
+    const authorKey =
+      input.author.kind === "plugin"
+        ? `plugin:${input.author.plugin}`
+        : input.author.kind === "agent"
+          ? `agent:${input.author.session}`
+          : input.author.kind === "person"
+            ? `person:${input.author.person}`
+            : `conversation:${input.author.conversation}`;
+    const key = `${authorKey}:${input.conversation ?? "main"}:${input.requestId}`;
+    if (!this.seen.has(key)) {
+      this.seen.add(key);
+      this.inputs.push(input);
+    }
+    return null;
+  }
+
+  async answer(input?: SessionControlAnswerInput): Promise<SessionControlAnswerResult> {
+    this.answerCalls.push(input);
+    if (this.answerError) throw this.answerError;
+    return this.answerValue;
+  }
+
+  async stop(input?: SessionControlStopInput): Promise<{ stopped: boolean }> {
+    this.stopCalls.push(input);
+    const wasWorking = this.answerValue.state === "working" || this.answerValue.run === "busy";
+    if (this.answerValue.state === "working") {
+      this.answerValue = { ...this.answerValue, state: "idle", run: "stopped" };
+    }
+    return { stopped: wasWorking };
+  }
+
+  /** Logical inputs placed with this requestId (0 or 1 under dedupe). */
+  inputsWithRequestId(requestId: string): SessionControlSendInput[] {
+    return this.inputs.filter((input) => input.requestId === requestId);
+  }
+}
+
 export interface FakeSessionHost {
   host: SessionHost;
   agents: Map<string, FakeSessionAgent>;
+  controls: Map<string, FakeSessionControl>;
   makeWorkspaceCalls: MakeWorkspaceInput[];
+  /** When set, `makeWorkspace` records the call then throws it (crash-before-create simulation). */
+  makeWorkspaceError: Error | null;
   agentFor(sessionId: string): FakeSessionAgent;
+  controlFor(sessionId: string): FakeSessionControl;
 }
 
 export function createFakeSessionHost(
   respond?: (sessionId: string) => SessionAgent | undefined,
 ): FakeSessionHost {
   const agents = new Map<string, FakeSessionAgent>();
+  const controls = new Map<string, FakeSessionControl>();
   const makeWorkspaceCalls: MakeWorkspaceInput[] = [];
   const agentFor = (sessionId: string): FakeSessionAgent => {
     let agent = agents.get(sessionId);
@@ -88,14 +172,29 @@ export function createFakeSessionHost(
     }
     return agent;
   };
-  return {
+  const controlFor = (sessionId: string): FakeSessionControl => {
+    let control = controls.get(sessionId);
+    if (!control) {
+      control = new FakeSessionControl(sessionId);
+      controls.set(sessionId, control);
+    }
+    return control;
+  };
+  const fake: FakeSessionHost = {
     agents,
+    controls,
     makeWorkspaceCalls,
+    makeWorkspaceError: null,
     agentFor,
+    controlFor,
     host: {
       async makeWorkspace(input: MakeWorkspaceInput): Promise<{ sessionId: string }> {
         makeWorkspaceCalls.push(input);
+        if (fake.makeWorkspaceError) throw fake.makeWorkspaceError;
         return { sessionId: `sess-${makeWorkspaceCalls.length}` };
+      },
+      sessionControl(sessionId: string): SessionControl {
+        return controlFor(sessionId);
       },
       sessionAgent(sessionId: string): SessionAgent | undefined {
         return respond ? respond(sessionId) : agentFor(sessionId);
@@ -105,6 +204,7 @@ export function createFakeSessionHost(
       },
     },
   };
+  return fake;
 }
 
 /**

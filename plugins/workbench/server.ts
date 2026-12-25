@@ -13,10 +13,26 @@
 // (reverse-resolved in the registry); steward decisions are evaluated
 // here (sole writer of `bot_sessions`/`parts`/episodes/operations) and
 // executed by the worker.
+//
+// PR-5: Bot-to-agent delegation. `delegate_to_agent` persists the
+// `delegations` row (`creating`, request_id = exec_id) and the brief
+// event BEFORE any host side effect, then creates the execution
+// session (`makeWorkspace` bound to the target workspace's directory,
+// `shared: false`) and dispatches via `SessionControl.send`. A
+// serialized reconciler (`reconcileDelegations`, timer-backed by
+// `startDelegationReconciler`, also run on startup) recovers `creating`
+// rows, finishes `running` rows from `SessionControl.answer`, and
+// delivers each terminal summary to the Bot exactly once
+// (`requestId = "result:" + exec_id`, `delivered` flipped only after
+// the send succeeds). `cancelled` is a lock reconciliation never breaks.
 
 import {
   openMemory,
   type BotSessionRecord,
+  type DelegationRecord,
+  type DelegationRole,
+  type DelegationStatus,
+  type DelegationTerminalStatus,
   type ListEpisodesInput,
   type Memory,
   type MemoryQueryInput,
@@ -31,8 +47,14 @@ import {
 import {
   MEMORY_TOOL_NAMES,
   type BotRecord,
+  type CancelDelegationInput,
+  type CheckDelegationInput,
+  type CheckDelegationResult,
   type CompleteCompactionInput,
   type CompleteRolloverInput,
+  type DelegateToAgentInput,
+  type DelegationResult,
+  type DelegationView,
   type MemoryBookmarkInput,
   type MemoryBookmarkResult,
   type MemoryToolInput,
@@ -52,8 +74,12 @@ import {
   defineFacet,
   type Facet,
   type FacetHost,
+  type SessionControlAnswerRecord,
+  type SessionControlAnswerResult,
+  type SessionControlAuthor,
   type SessionHost,
 } from "./host.ts";
+import { workbenchPlugin } from "./plugin.ts";
 import { WorkbenchStore } from "./store.ts";
 
 /** How long a timer-sweep `onBotIdle` notification suppresses repeats for the same operation. */
@@ -112,12 +138,82 @@ export interface IdleBotSweepInput {
   metrics?: Readonly<Record<string, StewardInput>> | undefined;
 }
 
+/** One delegation's outcome in a reconciliation sweep. */
+export interface ReconcileDelegationOutcome {
+  execId: string;
+  botId: string;
+  /** Status after this sweep (terminal rows report their terminal status). */
+  status: DelegationStatus;
+  /** What this sweep did: dispatched a recovered brief, finished, delivered, or left it unchanged. */
+  action: "dispatched" | "done" | "failed" | "stopped" | "delivered" | "unchanged";
+  delivered: boolean;
+  error: string | null;
+}
+
+/** The result of one `reconcileDelegations()` sweep. */
+export interface ReconcileDelegationsResult {
+  scanned: number;
+  outcomes: ReconcileDelegationOutcome[];
+}
+
+/** The plugin author every server-placed `SessionControl` input carries. */
+export function workbenchSessionAuthor(): SessionControlAuthor {
+  return { kind: "plugin", plugin: workbenchPlugin.name, name: "Workbench" };
+}
+
+/** Collapse whitespace and truncate to a concise one-line summary (never a raw log/diff dump). */
+export function conciseDelegationSummary(text: string, max = 500): string {
+  const collapsed = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (collapsed.length <= max) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/**
+ * Whether a `SessionControl.answer` record is the final answer to OUR
+ * dispatched brief. Real answers carry the author of the input they
+ * followed: a plugin author for `lihui.workbench` matches outright.
+ * With no author, the timestamp must not precede the delegation's
+ * creation (an answer stamped earlier belongs to an earlier input).
+ */
+export function delegationAnswerMatches(
+  answer: SessionControlAnswerRecord,
+  delegation: Pick<DelegationRecord, "created_at">,
+): boolean {
+  if (!answer || typeof answer.text !== "string" || answer.text.trim().length === 0) return false;
+  const author = answer.author;
+  if (author != null) {
+    return author.kind === "plugin" && author.plugin === workbenchPlugin.name;
+  }
+  if (typeof answer.at === "number" && answer.at > 0 && delegation.created_at > 0) {
+    return answer.at >= delegation.created_at;
+  }
+  return true;
+}
+
+/** The newest answer belonging to the delegation's brief, if any (answers are oldest-first). */
+export function matchingDelegationAnswer(
+  answers: readonly SessionControlAnswerRecord[],
+  delegation: Pick<DelegationRecord, "created_at">,
+): SessionControlAnswerRecord | undefined {
+  let found: SessionControlAnswerRecord | undefined;
+  for (const answer of answers ?? []) {
+    if (delegationAnswerMatches(answer, delegation)) found = answer;
+  }
+  return found;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export class WorkbenchServer implements WorkbenchBridge {
   readonly store: WorkbenchStore;
   /** Startup recovery disabling auto-compaction on persisted Bot sessions. */
   readonly startupRecovery: Promise<StartupRecoveryResult>;
   /** Last timer-sweep failure, when it is not thrown to a caller. */
   lastIdleSweepError: Error | null = null;
+  /** Last reconciliation failure, when it is not thrown to a caller. */
+  lastReconcileError: Error | null = null;
   private readonly sessionHost: SessionHost | undefined;
   private readonly stewardModelCallback: StewardModelCallback | undefined;
   private readonly contextUsage: BotContextUsageSource | undefined;
@@ -129,6 +225,11 @@ export class WorkbenchServer implements WorkbenchBridge {
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   /** Last `onBotIdle` notification per pending-operation key (timer dedup). */
   private readonly notifiedSweepKeys = new Map<string, number>();
+  private delegationTimer: ReturnType<typeof setInterval> | null = null;
+  /** In-flight reconciliation sweep; concurrent callers coalesce onto it (serialized sweeps). */
+  private reconcileInFlight: Promise<ReconcileDelegationsResult> | null = null;
+  /** Last dispatch/delivery failure per delegation (pending rows awaiting recovery). */
+  private readonly delegationErrors = new Map<string, string>();
 
   constructor(options: WorkbenchServerOptions = {}) {
     this.store = new WorkbenchStore(options.dataDir !== undefined ? { dataDir: options.dataDir } : {});
@@ -138,7 +239,9 @@ export class WorkbenchServer implements WorkbenchBridge {
     this.listIdleBots = options.listIdleBots;
     this.onBotIdle = options.onBotIdle;
     // Startup recovery: re-disable automatic compaction for every Bot
-    // that already has a bound session, so the setting survives restarts.
+    // that already has a bound session, so the setting survives restarts,
+    // and run delegation crash recovery (creating/running/undelivered
+    // rows from before the crash are resumed and delivered once).
     // Failures are isolated per Bot inside the recovery summary.
     this.startupRecovery = this.recoverBotSessionsOnStartup();
     this.startupRecovery.catch(() => {});
@@ -146,6 +249,7 @@ export class WorkbenchServer implements WorkbenchBridge {
 
   close(): void {
     this.stopIdleSweep();
+    this.stopDelegationReconciler();
     for (const memory of this.memories.values()) {
       try {
         memory.close();
@@ -192,7 +296,12 @@ export class WorkbenchServer implements WorkbenchBridge {
    * `setCompaction({ conversation, compaction: { enabled: false } })`
    * through the session agent. Each Bot is isolated: a throwing agent
    * lands in `failed`, a missing agent in `missing`, and recovery always
-   * continues with the remaining Bots.
+   * continues with the remaining Bots. Finally, delegation crash
+   * recovery runs one serialized reconciliation sweep: `creating` rows
+   * resume creation/dispatch with the same idempotency keys, `running`
+   * rows finish from the execution session's answer, and terminal
+   * undelivered rows deliver their summary exactly once — the crash
+   * cases a restart must not lose or duplicate.
    */
   async recoverBotSessionsOnStartup(): Promise<StartupRecoveryResult> {
     const result: StartupRecoveryResult = { disabled: [], failed: [], missing: [] };
@@ -214,6 +323,13 @@ export class WorkbenchServer implements WorkbenchBridge {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+    }
+    try {
+      await this.reconcileDelegations();
+    } catch {
+      // Reconciliation isolates per-delegation failures; a wholesale
+      // failure here (e.g. closed store during shutdown) must not
+      // rewrite the compaction recovery summary.
     }
     return result;
   }
@@ -542,6 +658,523 @@ export class WorkbenchServer implements WorkbenchBridge {
     return this.requireBotSession(memory, bot.botId);
   }
 
+  // -- Bot-to-agent delegation (PR-5, sole writer) ---------------------------
+
+  /**
+   * `delegate_to_agent`, scoped by the calling Bot's session. Step 1
+   * (durability before side effects): append the brief event and persist
+   * the `delegations` row (`creating`, `request_id = exec_id`,
+   * `delivered = 0`). Step 2: create the execution session bound to the
+   * target workspace's directory and dispatch with
+   * `requestId = exec_id`. A step-2 failure leaves the row `creating`
+   * for crash recovery/reconciliation and returns its view with
+   * `error` set — the delegation is never lost or half-tracked.
+   */
+  async delegateToAgent(sessionId: string, input: DelegateToAgentInput): Promise<DelegationResult> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    if (!input || typeof input !== "object") throw new TypeError("delegate_to_agent requires an input object");
+    const role = input.role;
+    if (role !== "dev" && role !== "review" && role !== "research") {
+      throw new RangeError(`Invalid delegation role: ${String(role)} (expected dev, review, or research)`);
+    }
+    const brief = input.brief;
+    if (typeof brief !== "string" || brief.trim().length === 0) {
+      throw new TypeError("delegate_to_agent requires a non-empty brief");
+    }
+    const workspaceId =
+      input.workspaceId != null && String(input.workspaceId).trim().length > 0
+        ? String(input.workspaceId).trim()
+        : bot.workspaceId;
+    const workspace = this.store.getWorkspace(workspaceId);
+    if (!workspace) throw new Error(`Unknown workspace: ${workspaceId}`);
+    if (input.model != null && typeof input.model !== "string") {
+      throw new TypeError("delegate_to_agent model must be a string");
+    }
+    const explicitModel =
+      typeof input.model === "string" && input.model.trim().length > 0 ? input.model.trim() : null;
+    const model = explicitModel ?? this.defaultDelegationModel(bot, workspace, role);
+    const session = this.requireBotSession(memory, bot.botId);
+    const botSession = bot.sessionId ?? sessionId;
+
+    const briefEvent = memory.append({
+      actor: "bot",
+      kind: "agent_brief",
+      content: brief,
+      sessionId: botSession,
+      workspaceId,
+      meta: { role, workspaceId, model },
+    });
+    const delegation = memory.createDelegation({
+      botId: bot.botId,
+      botSession,
+      workspaceId,
+      role,
+      briefEvent: briefEvent.id,
+      dispatchedPart: session.part,
+    });
+    const error = await this.dispatchDelegation(memory, delegation);
+    const current = memory.getDelegation(delegation.exec_id) ?? delegation;
+    return this.delegationView(memory, current, error);
+  }
+
+  /**
+   * `check_delegation`, scoped to the calling Bot: another Bot's row is
+   * indistinguishable from missing (hidden) — never leaked, never
+   * mutated. Without `execId`, lists this Bot's recent delegations.
+   */
+  async checkDelegation(sessionId: string, input: CheckDelegationInput = {}): Promise<CheckDelegationResult> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const args = input ?? {};
+    const execId = args.execId != null && String(args.execId).trim().length > 0 ? String(args.execId).trim() : null;
+    if (execId !== null) {
+      const delegation = memory.getDelegation(execId);
+      if (!delegation || delegation.bot_id !== bot.botId) {
+        return { delegation: null, delegations: [] };
+      }
+      const view = this.delegationView(memory, delegation);
+      return { delegation: view, delegations: [view] };
+    }
+    const limit =
+      args.limit == null ? 20 : Math.max(1, Math.min(100, Math.floor(Number(args.limit)) || 20));
+    const delegations = memory
+      .listDelegations({ botId: bot.botId, limit })
+      .map((delegation) => this.delegationView(memory, delegation));
+    return { delegation: null, delegations };
+  }
+
+  /**
+   * `cancel_delegation`, scoped to the calling Bot. Locks the row as
+   * `cancelled` FIRST (so reconciliation can never overwrite it), then
+   * stops the execution session when one was created. Idempotent when
+   * already cancelled; a terminal row is returned unchanged (its real
+   * status is the refusal). Another Bot's delegation reads unknown.
+   */
+  async cancelDelegation(sessionId: string, input: CancelDelegationInput): Promise<DelegationResult> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const execId = input?.execId != null ? String(input.execId).trim() : "";
+    if (execId.length === 0) throw new TypeError("cancel_delegation requires a non-empty execId");
+    const delegation = memory.getDelegation(execId);
+    if (!delegation || delegation.bot_id !== bot.botId) {
+      throw new Error(`Unknown delegation for this bot: ${execId}`);
+    }
+    if (delegation.status === "cancelled") {
+      // Idempotent re-cancel: already locked (and already stopped) — a
+      // second cancel must not stop the execution session again.
+      return this.delegationView(memory, delegation);
+    }
+    const cancelled = memory.cancelDelegation(execId);
+    if (cancelled.status !== "cancelled") {
+      return this.delegationView(memory, cancelled);
+    }
+    let error: string | null = null;
+    if (cancelled.exec_session !== null) {
+      try {
+        const control = this.sessionHost?.sessionControl?.(cancelled.exec_session);
+        if (!control) throw new Error(`No session control for execution session: ${cancelled.exec_session}`);
+        await control.stop();
+      } catch (stopError) {
+        error = errorMessage(stopError);
+        this.delegationErrors.set(execId, error);
+      }
+    }
+    const current = memory.getDelegation(execId) ?? cancelled;
+    return this.delegationView(memory, current, error);
+  }
+
+  /**
+   * One serialized reconciliation sweep (directly callable in tests,
+   * run on startup, and driven by `startDelegationReconciler`).
+   * Concurrent callers coalesce onto the in-flight sweep, so overlapping
+   * ticks can never double-deliver. Per-delegation failures are isolated
+   * into the row's outcome `error` and never abort the sweep.
+   */
+  async reconcileDelegations(): Promise<ReconcileDelegationsResult> {
+    if (this.reconcileInFlight) return this.reconcileInFlight;
+    const run = this.reconcileDelegationsNow();
+    this.reconcileInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.reconcileInFlight === run) this.reconcileInFlight = null;
+    }
+  }
+
+  /** Start the periodic reconciliation timer. Tick failures land on `lastReconcileError`. */
+  startDelegationReconciler(intervalMs: number): void {
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError(`Invalid delegation reconciler interval: ${intervalMs}`);
+    }
+    this.stopDelegationReconciler();
+    this.delegationTimer = setInterval(() => {
+      void this.reconcileDelegations().catch((error: unknown) => {
+        this.lastReconcileError = error instanceof Error ? error : new Error(String(error));
+      });
+    }, intervalMs);
+    this.delegationTimer.unref?.();
+  }
+
+  stopDelegationReconciler(): void {
+    if (this.delegationTimer !== null) {
+      clearInterval(this.delegationTimer);
+      this.delegationTimer = null;
+    }
+  }
+
+  private async reconcileDelegationsNow(): Promise<ReconcileDelegationsResult> {
+    const outcomes: ReconcileDelegationOutcome[] = [];
+    let bots: BotRecord[] = [];
+    try {
+      bots = this.store.listBots();
+    } catch (error) {
+      this.lastReconcileError = error instanceof Error ? error : new Error(String(error));
+      return { scanned: 0, outcomes };
+    }
+    for (const bot of bots) {
+      let memory: Memory;
+      try {
+        memory = this.memoryFor(bot.botId).memory;
+      } catch {
+        continue;
+      }
+      let pending: DelegationRecord[];
+      try {
+        pending = memory.listDelegationsNeedingReconciliation();
+      } catch {
+        continue;
+      }
+      for (const delegation of pending) {
+        outcomes.push(await this.reconcileOne(memory, delegation));
+      }
+    }
+    const firstError = outcomes.find((outcome) => outcome.error !== null);
+    this.lastReconcileError = firstError ? new Error(firstError.error ?? "reconciliation error") : null;
+    return { scanned: outcomes.length, outcomes };
+  }
+
+  private async reconcileOne(memory: Memory, scanned: DelegationRecord): Promise<ReconcileDelegationOutcome> {
+    let current: DelegationRecord = memory.getDelegation(scanned.exec_id) ?? scanned;
+    const outcome = (action: ReconcileDelegationOutcome["action"], error: string | null): ReconcileDelegationOutcome => ({
+      execId: current.exec_id,
+      botId: current.bot_id,
+      status: current.status,
+      action,
+      delivered: current.delivered === 1,
+      error,
+    });
+    try {
+      if (current.status === "cancelled") return outcome("unchanged", null);
+
+      if (current.status === "creating" || (current.status === "running" && current.exec_session === null)) {
+        const dispatchError = await this.dispatchDelegation(memory, current);
+        current = memory.getDelegation(current.exec_id) ?? current;
+        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (dispatchError !== null) return outcome("unchanged", dispatchError);
+        if (current.status === "creating") return outcome("unchanged", "dispatch did not reach running");
+        // Dispatched this sweep: fall through and reconcile the run now.
+      }
+
+      if (current.status === "running") {
+        if (current.exec_session === null) return outcome("unchanged", "running delegation has no execution session");
+        const control = this.sessionHost?.sessionControl?.(current.exec_session);
+        if (!control) {
+          const error = `No session control for execution session: ${current.exec_session}`;
+          this.delegationErrors.set(current.exec_id, error);
+          return outcome("unchanged", error);
+        }
+        let answer: SessionControlAnswerResult;
+        try {
+          answer = await control.answer({ entries: 100 });
+        } catch (error) {
+          // A thrown answer() is a transient host failure, not a run
+          // outcome: leave the row `running` for the next sweep.
+          const message = errorMessage(error);
+          this.delegationErrors.set(current.exec_id, message);
+          return outcome("unchanged", message);
+        }
+        current = memory.getDelegation(current.exec_id) ?? current;
+        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (current.status !== "running") {
+          // Raced terminal transition: fall through to delivery below.
+        } else {
+          const verdict = this.classifyAnswer(answer, current);
+          if (verdict === null) return outcome("unchanged", null); // still working/busy
+          const finished = memory.finishDelegation(current.exec_id, {
+            status: verdict.status,
+            content: verdict.content,
+            title: `Delegation ${current.exec_id} ${verdict.status}`,
+            summary: conciseDelegationSummary(verdict.content),
+          });
+          current = finished.delegation;
+          if (current.status === "cancelled") return outcome("unchanged", null);
+          if (finished.applied) this.delegationErrors.delete(current.exec_id);
+          // Fall through to exactly-once delivery of the terminal summary.
+        }
+      }
+
+      if (
+        (current.status === "done" || current.status === "failed" || current.status === "stopped") &&
+        current.delivered !== 1
+      ) {
+        const deliveryError = await this.deliverDelegationSummary(memory, current);
+        current = memory.getDelegation(current.exec_id) ?? current;
+        if (current.status === "cancelled") return outcome("unchanged", null);
+        if (deliveryError !== null) return outcome("unchanged", deliveryError);
+        return outcome("delivered", null);
+      }
+      return outcome("unchanged", null);
+    } catch (error) {
+      const message = errorMessage(error);
+      this.delegationErrors.set(current.exec_id, message);
+      try {
+        current = memory.getDelegation(current.exec_id) ?? current;
+      } catch {
+        // Keep the last known row for the outcome.
+      }
+      return outcome("unchanged", message);
+    }
+  }
+
+  /**
+   * Classify a `SessionControl.answer` result for a running delegation:
+   * `null` while still working/busy; otherwise the terminal status and
+   * result content. Failed vs stopped comes from the summary run kind
+   * (`run`/`state` failed/stopped/aborted); idle with a brief-matching
+   * final answer is done; idle with no valid answer is failed (the
+   * session is preserved either way so it can still be opened).
+   */
+  private classifyAnswer(
+    answer: SessionControlAnswerResult,
+    delegation: DelegationRecord,
+  ): { status: DelegationTerminalStatus; content: string } | null {
+    const state = String(answer?.state ?? "").toLowerCase();
+    const run = String(answer?.run ?? "").toLowerCase();
+    const reason = String(answer?.reason ?? "").toLowerCase();
+    if (
+      state === "working" ||
+      state === "busy" ||
+      state === "running" ||
+      run === "working" ||
+      run === "busy" ||
+      run === "running"
+    ) {
+      return null;
+    }
+    const match = matchingDelegationAnswer(answer?.answers ?? [], delegation);
+    const execLabel = delegation.exec_session ?? "unknown session";
+    if (run === "stopped" || run === "aborted" || state === "stopped" || state === "aborted" || reason === "aborted") {
+      return {
+        status: "stopped",
+        content: match
+          ? match.text
+          : `Execution session ${execLabel} was stopped before a final answer.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`,
+      };
+    }
+    if (run === "failed" || run === "error" || run === "errored" || state === "failed" || state === "error") {
+      return {
+        status: "failed",
+        content: match
+          ? match.text
+          : `Execution session ${execLabel} failed.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`,
+      };
+    }
+    if (match) return { status: "done", content: match.text };
+    return {
+      status: "failed",
+      content: `Execution session ${execLabel} ended idle without a final answer to the brief.${answer?.reason ? ` Reason: ${answer.reason}` : ""}`,
+    };
+  }
+
+  /**
+   * Create (when needed) the execution session and dispatch the brief
+   * with `requestId = exec_id`. Returns the failure message, or `null`
+   * on success / cancel-race. Failures leave the row `creating` (with
+   * `exec_session` persisted when creation already succeeded) so the
+   * next sweep resumes with the SAME idempotency key — no duplicate
+   * session, no duplicate send.
+   */
+  private async dispatchDelegation(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
+    let current = delegation;
+    try {
+      if (current.status === "cancelled" || current.status === "done" || current.status === "failed" || current.status === "stopped") {
+        return null;
+      }
+      if (current.exec_session === null) {
+        if (!this.sessionHost) {
+          throw new Error("No session host configured; cannot create an execution session");
+        }
+        const bot = this.store.getBot(current.bot_id);
+        const workspace = this.store.getWorkspace(current.workspace_id);
+        if (!workspace) throw new Error(`Unknown workspace: ${current.workspace_id}`);
+        const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
+        const made = await this.sessionHost.makeWorkspace({
+          name: current.exec_id,
+          model,
+          location: workspace.dir,
+          shared: false,
+        });
+        const execSession: unknown = made?.sessionId;
+        if (typeof execSession !== "string" || execSession.trim().length === 0) {
+          throw new Error(`Session host returned an invalid (empty) session id for delegation: ${current.exec_id}`);
+        }
+        current = memory.setDelegationExecSession(current.exec_id, execSession);
+        if (current.exec_session === null || current.status === "cancelled") return null;
+      }
+      const control = this.sessionHost?.sessionControl?.(current.exec_session);
+      if (!control) throw new Error(`No session control for execution session: ${current.exec_session}`);
+      const briefEvent = memory.getEvent(current.brief_event);
+      if (!briefEvent) throw new Error(`Missing brief event [#e${current.brief_event}] for delegation: ${current.exec_id}`);
+      await control.send({
+        text: briefEvent.content,
+        author: workbenchSessionAuthor(),
+        requestId: current.exec_id,
+        whenBusy: "followUp",
+      });
+      if (current.status === "running") {
+        // Already running (a row recovered mid-dispatch): the retried
+        // send above is the idempotent re-dispatch, nothing to transition.
+        this.delegationErrors.delete(current.exec_id);
+        return null;
+      }
+      const transitioned = memory.transitionDelegation(current.exec_id, { to: "running" });
+      if (!transitioned) {
+        // Cancelled (or raced terminal) while dispatching: never leave
+        // the just-dispatched work running against a cancelled row.
+        await control.stop().catch(() => undefined);
+        return null;
+      }
+      this.delegationErrors.delete(current.exec_id);
+      return null;
+    } catch (error) {
+      const message = errorMessage(error);
+      this.delegationErrors.set(delegation.exec_id, message);
+      return message;
+    }
+  }
+
+  /**
+   * Deliver the concise terminal summary (anchor + execution-session
+   * reference, never raw logs) to the Bot's session with
+   * `requestId = "result:" + exec_id`, flipping `delivered` only after
+   * the send succeeds. Returns the failure message (row stays
+   * `delivered = 0` for the next sweep) or `null`.
+   */
+  private async deliverDelegationSummary(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
+    try {
+      if (delegation.status === "cancelled" || delegation.delivered === 1) return null;
+      this.ensureDelegationEpisode(memory, delegation);
+      const control = this.sessionHost?.sessionControl?.(delegation.bot_session);
+      if (!control) throw new Error(`No session control for bot session: ${delegation.bot_session}`);
+      await control.send({
+        text: this.deliveryText(memory, delegation),
+        author: workbenchSessionAuthor(),
+        requestId: `result:${delegation.exec_id}`,
+        whenBusy: "followUp",
+      });
+      memory.markDelegationDelivered(delegation.exec_id);
+      this.delegationErrors.delete(delegation.exec_id);
+      return null;
+    } catch (error) {
+      const message = errorMessage(error);
+      this.delegationErrors.set(delegation.exec_id, message);
+      return message;
+    }
+  }
+
+  /** Ensure the `agent_run` episode exists for a terminal row (finish normally writes it atomically). */
+  private ensureDelegationEpisode(memory: Memory, delegation: DelegationRecord): void {
+    if (delegation.result_event == null) return;
+    if (delegation.status !== "done" && delegation.status !== "failed" && delegation.status !== "stopped") return;
+    const resultEvent = memory.getEvent(delegation.result_event);
+    // The terminal branch of finishDelegation returns the existing episode
+    // or creates the missing one (manual transitions bypass atomic finish).
+    memory.finishDelegation(delegation.exec_id, {
+      status: delegation.status,
+      content: resultEvent?.content ?? delegation.status,
+      title: `Delegation ${delegation.exec_id} ${delegation.status}`,
+      summary: conciseDelegationSummary(resultEvent?.content ?? delegation.status),
+    });
+  }
+
+  private deliveryText(memory: Memory, delegation: DelegationRecord): string {
+    const resultContent = delegation.result_event != null ? memory.getEvent(delegation.result_event)?.content : undefined;
+    const concise = resultContent ? conciseDelegationSummary(resultContent) : "";
+    const anchor = delegation.result_event != null ? `Result [#e${delegation.result_event}]. ` : "";
+    const sessionRef = delegation.exec_session ?? "none";
+    const core = concise.length > 0 ? `${concise} ` : "";
+    return `Delegation ${delegation.exec_id} ${delegation.status} (${delegation.role}, workspace ${delegation.workspace_id}). ${core}${anchor}Exec session: ${sessionRef}`;
+  }
+
+  private defaultDelegationModel(
+    bot: BotRecord,
+    workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
+    role: DelegationRole,
+  ): string | null {
+    if (role === "dev" && workspace.defaultDevModel) return workspace.defaultDevModel;
+    if (role === "review" && workspace.defaultReviewModel) return workspace.defaultReviewModel;
+    return bot.mainModel ?? null;
+  }
+
+  /** The model resolved at dispatch: the brief event's recorded choice wins (exact recovery), else current defaults. */
+  private resolvedModelForDelegation(
+    memory: Memory,
+    delegation: DelegationRecord,
+    bot: BotRecord | undefined,
+    workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
+  ): string | null {
+    const briefEvent = memory.getEvent(delegation.brief_event);
+    if (briefEvent) {
+      try {
+        const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown };
+        if (typeof meta.model === "string" && meta.model.trim().length > 0) return meta.model.trim();
+        if (meta.model === null) return null;
+      } catch {
+        // Fall through to current registry defaults.
+      }
+    }
+    if (!bot) return null;
+    return this.defaultDelegationModel(bot, workspace, delegation.role);
+  }
+
+  private delegationView(
+    memory: Memory,
+    delegation: DelegationRecord,
+    errorOverride?: string | null,
+  ): DelegationView {
+    const resultContent = delegation.result_event != null ? memory.getEvent(delegation.result_event)?.content : undefined;
+    let summary: string;
+    if (resultContent) {
+      summary = conciseDelegationSummary(resultContent);
+    } else if (delegation.status === "creating") {
+      summary = `Delegation ${delegation.exec_id} is being created (brief [#e${delegation.brief_event}]).`;
+    } else if (delegation.status === "running") {
+      summary = `Delegation ${delegation.exec_id} is running in exec session ${delegation.exec_session ?? "unknown"} (brief [#e${delegation.brief_event}]).`;
+    } else if (delegation.status === "cancelled") {
+      summary = `Delegation ${delegation.exec_id} was cancelled (brief [#e${delegation.brief_event}]).`;
+    } else {
+      summary = `Delegation ${delegation.exec_id} ${delegation.status}.`;
+    }
+    return {
+      execId: delegation.exec_id,
+      botId: delegation.bot_id,
+      botSession: delegation.bot_session,
+      workspaceId: delegation.workspace_id,
+      execSession: delegation.exec_session,
+      role: delegation.role,
+      status: delegation.status,
+      briefEvent: delegation.brief_event,
+      resultEvent: delegation.result_event,
+      briefAnchor: `[#e${delegation.brief_event}]`,
+      resultAnchor: delegation.result_event != null ? `[#e${delegation.result_event}]` : null,
+      requestId: delegation.request_id,
+      delivered: delegation.delivered === 1,
+      dispatchedPart: delegation.dispatched_part,
+      createdAt: delegation.created_at,
+      endedAt: delegation.ended_at,
+      summary,
+      error: errorOverride !== undefined ? errorOverride : (this.delegationErrors.get(delegation.exec_id) ?? null),
+    };
+  }
+
   // -- internals -------------------------------------------------------------
 
   private async createBotSession(bot: BotRecord): Promise<BotRecord> {
@@ -734,6 +1367,12 @@ export function workbenchBridgeImplementation(
       bridge.completeCompaction(args.sessionId, args.input as CompleteCompactionInput),
     completeRollover: async (args) =>
       bridge.completeRollover(args.sessionId, args.input as CompleteRolloverInput),
+    delegateToAgent: async (args) =>
+      bridge.delegateToAgent(args.sessionId, args.input as DelegateToAgentInput),
+    checkDelegation: async (args) =>
+      bridge.checkDelegation(args.sessionId, (args.input ?? {}) as CheckDelegationInput),
+    cancelDelegation: async (args) =>
+      bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput),
   };
 }
 

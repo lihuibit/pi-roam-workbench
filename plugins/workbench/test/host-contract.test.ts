@@ -81,6 +81,9 @@ function stubBridge(): WorkbenchBridge {
     releaseStewardOperation: reject,
     completeCompaction: reject,
     completeRollover: reject,
+    delegateToAgent: reject,
+    checkDelegation: reject,
+    cancelDelegation: reject,
   };
 }
 
@@ -147,6 +150,9 @@ describe("pi-durable contract alignment", () => {
       "releaseStewardOperation",
       "completeCompaction",
       "completeRollover",
+      "delegateToAgent",
+      "checkDelegation",
+      "cancelDelegation",
     ]);
   });
 
@@ -156,7 +162,7 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(input, { conversation: SESSION, compaction: { enabled: false } });
   });
 
-  it("worker extension registers generation + compaction hooks and the five tools", () => {
+  it("worker extension registers generation + compaction hooks and the five memory + three delegation tools", () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -174,7 +180,16 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(Object.keys(compaction), ["beforeCompact"]);
     assert.deepEqual(
       ext.tools?.map((tool) => tool.name),
-      ["memory_search", "memory_read", "memory_episodes", "memory_query", "memory_bookmark"],
+      [
+        "memory_search",
+        "memory_read",
+        "memory_episodes",
+        "memory_query",
+        "memory_bookmark",
+        "delegate_to_agent",
+        "check_delegation",
+        "cancel_delegation",
+      ],
     );
   });
 
@@ -259,10 +274,10 @@ describe("pi-durable contract alignment", () => {
 });
 
 describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
-  it("bridge contract declares a function hostAddress and all 10 remote methods", () => {
+  it("bridge contract declares a function hostAddress and all 13 remote methods", () => {
     if (piRoamPeer === null) {
       // Fallback declaration carries the shape locally: function
-      // hostAddress + all 10 methods declared.
+      // hostAddress + all 13 methods declared.
       assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
       assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
       assert.deepEqual(
@@ -578,6 +593,155 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         const after = await tmp.server.botSession(sessionId);
         assert.equal(after.part, 2, "completeRollover must land across the link");
         assert.equal(after.pending_rollover, null);
+        assert.deepEqual(hostErrors, []);
+      } finally {
+        await hostB?.close().catch(() => undefined);
+        await hostA?.close().catch(() => undefined);
+        tmp.cleanup();
+      }
+    },
+  );
+
+  it(
+    "two real chord hosts linked: delegate_to_agent, check_delegation and cancel_delegation cross the link",
+    { skip: realChord === null || piRoamPeer === null, timeout: 30_000 },
+    async () => {
+      const chord = (await import(realChord!.indexUrl)) as {
+        createHost(options: Record<string, unknown>): {
+          load(facets: unknown[], context: unknown): Promise<{ failed: Array<{ plugin: string }> }>;
+          get(type: unknown, params: unknown, context: unknown): Promise<unknown>;
+          registry(token: unknown, context: unknown): Promise<{ value: unknown }>;
+          accept(link: unknown, options: unknown, context: unknown): void;
+          connect(link: unknown, options: unknown, context: unknown): void;
+          close(): Promise<void>;
+        };
+        memoryLinkPair(): [unknown, unknown];
+        defineFacet(setup: (host: { serve(type: unknown, impl: unknown): void }, self: unknown) => void): {
+          setup: (host: never, self: never) => void;
+        };
+      };
+      const peer = piRoamPeer as unknown as { Server(): unknown; BACKGROUND_CONTEXT: object };
+      const BG = peer.BACKGROUND_CONTEXT;
+
+      interface CapturedExtension {
+        tools?: Array<{
+          name: string;
+          execute(
+            args: Record<string, unknown>,
+            api: object,
+            context: object,
+          ): Promise<{ isError?: boolean; structuredOutput?: unknown }>;
+        }>;
+      }
+      interface DelegationToolView {
+        status: string;
+        execId: string;
+        execSession: string | null;
+        delivered: boolean;
+        resultAnchor: string | null;
+      }
+
+      const tmp = createTempWorkbench();
+      const hostErrors: string[] = [];
+      const onError = (error: { error?: { message?: string }; message?: string }): void => {
+        hostErrors.push(error.error?.message ?? error.message ?? "host error");
+      };
+      let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let hostB: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      try {
+        tmp.server.store.registerBot({ botId: "planner", name: "planner", workspaceId: "ws-a" });
+        const bot = await tmp.server.ensureBotSession("planner");
+        assert.ok(bot.sessionId);
+        const sessionId = bot.sessionId;
+        const conversation = new FakeConversation(sessionId, [
+          { role: "system", content: "You are Planner.", timestamp: 1 },
+          { role: "user", content: "delegate the fix", timestamp: 2 },
+        ]);
+        const harness = new FakeHarness(conversation);
+
+        hostA = chord.createHost({ address: peer.Server(), principal: { kind: "host-a" }, onError, readyTimeout: 5000 });
+        const serverLoad = await hostA.load(
+          [{ name: "lihui.workbench.server", facet: createServerFacet(() => tmp.server) }],
+          BG,
+        );
+        assert.deepEqual(serverLoad.failed, []);
+
+        let captured: CapturedExtension[] = [];
+        const captureFacet = chord.defineFacet((host) => {
+          host.serve(HarnessPlugins, {
+            compose: (table: Array<{ value: unknown }>) => {
+              captured = table.flatMap((entry) =>
+                Array.isArray(entry.value) ? (entry.value as CapturedExtension[]) : [entry.value as CapturedExtension],
+              );
+              return captured;
+            },
+          });
+          host.serve(WorkerRuntime, { compose: () => ({ session: sessionId }) });
+        });
+        const workerRealFacet = chord.defineFacet((host, _self) => {
+          setupWorkerFacet(host as never, { harness, sessionId, primaryConversationId: sessionId });
+        });
+        hostB = chord.createHost({ principal: { kind: "host-b" }, onError, readyTimeout: 5000 });
+        const [linkA, linkB] = chord.memoryLinkPair();
+        hostA.accept(linkA, { principal: { kind: "host-b" }, trusted: true }, BG);
+        hostB.connect(linkB, { principal: { kind: "host-a" }, trusted: true }, BG);
+        const workerLoad = await hostB.load(
+          [
+            { name: "lihui.workbench.capture", facet: captureFacet },
+            { name: "lihui.workbench.worker", facet: workerRealFacet },
+          ],
+          BG,
+        );
+        assert.deepEqual(workerLoad.failed, []);
+        await hostB.get(BotSessionObject, {}, BG);
+        const registryValue = await hostB.registry(HarnessPlugins, BG);
+        assert.equal(Array.isArray(registryValue.value), true);
+        assert.equal(captured.length, 1, "worker facet must contribute exactly one extension");
+        const extension = captured[0];
+        assert.ok(extension);
+        const api = { conversationId: sessionId, now: () => 0 };
+        const toolOf = (name: string) => {
+          const tool = extension.tools?.find((candidate) => candidate.name === name);
+          assert.ok(tool, `tool ${name} must be registered across the link`);
+          return tool;
+        };
+
+        // delegate_to_agent across the link: durable row, exec session, dispatched brief.
+        const delegatedResult = await toolOf("delegate_to_agent").execute(
+          { role: "dev", brief: "Fix the counter across the link" },
+          api,
+          BG,
+        );
+        assert.equal(delegatedResult.isError, undefined, "delegate_to_agent must not throw across the link");
+        const delegated = delegatedResult.structuredOutput as DelegationToolView;
+        assert.equal(delegated.status, "running");
+        assert.ok(delegated.execSession);
+        assert.equal(tmp.fakeHost.controlFor(delegated.execSession).inputsWithRequestId(delegated.execId).length, 1);
+
+        // Finish + deliver on the server, then check_delegation across the link.
+        tmp.fakeHost.controlFor(delegated.execSession).setAnswerText("Fixed across the link");
+        await tmp.server.reconcileDelegations();
+        const checkedResult = await toolOf("check_delegation").execute({ execId: delegated.execId }, api, BG);
+        assert.equal(checkedResult.isError, undefined, "check_delegation must not throw across the link");
+        const checked = checkedResult.structuredOutput as { delegation: DelegationToolView | null };
+        assert.equal(checked.delegation?.status, "done");
+        assert.equal(checked.delegation?.delivered, true);
+        assert.match(checked.delegation?.resultAnchor ?? "", /^\[#e\d+\]$/);
+
+        // cancel_delegation across the link: locks cancelled and stops the exec session.
+        const secondResult = await toolOf("delegate_to_agent").execute(
+          { role: "research", brief: "Second brief to cancel" },
+          api,
+          BG,
+        );
+        const second = secondResult.structuredOutput as DelegationToolView;
+        assert.equal(second.status, "running");
+        const cancelledResult = await toolOf("cancel_delegation").execute({ execId: second.execId }, api, BG);
+        assert.equal(cancelledResult.isError, undefined, "cancel_delegation must not throw across the link");
+        const cancelled = cancelledResult.structuredOutput as DelegationToolView;
+        assert.equal(cancelled.status, "cancelled");
+        assert.equal(tmp.fakeHost.controlFor(second.execSession ?? "").stopCalls.length, 1);
+
         assert.deepEqual(hostErrors, []);
       } finally {
         await hostB?.close().catch(() => undefined);

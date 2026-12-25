@@ -65,14 +65,22 @@ export function defineFacet(setup: Facet["setup"]): Facet {
   return { setup };
 }
 
-/** Input for making one Bot session workspace on the host. */
+/**
+ * Input for making one session workspace on the host — a Bot's
+ * long-lived session or one delegation's execution session. Real
+ * server code calls `makeWorkspace(things, SessionWorkspace, { workspace,
+ * name, input: { model, location, shared }, by }, ctx)` and the
+ * session's workspace id IS its session id; this adapter keeps the
+ * plugin's structural spelling (`model` is the resolved model name,
+ * or null for the session defaults).
+ */
 export interface MakeWorkspaceInput {
   name: string;
-  /** The Bot's main model, or null for the session defaults. */
+  /** The resolved model name, or null for the session defaults. */
   model: string | null;
-  /** The bound workspace's directory. */
+  /** The target workspace's directory (the session's folder location). */
   location: string;
-  /** A Bot session is never shared with rows from above. */
+  /** A Bot/execution session is never shared with rows from above. */
   shared: false;
 }
 
@@ -104,9 +112,112 @@ export interface SessionAgent {
   setCompaction(input: SetCompactionInput): void | Promise<void>;
 }
 
+/**
+ * Who sent a `SessionControl.send` input (real `ServerInput.author`,
+ * sessions contract 1.11.0, verbatim kinds). The plugin's own inputs
+ * use `{ kind: "plugin", plugin: "lihui.workbench", name }`; a retry
+ * with the same author + `requestId` to the same conversation is
+ * placed exactly once (the host scopes the key by author).
+ */
+export type SessionControlAuthor =
+  | { kind: "person"; person: string; name: string }
+  | { kind: "agent"; session: string; name: string }
+  | {
+      kind: "subagent";
+      conversation: ConversationKey;
+      name: string;
+      outcome: "answered" | "failed" | "stopped";
+    }
+  | { kind: "conversation"; conversation: ConversationKey; name: string; main?: true | undefined }
+  | { kind: "plugin"; plugin: string; name: string };
+
+/** Input to `SessionControl.send` (real `ServerInput`, verbatim fields). */
+export interface SessionControlSendInput {
+  /** Target conversation key; the main conversation when left out. */
+  conversation?: ConversationKey | undefined;
+  /** Text after the sender block built from `author`. */
+  text: string;
+  author: SessionControlAuthor;
+  entry?: { kind: string; data: unknown } | undefined;
+  /** Caller-chosen idempotency key: a retried send with the same author+id is taken once. */
+  requestId: string;
+  whenBusy?: "followUp" | "steer" | undefined;
+}
+
+/** Input to `SessionControl.answer` (real contract: newest `entries` entries, 1 default, 100 max). */
+export interface SessionControlAnswerInput {
+  conversation?: ConversationKey | undefined;
+  entries?: number | undefined;
+}
+
+/**
+ * One final answer from `SessionControl.answer` (real `ControlAnswer`):
+ * its words, its message time (epoch ms), and the author of the input
+ * it followed (`null` when that input names none / none precedes it).
+ * Matching a delegation's brief is therefore: author is this plugin's,
+ * or (author unknown) the timestamp is not before dispatch.
+ */
+export interface SessionControlAnswerRecord {
+  text: string;
+  at: number;
+  author: SessionControlAuthor | null;
+}
+
+/**
+ * The run kind a session's summary/reporter names (real
+ * `SessionSummary.run` / `RunState.kind`): `busy` while a run is set,
+ * `failed`/`stopped` by the newest run's outcome, else `idle`.
+ * `SessionControl.answer` itself reports only `idle`/`working`, so
+ * this adapter surfaces the run kind (when the host can name it) for
+ * the reconciler's failed-vs-stopped distinction.
+ */
+export type SessionControlRunState = "idle" | "busy" | "failed" | "stopped";
+
+/** Result of `SessionControl.answer` (real `ControlAnswer` plus the run kind above). */
+export interface SessionControlAnswerResult {
+  state: "idle" | "working";
+  answers: SessionControlAnswerRecord[];
+  /** Adapter enrichment: summary run kind (`busy` == `working`); absent when the host only reports `state`. */
+  run?: SessionControlRunState | string | undefined;
+  /** Failure/stop reason code when the host reports one (never detail quoting a transcript). */
+  reason?: string | undefined;
+}
+
+/** Input to `SessionControl.stop` (a person's Stop when a run is under way). */
+export interface SessionControlStopInput {
+  conversation?: ConversationKey | undefined;
+}
+
+/** Result of `SessionControl.stop`: `{ stopped: false }` when no run was under way. */
+export interface SessionControlStopResult {
+  stopped: boolean;
+}
+
+/**
+ * Server code's control over ONE session (real `SessionControl`
+ * contract `pi.sessions.control`, addressed by `{ session }`, served
+ * on the session's worker for the server alone): `send` places an
+ * input (`requestId` is the idempotency key), `answer` reads the
+ * newest final answers without starting anything, `stop` stops a
+ * running conversation. A host adapter binds the session id once, so
+ * callers never repeat it per method.
+ */
+export interface SessionControl {
+  send(input: SessionControlSendInput): Promise<null>;
+  answer(input?: SessionControlAnswerInput | undefined): Promise<SessionControlAnswerResult>;
+  stop(input?: SessionControlStopInput | undefined): Promise<SessionControlStopResult>;
+}
+
 /** The host adapter over Pi Roam's `makeWorkspace(SessionWorkspace, …)` and session agents. */
 export interface SessionHost {
   makeWorkspace(input: MakeWorkspaceInput): Promise<{ sessionId: string }>;
+  /**
+   * The `SessionControl` for a bound session (execution sessions and
+   * Bot sessions alike). Optional so minimal hosts (and PR-3 fakes)
+   * without session control still work; delegation dispatch,
+   * reconciliation and summary delivery require it per session.
+   */
+  sessionControl?(sessionId: string): SessionControl | undefined;
   /**
    * The agent for a bound session. Optional so minimal hosts (and PR-3
    * fakes) without agent access still work; when present, the server

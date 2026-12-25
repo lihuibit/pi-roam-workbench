@@ -32,25 +32,40 @@ import {
 import { ContextRenderer, type RenderedContext } from "./render.ts";
 import {
   advancePart,
+  cancelDelegation,
   claimStewardOperation,
   completeStewardOperation,
+  createDelegation,
   ensureBotSession,
+  finishDelegation,
   getBotSession,
+  getDelegation,
   getPart,
   getStewardOperation,
+  listDelegations,
+  listDelegationsNeedingReconciliation,
   listParts,
+  markDelegationDelivered,
   markStewardOperationExecuted,
   openDatabase,
   releaseStewardOperation,
+  setDelegationExecSession,
   setPendingCompaction,
   setPendingRollover,
+  transitionDelegation,
   type AdvancePartInput,
   type AdvancePartResult,
   type BotSessionRecord,
   type ClaimStewardOperationInput,
   type ClaimStewardOperationResult,
+  type CreateDelegationInput,
+  type DelegationRecord,
+  type FinishDelegationInput,
+  type FinishDelegationResult,
+  type ListDelegationsInput,
   type PartRecord,
   type StewardOperationRecord,
+  type TransitionDelegationInput,
 } from "./schema.ts";
 import {
   SessionSteward,
@@ -189,6 +204,15 @@ export {
   releaseStewardOperation,
   STEWARD_OPERATION_LEASE_MS,
   updateBotSessionBaseTokens,
+  createDelegation,
+  getDelegation,
+  listDelegations,
+  listDelegationsNeedingReconciliation,
+  setDelegationExecSession,
+  transitionDelegation,
+  cancelDelegation,
+  markDelegationDelivered,
+  finishDelegation,
 } from "./schema.ts";
 export type {
   AdvancePartInput,
@@ -197,11 +221,20 @@ export type {
   BotSessionState,
   ClaimStewardOperationInput,
   ClaimStewardOperationResult,
+  CreateDelegationInput,
+  DelegationRecord,
+  DelegationRole,
+  DelegationStatus,
+  DelegationTerminalStatus,
   EnsureBotSessionInput,
+  FinishDelegationInput,
+  FinishDelegationResult,
+  ListDelegationsInput,
   PartRecord,
   StewardOperationAction,
   StewardOperationRecord,
   StewardOperationState,
+  TransitionDelegationInput,
 } from "./schema.ts";
 
 export interface OpenMemoryOptions {
@@ -413,6 +446,64 @@ export class Memory {
   /** Release a failed in-flight operation so a retry can claim afresh. */
   releaseStewardOperation(operationId: string, now?: number): boolean {
     return releaseStewardOperation(this.db, operationId, now);
+  }
+
+  // -- Delegations (PR-5) ----------------------------------------------------
+
+  createDelegation(
+    input: Omit<CreateDelegationInput, "botId"> & Partial<Pick<CreateDelegationInput, "botId">>,
+  ): DelegationRecord {
+    return createDelegation(this.db, {
+      ...input,
+      botId: input.botId ?? this.botId,
+      workspaceId: input.workspaceId ?? this.workspaceId ?? "",
+    });
+  }
+
+  getDelegation(execId: string): DelegationRecord | undefined {
+    return getDelegation(this.db, execId);
+  }
+
+  /** This Bot's delegations by default; pass `botId` only for the unscoped reconcile scan. */
+  listDelegations(
+    input: ListDelegationsInput = {},
+  ): DelegationRecord[] {
+    return listDelegations(this.db, { botId: this.botId, ...input });
+  }
+
+  /** In-flight plus undelivered-terminal delegations for this Bot, oldest first. */
+  listDelegationsNeedingReconciliation(limit?: number): DelegationRecord[] {
+    return listDelegationsNeedingReconciliation(this.db, { botId: this.botId, limit });
+  }
+
+  setDelegationExecSession(execId: string, execSession: string, now?: number): DelegationRecord {
+    return setDelegationExecSession(this.db, execId, execSession, now);
+  }
+
+  /**
+   * Guarded transition; `undefined` when not valid from the current
+   * status — notably, a `cancelled` row can never be overwritten.
+   */
+  transitionDelegation(
+    execId: string,
+    input: TransitionDelegationInput,
+  ): DelegationRecord | undefined {
+    return transitionDelegation(this.db, execId, input);
+  }
+
+  /** Lock as `cancelled` (idempotent; terminal rows return unchanged). */
+  cancelDelegation(execId: string, now?: number): DelegationRecord {
+    return cancelDelegation(this.db, execId, now);
+  }
+
+  /** Flip `delivered` 0 -> 1 for a terminal row (strictly idempotent). */
+  markDelegationDelivered(execId: string, now?: number): DelegationRecord {
+    return markDelegationDelivered(this.db, execId, now);
+  }
+
+  /** Atomically finish: `agent_result` event + `agent_run` episode + terminal status. */
+  finishDelegation(execId: string, input: FinishDelegationInput): FinishDelegationResult {
+    return finishDelegation(this.db, execId, input);
   }
 
   /** A SessionSteward bound to this memory's database and bot identity. */

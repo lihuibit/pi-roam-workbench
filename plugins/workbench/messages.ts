@@ -17,6 +17,12 @@ export const messages = {
       "Run one read-only SELECT over this Bot's visible memory events/episodes (max 50 rows).",
     memoryBookmark:
       "Append a bookmark note to this Bot's memory, through the server (the sole writer).",
+    delegateToAgent:
+      "Dispatch a brief to an execution Agent session in a workspace (role dev/review/research). Durable first, then the server creates the session and sends the brief exactly once; returns the delegation id and event anchors.",
+    checkDelegation:
+      "Check one of this Bot's delegations by id (status, workspace, execution session, anchors, concise summary), or list recent delegations when no id is given.",
+    cancelDelegation:
+      "Cancel one of this Bot's in-flight delegations: stops the execution session and locks the delegation as cancelled so it can never complete or deliver afterwards.",
   },
 } as const;
 

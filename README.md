@@ -37,6 +37,8 @@ Idle reflection (`memory.reflect(modelCaller)`) incrementally rewrites `cognitio
 
 The workbench plugin wires that engine into Bot sessions: the server (sole writer of `registry.sqlite` and `events.sqlite`) disables each Bot session's automatic compaction via `setCompaction({ enabled: false })` on creation and on startup recovery, renders the `{ staticPrefix, epochSnapshot, deltaTail }` context per request, and executes memory tools through a typed worker↔server bridge. Each Bot worker injects memory in `beforeRequest` (request-only, byte-stable within an epoch), registers the four read-only memory tools plus `memory_bookmark`, and runs the steward loop — `onRunEnd`/idle-boundary evaluation, in-place `conversation.compact` with a `beforeCompact` checkpoint, and `conversation.reset(handoff)` rollovers deferred via `pending_rollover` and executed only by the worker itself. The server's idle fallback sweep catches missed run-end evaluations and persisted pending rollovers after restarts.
 
+Bots can also delegate work to execution Agents (`delegate_to_agent` / `check_delegation` / `cancel_delegation`): the `delegations` table in `events.sqlite` is persisted before any host side effect, execution sessions are created bound to the target workspace and dispatched with idempotency key `requestId = exec_id`, and a serialized reconciler (also run on startup) recovers crashes in `creating`/`running`, distinguishes `done`/`failed`/`stopped`, locks `cancelled` against later overwrite, and delivers each concise summary (`[#e…]` anchor + exec-session reference) to the owning Bot exactly once.
+
 ## Scripts
 
 ```
