@@ -27,12 +27,14 @@ import { piRoamPeer, type BotHeaderView, type CognitionPanelView, type Workbench
 import {
   WorkbenchApp,
   filterWorkbenchPaletteItems,
+  formatLocalTimestamp,
+  workbenchBotCountLabel,
   initialWorkbenchAppModalValues,
   workbenchPaletteItems,
   type WorkbenchAppEnv,
   type WorkbenchAppProps,
 } from "../app-ui.ts";
-import { registerWorkbenchApp, registerWorkbenchWeb } from "../ui.ts";
+import { BotComposerBadge, registerWorkbenchApp, registerWorkbenchWeb } from "../ui.ts";
 import { ComposerPartsToken, SessionPartsToken, WorkbenchStandaloneProvider, buildSidePartEntry, descriptorElementFactory } from "../web-host.ts";
 import { BotComposerBadgeWrapper, BotSessionHeaderWrapper, WorkbenchAppWrapper, notifyWorkbenchRefresh, type WebWrapperDeps } from "../web-wrappers.ts";
 
@@ -1181,6 +1183,281 @@ describe("PR #10 QA R2: created-session toast copy never duplicates 会话/Sessi
     const zhText = await submitNewAgentSession("zh", "Fix login");
     assert.ok(zhText.includes("已新建 Agent 会话: Fix login"), "zh toast carries the title once");
     assert.ok(!zhText.includes("会话 会话"), "no duplication with a title either");
+  });
+});
+
+
+
+// ---------------------------------------------------------------------------
+// QA round 3 polish (Tavi): archive confirmation + navigation, workspace
+// create/row behavior, composer-badge hiding, local timestamps, Session
+// Info dedupe, Bot-count pluralization + nowrap toggle.
+// ---------------------------------------------------------------------------
+
+describe("PR #10 QA R3 (items 4+5+6): local time, Session Info dedupe, Bot pluralization", () => {
+  it("formatLocalTimestamp renders local YYYY-MM-DD HH:mm and falls back raw on garbage", () => {
+    const iso = "2026-12-25T10:31:20.723Z";
+    const formatted = formatLocalTimestamp(iso);
+    assert.match(formatted, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.ok(!formatted.includes("T"), "no raw ISO T separator");
+    const d = new Date(iso);
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    assert.equal(formatted, `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`);
+    assert.match(formatLocalTimestamp(1_700_000_100_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.equal(formatLocalTimestamp("not-a-date"), "not-a-date");
+  });
+
+  it("Session Info shows local time, 基本信息/Details once each (zh + en)", () => {
+    const agentProps = (locale: "zh" | "en"): WorkbenchAppProps =>
+      baseProps({
+        locale,
+        selection: { kind: "agent", workspaceId: "ws-a", sessionRecordId: "as-1" },
+        header: null,
+        conventions: null,
+        cognition: null,
+      });
+    const zhText = textOf(WorkbenchApp(agentProps("zh"), baseEnv()));
+    assert.equal(zhText.split("会话信息").length - 1, 1, "会话信息 appears exactly once (inspector header)");
+    assert.ok(zhText.includes("基本信息"), "inner card heading is 基本信息");
+    assert.ok(!/T\d{2}:\d{2}:\d{2}/.test(zhText), "no raw UTC ISO timestamp in Session Info");
+    assert.ok(zhText.includes(formatLocalTimestamp(SNAPSHOT.workspaces[0]!.agentSessions[0]!.createdAt)), "local time rendered");
+
+    const enText = textOf(WorkbenchApp(agentProps("en"), { ...baseEnv(), locale: "en" }));
+    assert.equal(enText.split("Session Info").length - 1, 1, "Session Info appears exactly once");
+    assert.ok(enText.includes("Details"), "inner card heading is Details");
+  });
+
+  it("Bot count pluralizes in English (0 Bots / 1 Bot / 2 Bots), unit form in Chinese", () => {
+    assert.equal(workbenchBotCountLabel(0, messages.en), "0 Bots");
+    assert.equal(workbenchBotCountLabel(1, messages.en), "1 Bot");
+    assert.equal(workbenchBotCountLabel(2, messages.en), "2 Bots");
+    assert.equal(workbenchBotCountLabel(1, messages.zh), "1 个 Bot");
+    assert.equal(workbenchBotCountLabel(3, messages.zh), "3 个 Bot");
+
+    const withBots = (n: number): WorkbenchSnapshot => ({
+      workspaces: [
+        {
+          workspace: SNAPSHOT.workspaces[0]!.workspace,
+          bots: SNAPSHOT.workspaces[0]!.bots[0]!.bot.botId === "pm" && n > 0
+            ? Array.from({ length: n }, (_, i) => ({
+                bot: { ...SNAPSHOT.workspaces[0]!.bots[0]!.bot, botId: `bot-${i}` },
+                session: null,
+                executions: [],
+              }))
+            : [],
+          agentSessions: [],
+        },
+      ],
+    });
+    for (const [n, label] of [[0, "0 Bots"], [1, "1 Bot"], [2, "2 Bots"]] as const) {
+      const text = textOf(WorkbenchApp(baseProps({ locale: "en", snapshot: withBots(n) }), { ...baseEnv(), locale: "en" }));
+      assert.ok(text.includes(label), `rail shows ${label}`);
+      assert.ok(!text.includes("1 Bots"), "never the broken plural");
+    }
+  });
+
+  it("stylesheet keeps the rail toggle label on one line (nowrap + flex-shrink 0)", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "workbench-app.css"), "utf8");
+    assert.match(css, /\.wb-bot-toggle\{[^}]*white-space:nowrap;flex-shrink:0/);
+  });
+});
+
+describe("PR #10 QA R3 (item 3): composer badge marker + standalone CSS hide", () => {
+  it("BotComposerBadge root carries data-workbench-composer-badge=true; CSS hides it in the frame host", () => {
+    const badge = BotComposerBadge(
+      { session: "sess-pm", header: HEADER },
+      { h: descriptorElementFactory, locale: "en" },
+    );
+    assert.ok(findByData(badge, "data-workbench-composer-badge", "true"), "badge root marked");
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "workbench-app.css"), "utf8");
+    assert.ok(
+      css.includes(".wb-session-frame-host [data-workbench-composer-badge]{display:none!important}"),
+      "standalone app hides the duplicate composer badge strip",
+    );
+  });
+});
+
+describe("PR #10 QA R3 (items 1+2): archive confirmation/navigation and workspace select/create behavior", () => {
+  interface FakeAgent {
+    sessionRecordId: string;
+    title: string;
+  }
+
+  function makeWorld(initialAgents: FakeAgent[]) {
+    let agents = [...initialAgents];
+    let betaCreated = false;
+    const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
+    const snapshot = (): WorkbenchSnapshot => ({
+      workspaces: [
+        ...(betaCreated
+          ? [
+              {
+                workspace: { workspaceId: "beta", name: "Beta", dir: "/tmp/beta", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null },
+                bots: [],
+                agentSessions: [],
+              },
+            ]
+          : []),
+        {
+          workspace: SNAPSHOT.workspaces[0]!.workspace,
+          bots: [SNAPSHOT.workspaces[0]!.bots[0]!],
+          agentSessions: agents.map((a) => ({
+            sessionRecordId: a.sessionRecordId,
+            workspaceId: "ws-a",
+            sessionId: `sess-${a.sessionRecordId}`,
+            title: a.title,
+            status: "active" as const,
+            createdAt: 1_700_000_100_000,
+            handedOffToBotId: null,
+          })),
+        },
+      ],
+    });
+    const plain: Plain = {
+      workbenchSnapshot: async (args) => {
+        calls.push({ method: "workbenchSnapshot", args });
+        return snapshot();
+      },
+      readConventions: async (args) => {
+        calls.push({ method: "readConventions", args });
+        return { botId: String(args["botId"] ?? "pm"), content: "- rule" };
+      },
+      cognitionPanel: async () => COGNITION,
+      botHeader: async () => HEADER,
+      archiveWorkspaceAgentSession: async (args) => {
+        calls.push({ method: "archiveWorkspaceAgentSession", args });
+        const id = String(args["sessionRecordId"]);
+        agents = agents.filter((a) => a.sessionRecordId !== id);
+        return { sessionRecordId: id, workspaceId: "ws-a", sessionId: null, title: null, status: "archived", createdAt: 1, handedOffToBotId: null };
+      },
+      createWorkspace: async (args) => {
+        calls.push({ method: "createWorkspace", args });
+        betaCreated = true;
+        return { workspaceId: "beta", name: "Beta", dir: "/tmp/beta", defaultDevModel: null, defaultReviewModel: null, agentsMdPath: null };
+      },
+    };
+    return { plain, calls, snapshot, agentCount: () => agents.length };
+  }
+
+  it("archive asks first (no RPC), cancel backs out; confirm archives, stays in workspace, resets to Chat", async () => {
+    const world = makeWorld([
+      { sessionRecordId: "as-1", title: "First" },
+      { sessionRecordId: "as-2", title: "Second" },
+    ]);
+    const hooks = new FakeHooks();
+    const deps = fakeDeps(hooks, world.plain, { locale: "en", useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    const settle = async (): Promise<void> => {
+      hooks.runEffects();
+      await flush();
+    };
+    const archiveCalls = (): number =>
+      world.calls.filter((c) => c.method === "archiveWorkspaceAgentSession").length;
+
+    render();
+    await settle();
+    let tree = render();
+    click(findByData(tree, "data-agent-session-row", "as-1"));
+    tree = render();
+    await settle();
+    tree = render();
+    // Move to Files mode so the reset to Chat is observable.
+    click(findByData(tree, "data-mode", "files"));
+    tree = render();
+    assert.match(String(findByData(tree, "data-mode", "files")?.props["className"] ?? ""), /(^| )on( |$)/, "files mode active");
+
+    // First click only arms the confirmation.
+    click(findByData(tree, "data-act-archive-agent-session", "as-1"));
+    tree = render();
+    assert.equal(archiveCalls(), 0, "no archive RPC before confirmation");
+    assert.ok(findByData(tree, "data-archive-confirm"), "inline confirmation shown");
+    assert.ok(textOf(tree).includes("Archive this session?"), "confirmation question copy");
+    // Cancel backs out cleanly.
+    click(findByData(tree, "data-act-archive-cancel", "as-1"));
+    tree = render();
+    assert.equal(findByData(tree, "data-archive-confirm"), null, "confirmation dismissed on cancel");
+    assert.equal(archiveCalls(), 0, "still no RPC after cancel");
+
+    // Confirm: RPC fires once, lands on the next session in the SAME
+    // workspace, tab back to Chat.
+    click(findByData(tree, "data-act-archive-agent-session", "as-1"));
+    tree = render();
+    click(findByData(tree, "data-act-archive-confirm", "as-1"));
+    await settle();
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(archiveCalls(), 1, "archive RPC fired exactly once after confirm");
+    assert.deepEqual(
+      world.calls.filter((c) => c.method === "archiveWorkspaceAgentSession").map((c) => c.args),
+      [{ sessionRecordId: "as-1" }],
+    );
+    assert.ok(findByData(tree, "data-act-archive-agent-session", "as-2"), "next session in same workspace selected");
+    assert.match(String(findByData(tree, "data-mode", "chat")?.props["className"] ?? ""), /(^| )on( |$)/, "centre reset to Chat");
+
+    // Archive the last session too: workspace empty/overview state, still Chat.
+    click(findByData(tree, "data-act-archive-agent-session", "as-2"));
+    tree = render();
+    click(findByData(tree, "data-act-archive-confirm", "as-2"));
+    await settle();
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(archiveCalls(), 2);
+    assert.ok(findByData(tree, "data-workspace-overview"), "workspace overview shown (no jump to a Bot)");
+    assert.equal(findByData(tree, "data-insp-tab"), null, "no Bot inspector tabs in workspace overview");
+    assert.ok(textOf(tree).includes("Alpha"), "still in the same workspace");
+    assert.match(String(findByData(tree, "data-mode", "chat")?.props["className"] ?? ""), /(^| )on( |$)/, "still Chat after archiving the last session");
+  });
+
+  it("creating a workspace selects it without opening New Session; workspace row click does not jump to a Bot", async () => {
+    const world = makeWorld([{ sessionRecordId: "as-1", title: "First" }]);
+    const hooks = new FakeHooks();
+    const deps = fakeDeps(hooks, world.plain, { locale: "en", useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    const settle = async (): Promise<void> => {
+      hooks.runEffects();
+      await flush();
+    };
+    const setField = (tree: unknown, field: string, value: string): void => {
+      const input = findByData(tree, "data-modal-field", field);
+      assert.ok(input, `modal field ${field} present`);
+      (input.props["onChange"] as (e: unknown) => void)({ target: { value } });
+    };
+
+    render();
+    await settle();
+    let tree = render();
+    click(findByData(tree, "data-act-new-workspace-foot"));
+    tree = render();
+    setField(tree, "workspaceName", "Beta");
+    tree = render();
+    setField(tree, "workspaceDir", "/tmp/beta");
+    tree = render();
+    click(findByData(tree, "data-modal-submit"));
+    await settle();
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(world.calls.filter((c) => c.method === "createWorkspace").length, 1, "workspace created");
+    assert.equal(findByData(tree, "data-workbench-modal"), null, "no modal left open after creation");
+    assert.equal(findByData(tree, "data-modal-field", "sessionTitle"), null, "New Session modal NOT popped open");
+    assert.ok(findByData(tree, "data-workspace-overview"), "new workspace selected (overview shown)");
+
+    // Row click: focus ws-a without jumping into its Bot.
+    click(findByData(tree, "data-workspace-row", "ws-a"));
+    tree = render();
+    await settle();
+    tree = render();
+    assert.ok(findByData(tree, "data-workspace-overview"), "workspace row click shows workspace overview");
+    assert.equal(findByData(tree, "data-insp-tab"), null, "did not jump into the Bot inspector");
+    assert.ok(textOf(tree).includes("Alpha"), "workspace context shown");
   });
 });
 

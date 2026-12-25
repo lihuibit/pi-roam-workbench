@@ -37,7 +37,9 @@ export type WorkbenchSelection =
   | { readonly kind: "none" }
   | { readonly kind: "bot"; readonly botId: string }
   | { readonly kind: "worker"; readonly botId: string; readonly execId: string }
-  | { readonly kind: "agent"; readonly sessionRecordId: string; readonly workspaceId: string };
+  | { readonly kind: "agent"; readonly sessionRecordId: string; readonly workspaceId: string }
+  /** A Workspace focused on its own (empty/overview state; no session jumped into). */
+  | { readonly kind: "workspace"; readonly workspaceId: string };
 
 /** The creation modals (decoupled, PR #10): workspace alone, Bot (existing/new workspace), Agent Session. */
 export type WorkbenchAppModal =
@@ -85,6 +87,9 @@ export interface WorkbenchAppEnv {
   onSelectWorker?: ((botId: string, execId: string) => void) | undefined;
   onSelectAgentSession?: ((sessionRecordId: string) => void) | undefined;
   onArchiveAgentSession?: ((sessionRecordId: string) => void) | undefined;
+  onConfirmArchive?: ((sessionRecordId: string) => void) | undefined;
+  onCancelArchive?: (() => void) | undefined;
+  onSelectWorkspace?: ((workspaceId: string) => void) | undefined;
   onToggleWorkspaceFilter?: ((workspaceId: string) => void) | undefined;
   onClearWorkspaceFilter?: (() => void) | undefined;
   onToggleBotWorkers?: ((botId: string) => void) | undefined;
@@ -134,6 +139,8 @@ export interface WorkbenchAppProps {
   readonly selectedHistoryName: string;
   readonly pendingChecksDone: readonly string[];
   readonly handoffBotId: string;
+  /** Record id awaiting archive confirmation in the Session Info panel, else null. */
+  readonly confirmingArchiveRecordId?: string | null | undefined;
   readonly nativeView: unknown;
   readonly homeHref: string;
   readonly error: string | null;
@@ -182,6 +189,19 @@ export function workbenchInitials(name: string): string {
 /** `~/…`-shortened directory for chips/rail rows (`/home/<user>/…` → `~/…`). */
 export function shortWorkbenchPath(dir: string): string {
   return dir.replace(/^\/home\/[^/]+/, "~");
+}
+
+/** Local `YYYY-MM-DD HH:mm` for a timestamp (number or date string); raw value when unparseable. */
+export function formatLocalTimestamp(value: number | string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Bot count with English pluralization (`1 Bot`, otherwise `N Bots`); zh uses the unit form. */
+export function workbenchBotCountLabel(count: number, m: Msg): string {
+  return `${count} ${count === 1 ? m.botsCountOne : m.botsCountUnit}`;
 }
 
 /** HH:MM for an epoch-ms timestamp (rail session times). */
@@ -433,7 +453,10 @@ function workspaceBlock(
         className: `wb-ws-item${props.wsFilter === group.workspace.workspaceId ? " sel" : ""}`,
         "data-workspace-row": group.workspace.workspaceId,
         title: group.workspace.dir,
-        onClick: () => env.onToggleWorkspaceFilter?.(group.workspace.workspaceId),
+        onClick: () =>
+          env.onSelectWorkspace !== undefined
+            ? env.onSelectWorkspace(group.workspace.workspaceId)
+            : env.onToggleWorkspaceFilter?.(group.workspace.workspaceId),
       },
       h("span", { className: "wb-ws-ic" }, wbIcon(env, "FolderIcon")),
       h(
@@ -443,7 +466,7 @@ function workspaceBlock(
           "div",
           { className: "wb-ws-name" },
           group.workspace.name,
-          h("span", { className: "wb-cnt" }, `${group.bots.length} ${m.botsCountUnit}`),
+          h("span", { className: "wb-cnt" }, workbenchBotCountLabel(group.bots.length, m)),
         ),
         h("div", { className: "wb-ws-path mono" }, shortWorkbenchPath(group.workspace.dir)),
       ),
@@ -706,6 +729,10 @@ export function workbenchCrumb(
   if (agent !== null) {
     return [agent.group.workspace.name, agentSessionTitle(agent.record, m, agent.index)];
   }
+  if (selection.kind === "workspace") {
+    const group = snapshot?.workspaces.find((candidate) => candidate.workspace.workspaceId === selection.workspaceId);
+    if (group !== undefined) return [group.workspace.name];
+  }
   return [];
 }
 
@@ -869,6 +896,15 @@ export function WorkbenchCenter(props: WorkbenchAppProps, env: WorkbenchAppEnv):
       );
       headChildren.push(
         h("span", { className: "wb-avatar wb-ctx-avatar" }, wbIcon(env, "SmartToyIcon", "wb-ic sm")),
+      );
+    } else if (selection.kind === "workspace") {
+      const group = props.snapshot?.workspaces.find(
+        (candidate) => candidate.workspace.workspaceId === selection.workspaceId,
+      );
+      title = group?.workspace.name ?? m.selectSessionHint;
+      dir = group?.workspace.dir ?? null;
+      headChildren.push(
+        h("span", { className: "wb-avatar wb-ctx-avatar" }, wbIcon(env, "FolderIcon", "wb-ic sm")),
       );
     } else {
       title = botView.bot.name;
@@ -1368,7 +1404,7 @@ function agentInfoPanel(
     h(
       "div",
       { className: "wb-card" },
-      h("h4", null, wbIcon(env, "InfoIcon", "wb-ic xs"), m.sessionInfo),
+      h("h4", null, wbIcon(env, "InfoIcon", "wb-ic xs"), m.sessionDetails),
       h(
         "div",
         { className: "wb-kv" },
@@ -1391,7 +1427,7 @@ function agentInfoPanel(
         "div",
         { className: "wb-kv" },
         h("span", { className: "wb-k" }, m.createdAt),
-        h("span", { className: "wb-v" }, new Date(record.createdAt).toISOString()),
+        h("span", { className: "wb-v" }, formatLocalTimestamp(record.createdAt)),
       ),
       record.handedOffToBotId !== null
         ? h(
@@ -1452,6 +1488,31 @@ function agentInfoPanel(
           wbIcon(env, "ArchiveIcon", "wb-ic sm"),
           m.archiveSession,
         ),
+        props.confirmingArchiveRecordId === record.sessionRecordId
+          ? h(
+              "div",
+              { className: "wb-archive-confirm", "data-archive-confirm": "", role: "alert" },
+              h("span", null, m.archiveConfirmQuestion),
+              h(
+                "button",
+                {
+                  className: "wb-btn danger",
+                  "data-act-archive-confirm": record.sessionRecordId,
+                  onClick: () => env.onConfirmArchive?.(record.sessionRecordId),
+                },
+                m.archiveSession,
+              ),
+              h(
+                "button",
+                {
+                  className: "wb-btn",
+                  "data-act-archive-cancel": record.sessionRecordId,
+                  onClick: () => env.onCancelArchive?.(),
+                },
+                m.cancel,
+              ),
+            )
+          : null,
       ),
     ),
   );
@@ -1479,6 +1540,66 @@ export function WorkbenchInspector(props: WorkbenchAppProps, env: WorkbenchAppEn
       ),
       h("div", { className: "wb-insp-body" }, agentInfoPanel(props, env, m, agent)),
     );
+  }
+  const wsSelection = props.selection;
+  if (wsSelection.kind === "workspace") {
+    const group = props.snapshot?.workspaces.find(
+      (candidate) => candidate.workspace.workspaceId === wsSelection.workspaceId,
+    );
+    if (group !== undefined) {
+      return h(
+        "aside",
+        { className: "wb-inspector", "data-workbench-inspector": "", "data-workspace-overview": "" },
+        h(
+          "div",
+          { className: "wb-insp-tabs" },
+          h(
+            "div",
+            { className: "wb-insp-single" },
+            wbIcon(env, "FolderIcon", "wb-ic sm"),
+            m.workspacesSection,
+          ),
+        ),
+        h(
+          "div",
+          { className: "wb-insp-body" },
+          h(
+            "div",
+            { className: "wb-sess-hero" },
+            h("span", { className: "wb-aic" }, wbIcon(env, "FolderIcon")),
+            h(
+              "div",
+              { style: { minWidth: 0 } },
+              h("div", { className: "wb-nm" }, group.workspace.name),
+              h("div", { className: "wb-sub mono" }, group.workspace.dir),
+            ),
+          ),
+          h(
+            "div",
+            { className: "wb-card" },
+            h(
+              "div",
+              { className: "wb-kv" },
+              h("span", { className: "wb-k" }, m.boundWorkspace),
+              h("span", { className: "wb-v" }, group.workspace.name),
+            ),
+            h(
+              "div",
+              { className: "wb-kv" },
+              h("span", { className: "wb-k" }, m.bots),
+              h("span", { className: "wb-v" }, workbenchBotCountLabel(group.bots.length, m)),
+            ),
+            h(
+              "div",
+              { className: "wb-kv" },
+              h("span", { className: "wb-k" }, m.agentSession),
+              h("span", { className: "wb-v" }, String(group.agentSessions.length)),
+            ),
+          ),
+          h("div", { className: "wb-empty-note" }, m.selectSessionHint),
+        ),
+      );
+    }
   }
   const view = selectedBotView(props.snapshot, props.selection);
   const tabs = h(

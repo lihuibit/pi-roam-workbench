@@ -784,6 +784,7 @@ export function BotComposerBadge(props: BotComposerBadgeProps, env: UiEnv): unkn
     "span",
     {
       "data-bot-composer-badge": props.header.botId,
+      "data-workbench-composer-badge": "true",
       style: {
         display: "inline-flex",
         alignItems: "center",

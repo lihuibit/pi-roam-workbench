@@ -912,6 +912,11 @@ export function effectiveWorkbenchSelection(
       }
     }
   }
+  if (selection.kind === "workspace") {
+    for (const group of snapshot.workspaces) {
+      if (group.workspace.workspaceId === selection.workspaceId) return selection;
+    }
+  }
   for (const group of snapshot.workspaces) {
     const first = group.bots[0];
     if (first !== undefined) return { kind: "bot", botId: first.bot.botId };
@@ -1040,6 +1045,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [selectedHistoryName, setSelectedHistoryName] = useStateHook("");
   const [pendingChecksDone, setPendingChecksDone] = useStateHook<readonly string[]>([]);
   const [handoffBotId, setHandoffBotId] = useStateHook("");
+  const [confirmingArchiveFor, setConfirmingArchiveFor] = useStateHook<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useStateHook(false);
   const [paletteQuery, setPaletteQuery] = useStateHook("");
   const [paletteHighlight, setPaletteHighlight] = useStateHook(0);
@@ -1145,6 +1151,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   };
 
   const selectBot = (botId: string): void => {
+    setConfirmingArchiveFor(null);
     const view = findBotView(botId);
     if (view === null) return;
     if (view.bot.sessionId === null) {
@@ -1205,8 +1212,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       void runGuarded(async () => {
         await callUi(plain, "createWorkspace", { input: { workspaceId, name, dir } });
         setNotice(`${m.createdWorkspace} ${name}`);
-        setModal({ kind: "newAgentSession", workspaceId });
+        setModal(null);
         setModalValues(initialWorkbenchAppModalValues);
+        setSelection({ kind: "workspace", workspaceId });
+        setWsFilter(workspaceId);
         refresh();
       });
       return;
@@ -1320,13 +1329,50 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     });
   };
 
-  const archiveAgent = (sessionRecordId: string): void => {
+  /** First tap on 归档会话 only arms the in-app confirmation (no RPC yet). */
+  const requestArchiveAgent = (sessionRecordId: string): void => {
+    setConfirmingArchiveFor(sessionRecordId);
+  };
+
+  const cancelArchiveAgent = (): void => {
+    setConfirmingArchiveFor(null);
+  };
+
+  /**
+   * Confirmed archive: archive the record, then STAY in its workspace —
+   * select the next remaining active Agent Session there, or that
+   * workspace's empty/overview state — and reset the centre tab to Chat.
+   */
+  const confirmArchiveAgent = (sessionRecordId: string): void => {
     void runGuarded(async () => {
       await callUi(plain, "archiveWorkspaceAgentSession", { sessionRecordId });
       setNotice(m.archivedSession);
-      setSelection({ kind: "none" });
+      setConfirmingArchiveFor(null);
+      const group = snapshot?.workspaces.find((candidate) =>
+        candidate.agentSessions.some((record) => record.sessionRecordId === sessionRecordId),
+      );
+      const workspaceId = group?.workspace.workspaceId ?? agentRecord?.workspaceId ?? null;
+      const remaining = group?.agentSessions.find(
+        (record) => record.sessionRecordId !== sessionRecordId && record.status === "active",
+      );
+      if (workspaceId !== null && remaining !== undefined) {
+        setSelection({ kind: "agent", workspaceId, sessionRecordId: remaining.sessionRecordId });
+      } else if (workspaceId !== null) {
+        setSelection({ kind: "workspace", workspaceId });
+        setWsFilter(workspaceId);
+      } else {
+        setSelection({ kind: "none" });
+      }
+      setMode("chat");
+      setMainConversation(undefined);
       refresh();
     });
+  };
+
+  const selectWorkspace = (workspaceId: string): void => {
+    setConfirmingArchiveFor(null);
+    setSelection({ kind: "workspace", workspaceId });
+    setWsFilter(workspaceId);
   };
 
   const handOffAgent = (sessionRecordId: string, botId: string | null): void => {
@@ -1389,7 +1435,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     } else if (id.startsWith("agent:")) {
       selectAgentByRecord(id.slice("agent:".length));
     } else if (id.startsWith("workspace:")) {
-      setWsFilter(id.slice("workspace:".length));
+      selectWorkspace(id.slice("workspace:".length));
     }
   };
 
@@ -1512,6 +1558,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       selectedHistoryName,
       pendingChecksDone,
       handoffBotId,
+      confirmingArchiveRecordId: confirmingArchiveFor,
       paletteOpen,
       paletteQuery,
       paletteHighlight,
@@ -1548,7 +1595,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onSelectBot: selectBot,
       onSelectWorker: (botId, execId) => setSelection({ kind: "worker", botId, execId }),
       onSelectAgentSession: selectAgentByRecord,
-      onArchiveAgentSession: archiveAgent,
+      onArchiveAgentSession: requestArchiveAgent,
+      onConfirmArchive: confirmArchiveAgent,
+      onCancelArchive: cancelArchiveAgent,
+      onSelectWorkspace: selectWorkspace,
       onToggleWorkspaceFilter: (workspaceId) =>
         setWsFilter(wsFilter === workspaceId ? null : workspaceId),
       onClearWorkspaceFilter: () => setWsFilter(null),

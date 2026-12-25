@@ -272,3 +272,13 @@
 /* Our memory side view stands down via WorkbenchStandaloneContext inside
    the app; hide its pane cell/tab too if the frame area still carries it. */
 .wb-app .wb-session-frame-host [data-coding-view="lihui.workbench.memory"]{display:none!important}
+
+/* --- QA round 3 polish -------------------------------------------------- */
+/* The composer badge (Part/Epoch pill) duplicates the centre context bar
+   inside the standalone app (it can mount in the placed frame's composer
+   outside our context tree); hide it there. Coding App is untouched. */
+.wb-app .wb-session-frame-host [data-workbench-composer-badge]{display:none!important}
+/* The Show Bot sessions label must never wrap in the 268px rail. */
+.wb-app .wb-bot-toggle{white-space:nowrap;flex-shrink:0}
+/* Inline archive confirmation row in the Session Info actions. */
+.wb-app .wb-archive-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--wb-red-soft);border-radius:9px;background:var(--wb-red-soft);color:var(--wb-ink2);font-size:12.5px}
