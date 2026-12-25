@@ -31,7 +31,12 @@ export interface RenderedContext {
   conventionsBlock: string;
   /** True when at least one layer has non-whitespace text (an all-empty re-paste would be noise). */
   hasConventions: boolean;
-  /** Segment-start cognition snapshot + recent segment titles + capability notes. Stable within an epoch. */
+  /**
+   * Segment-start cognition snapshot + recent segment titles +
+   * capability notes. The cognition part is stable within an epoch;
+   * the recent-title list refreshes when a new episode is written
+   * (PR-12 chat segmentation), so the next request sees the segment.
+   */
   epochSnapshot: string;
   /** Cognition changes since the snapshot (additions/modifications/deletions), or "" when unchanged. */
   deltaTail: string;
@@ -135,6 +140,8 @@ export function truncateConventionsForRepaste(
 interface EpochCacheEntry {
   epochSnapshot: string;
   cognitionAtSnapshot: string;
+  /** Highest visible episode id baked into the snapshot's title list (PR-12). */
+  episodeHighWater: number;
 }
 
 export class ContextRenderer {
@@ -192,11 +199,25 @@ export class ContextRenderer {
     const staticPrefix = `${buildIdentityBlock(this.resolveIdentity())}\n${conventionsBlock}`;
 
     let cached = this.cache.get(epoch);
+    const episodeHighWater = this.latestEpisodeId();
     if (!cached) {
       const cognitionAtSnapshot = this.files.snapshotCognition();
       cached = {
         epochSnapshot: this.buildEpochSnapshot(cognitionAtSnapshot),
         cognitionAtSnapshot,
+        episodeHighWater,
+      };
+      this.cache.set(epoch, cached);
+    } else if (episodeHighWater !== cached.episodeHighWater) {
+      // PR-12: a chat segment (or reflection episode) written mid-epoch
+      // must appear in the recent-title list from the next request on.
+      // Only the title list refreshes — the cognition snapshot stays
+      // the epoch's original, so the delta tail still compares
+      // against the segment-start cognition.
+      cached = {
+        ...cached,
+        epochSnapshot: this.buildEpochSnapshot(cached.cognitionAtSnapshot),
+        episodeHighWater,
       };
       this.cache.set(epoch, cached);
     }
@@ -214,6 +235,26 @@ export class ContextRenderer {
       epochSnapshot: cached.epochSnapshot,
       deltaTail,
     };
+  }
+
+  /** Highest episode id visible to this renderer (0 when none). */
+  private latestEpisodeId(): number {
+    let row: Record<string, unknown> | undefined;
+    if (this.botId) {
+      row = this.db.prepare("SELECT id FROM episodes WHERE bot_id = ? ORDER BY id DESC LIMIT 1").get(this.botId) as
+        | Record<string, unknown>
+        | undefined;
+    } else if (this.workspaceId) {
+      row = this.db
+        .prepare("SELECT id FROM episodes WHERE workspace_id = ? ORDER BY id DESC LIMIT 1")
+        .get(this.workspaceId) as Record<string, unknown> | undefined;
+    } else {
+      row = this.db.prepare("SELECT id FROM episodes ORDER BY id DESC LIMIT 1").get() as
+        | Record<string, unknown>
+        | undefined;
+    }
+    const id = row?.id;
+    return typeof id === "bigint" ? Number(id) : typeof id === "number" ? id : 0;
   }
 
   private buildEpochSnapshot(cognition: string): string {

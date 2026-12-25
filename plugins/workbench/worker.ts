@@ -49,7 +49,7 @@ import {
   type StewardDecision,
   type StewardInput,
 } from "../../packages/memory-core/src/index.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { workbenchPlugin } from "./plugin.ts";
 import {
   BOT_PROFILE_TOOL_NAMES,
@@ -61,6 +61,7 @@ import {
   resolveBridgeContext,
   WorkbenchBridgeContract,
   type BotProfileToolName,
+  type CapturedBotEventInput,
   type DelegationToolName,
   type MemoryToolInput,
   type MemoryToolName,
@@ -80,6 +81,7 @@ import {
   hook,
   type BeforeCompactRequest,
   type BeforeCompactResult,
+  type ContentBlock,
   type Context,
   type DurableConversation,
   type Extension,
@@ -343,6 +345,151 @@ function messageText(message: Message): string {
     .join("");
 }
 
+// -- PR-12 event capture ----------------------------------------------------
+// The worker extracts capturable events from the durable messages it
+// already sees (`beforeRequest` requests and the run-end context
+// view): real user messages, Bot replies, assistant tool calls, and
+// tool results. System messages are never captured (they carry our
+// own injected identity/conventions), and neither are our per-request
+// injected snapshot/delta/re-paste user messages. Each draft carries
+// a stable dedupe key (tool-call id, else session+role+time+content
+// hash), so re-sending the visible history on every request — after
+// streaming, reconnects, or a worker restart — writes each event
+// exactly once server-side.
+
+/** Hard cap per captured content, so one huge tool result cannot bloat the log. */
+export const MAX_CAPTURE_CONTENT_CHARS = 16_000;
+
+function captureHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+function truncateCapture(text: string): { content: string; truncated: boolean } {
+  if (text.length <= MAX_CAPTURE_CONTENT_CHARS) return { content: text, truncated: false };
+  return {
+    content: `${text.slice(0, MAX_CAPTURE_CONTENT_CHARS)}\n… [captured excerpt truncated]`,
+    truncated: true,
+  };
+}
+
+function captureIso(timestamp: number): string | undefined {
+  return Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toISOString() : undefined;
+}
+
+function stringField(block: ContentBlock, key: string): string | undefined {
+  const value = block[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Extract the capturable events from one durable message list for
+ * `sessionId` (pure; the caller dedupes by key before sending).
+ * Assistant text and each toolCall block become separate events;
+ * toolResult messages keep their tool call id in meta.
+ */
+export function extractCapturableEvents(
+  messages: readonly Message[],
+  sessionId: string,
+): CapturedBotEventInput[] {
+  const out: CapturedBotEventInput[] = [];
+  const push = (draft: CapturedBotEventInput): void => {
+    if (draft.content.trim().length === 0) return;
+    out.push(draft);
+  };
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    const ts = captureIso(message.timestamp);
+    if (message.role === "user") {
+      const text = messageText(message);
+      if (
+        text.startsWith("<memory-snapshot") ||
+        text.startsWith("<memory-delta>") ||
+        text.startsWith("<conventions-repaste>")
+      ) {
+        continue;
+      }
+      const { content, truncated } = truncateCapture(text);
+      push({
+        actor: "user",
+        kind: "message",
+        content,
+        ...(ts !== undefined ? { ts } : {}),
+        dedupeKey: `msg:${sessionId}:user:${message.timestamp}:${captureHash(text)}`,
+        ...(truncated ? { meta: { truncated: true } } : {}),
+      });
+      continue;
+    }
+    if (message.role === "assistant") {
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      const textParts: string[] = [];
+      for (const block of blocks) {
+        if (block.type === "toolCall") {
+          const toolName = stringField(block, "name") ?? "tool";
+          const toolCallId = stringField(block, "id") ?? stringField(block, "toolCallId");
+          const argsValue = block.arguments;
+          const argsText =
+            typeof argsValue === "string" ? argsValue : JSON.stringify(argsValue ?? "");
+          const raw = `${toolName} ${argsText}`.trim();
+          const { content, truncated } = truncateCapture(raw);
+          push({
+            actor: "bot",
+            kind: "tool_call",
+            content,
+            ...(ts !== undefined ? { ts } : {}),
+            dedupeKey:
+              toolCallId !== undefined
+                ? `toolcall:${sessionId}:${toolCallId}`
+                : `toolcall:${sessionId}:${message.timestamp}:${captureHash(raw)}`,
+            meta: {
+              ...(toolCallId !== undefined ? { toolCallId } : {}),
+              toolName,
+              ...(truncated ? { truncated: true } : {}),
+            },
+          });
+        } else if (typeof block.text === "string") {
+          textParts.push(block.text);
+        }
+      }
+      const text = textParts.join("");
+      if (text.trim().length > 0) {
+        const { content, truncated } = truncateCapture(text);
+        push({
+          actor: "bot",
+          kind: "message",
+          content,
+          ...(ts !== undefined ? { ts } : {}),
+          dedupeKey: `msg:${sessionId}:bot:${message.timestamp}:${captureHash(text)}`,
+          ...(truncated ? { meta: { truncated: true } } : {}),
+        });
+      }
+      continue;
+    }
+    // toolResult
+    const text = messageText(message);
+    const toolCallId = message.toolCallId;
+    const { content, truncated } = truncateCapture(
+      text.trim().length > 0 ? text : `(${message.toolName} result)`,
+    );
+    push({
+      actor: "bot",
+      kind: "tool_result",
+      content,
+      ...(ts !== undefined ? { ts } : {}),
+      dedupeKey:
+        typeof toolCallId === "string" && toolCallId.length > 0
+          ? `toolresult:${sessionId}:${toolCallId}`
+          : `toolresult:${sessionId}:${message.timestamp}:${captureHash(text)}`,
+      meta: {
+        ...(typeof toolCallId === "string" && toolCallId.length > 0 ? { toolCallId } : {}),
+        toolName: message.toolName,
+        isError: message.isError,
+        ...(truncated ? { truncated: true } : {}),
+      },
+    });
+  }
+  return out;
+}
+
 /** Text used only to estimate context size: visible text plus tool-call names/arguments. */
 function requestTextForEstimate(message: Message): string {
   if (typeof message.content === "string") return message.content;
@@ -449,6 +596,8 @@ export class BotWorker {
   private lastDecision: StewardDecision | null = null;
   /** Instructions of the steward-initiated compaction in flight, if any (MF6 scoping). */
   private stewardCompactionInstructions: string | null = null;
+  /** Dedupe keys this worker already sent (server dedupes again, so a restart re-send is safe). */
+  private readonly sentCaptureKeys = new Set<string>();
   /** True only while this worker executes its own steward `conversation.compact(...)`. */
   private stewardCompactionInFlight = false;
 
@@ -480,6 +629,32 @@ export class BotWorker {
   /** Forward this hook/tool call's chord context to the bridge client supplier. */
   private noteBridgeContext(context: Context): void {
     if (this.bridgeContextHolder) this.bridgeContextHolder.current = context;
+  }
+
+  /**
+   * Send not-yet-sent capturable events from `messages` to the
+   * server (PR-12), in bounded batches. Never throws into the
+   * caller: capture is best-effort — a failed batch stays unsent
+   * and is retried on the next request, and a bridge without
+   * `captureEvents` (older fakes) simply skips capture.
+   */
+  async captureMessages(messages: readonly Message[]): Promise<void> {
+    const capture = (this.bridge as Partial<WorkbenchBridge>).captureEvents;
+    if (typeof capture !== "function") return;
+    const drafts = extractCapturableEvents(messages, this.sessionId).filter(
+      (draft) => draft.dedupeKey == null || !this.sentCaptureKeys.has(draft.dedupeKey),
+    );
+    if (drafts.length === 0) return;
+    // Bound growth: the server dedupes by key anyway, so forgetting
+    // old keys only risks a harmless re-send that dedupes server-side.
+    if (this.sentCaptureKeys.size > 5000) this.sentCaptureKeys.clear();
+    for (let i = 0; i < drafts.length; i += 200) {
+      const chunk = drafts.slice(i, i + 200);
+      await capture.call(this.bridge, this.sessionId, { events: chunk });
+      for (const draft of chunk) {
+        if (draft.dedupeKey != null) this.sentCaptureKeys.add(draft.dedupeKey);
+      }
+    }
   }
 
   /** The durable extension this worker contributes to `HarnessPlugins`. */
@@ -664,6 +839,14 @@ export class BotWorker {
   ): Promise<{ messages: Message[] } | undefined> {
     this.noteBridgeContext(context);
     if (!(await this.isPrimaryConversation(api.conversationId, context))) return undefined;
+    // PR-12 capture: persist this request's real messages/tool
+    // events before injecting memory. Best-effort — a capture
+    // failure must never break the request itself.
+    try {
+      await this.captureMessages(request.messages);
+    } catch {
+      // Retried on the next request (nothing was marked sent).
+    }
     let rendered;
     try {
       rendered = await this.bridge.renderContext(this.sessionId);
@@ -838,6 +1021,16 @@ export class BotWorker {
     if (!(await this.isPrimaryConversation(api.conversationId, context))) return null;
     if (this.processedRunEnds.has(end.taskId)) return null;
     this.processedRunEnds.add(end.taskId);
+    // PR-12 capture of the just-finished turn (the final Bot reply
+    // may never appear in a later request): read the durable
+    // context view and send anything new, dedupe-key idempotent.
+    try {
+      const conversation = await this.primaryConversation(context);
+      const view = await conversation.context?.(context);
+      if (view) await this.captureMessages(view.messages);
+    } catch {
+      // Best-effort: the next request's capture covers the same events.
+    }
     const metrics = await this.resolveMetrics(api, context);
     if (!metrics) return null;
     return this.evaluateAndExecute(metrics, context);

@@ -14,6 +14,7 @@ import type {
   CognitionPanelView,
   ConventionLayer,
   ConventionsView,
+  EventRecord,
   LayeredConventionsView,
   WorkbenchBotView,
   WorkbenchSnapshot,
@@ -21,7 +22,7 @@ import type {
   WorkspaceSessionRecord,
 } from "./contract.ts";
 import { messages, resolveWorkbenchLocale, type MessageLocale } from "./messages.ts";
-import { diffLines, type UiEnv } from "./ui.ts";
+import { diffLines, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
 
@@ -121,6 +122,18 @@ export interface WorkbenchAppEnv {
   onSaveBotProfile?: ((botId: string, input: { name?: string; profile?: string }) => void) | undefined;
   onSelectHistory?: ((name: string) => void) | undefined;
   onRollbackCognition?: ((botId: string, name: string) => void) | undefined;
+  /** PR-12: cognition editor draft edited / saved (manual edit archives the old version). */
+  onCognitionDraft?: ((content: string) => void) | undefined;
+  onSaveCognition?: ((botId: string, content: string) => void) | undefined;
+  /** PR-12: pending-check layer/text draft edited. */
+  onPendingDraft?: ((checkId: string, patch: PendingCheckDraft) => void) | undefined;
+  /** PR-12: approve/dismiss one pending check from the UI. */
+  onApprovePendingCheck?: ((botId: string, checkId: string, layer: ConventionLayer, text: string) => void) | undefined;
+  onDismissPendingCheck?: ((botId: string, checkId: string) => void) | undefined;
+  /** PR-12: expand/collapse one timeline episode (raw events load on expand). */
+  onExpandEpisode?: ((botId: string, episodeId: number) => void) | undefined;
+  /** PR-12: manual reflection trigger (“立即整理”). */
+  onRequestReflection?: ((botId: string) => void) | undefined;
   onRollover?: ((sessionId: string) => void) | undefined;
   onCancelDelegation?: ((botId: string, execId: string) => void) | undefined;
   onTogglePendingCheck?: ((checkId: string) => void) | undefined;
@@ -158,6 +171,11 @@ export interface WorkbenchAppProps {
   readonly cognition: CognitionPanelView | null;
   readonly selectedHistoryName: string;
   readonly pendingChecksDone: readonly string[];
+  /** PR-12: manual cognition draft (null = the saved text), pending drafts, timeline expansion. */
+  readonly cognitionDraft?: string | null | undefined;
+  readonly pendingDrafts?: Readonly<Record<string, PendingCheckDraft>> | undefined;
+  readonly expandedEpisodeIds?: readonly number[] | undefined;
+  readonly episodeEventsById?: Readonly<Record<number, readonly EventRecord[]>> | undefined;
   readonly handoffBotId: string;
   /** Record id awaiting archive confirmation in the Session Info panel, else null. */
   readonly confirmingArchiveRecordId?: string | null | undefined;
@@ -1251,6 +1269,10 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
     );
   }
   if (props.memTab === "cog") {
+    const cognitionDraft = props.cognitionDraft ?? props.cognition?.current ?? "";
+    const rs = props.cognition?.reflectionStatus;
+    const episodes = props.cognition?.episodes ?? [];
+    const expandedIds = props.expandedEpisodeIds ?? [];
     return h(
       "div",
       null,
@@ -1266,6 +1288,145 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
         { className: "wb-md-view", "data-cognition-current": "" },
         props.cognition?.current ?? "",
       ),
+      h(
+        "div",
+        { className: "wb-field" },
+        h("label", null, m.editCognition),
+        h("textarea", {
+          className: "wb-md-edit",
+          "data-cognition-editor": "",
+          spellCheck: false,
+          value: cognitionDraft,
+          onChange: (event: { target?: { value?: unknown } } | undefined) =>
+            env.onCognitionDraft?.(fieldValue(event)),
+        }),
+      ),
+      h(
+        "div",
+        { className: "wb-md-foot" },
+        h("span", { className: "wb-sp" }),
+        h(
+          "button",
+          {
+            className: "wb-btn primary sm",
+            "data-act-save-cognition": "",
+            onClick: () => env.onSaveCognition?.(botId, cognitionDraft),
+          },
+          wbIcon(env, "CheckIcon", "wb-ic xs"),
+          m.saveCognition,
+        ),
+      ),
+      h(
+        "div",
+        { className: "wb-card", "data-reflection-status": "" },
+        h("h4", null, wbIcon(env, "HistoryIcon", "wb-ic xs"), m.reflectionStatusTitle),
+        rs === undefined
+          ? h("div", { className: "wb-empty-note" }, m.none)
+          : h(
+              "div",
+              null,
+              h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.reflectionStatusTitle),
+                h(
+                  "span",
+                  { className: "wb-v", "data-reflection-state": "" },
+                  `${reflectionStatusLabel(rs.status, m)}${rs.reason.length > 0 ? ` — ${rs.reason}` : ""}`,
+                ),
+              ),
+              h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.lastReflection),
+                h("span", { className: "wb-v mono" }, rs.lastRunAt.length > 0 ? rs.lastRunAt : m.none),
+              ),
+              h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.reflectionCursor),
+                h("span", { className: "wb-v mono" }, `e${rs.lastEventId} / ep${rs.lastEpisodeId}`),
+              ),
+              h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.pendingNewEvents),
+                h(
+                  "span",
+                  { className: "wb-v mono" },
+                  `${rs.pendingEvents} · ${rs.pendingBookmarks} ${m.pendingBookmarks} · ${rs.pendingEpisodes} ${m.pendingEpisodes}`,
+                ),
+              ),
+              h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.reflectModelLabel),
+                h("span", { className: "wb-v mono" }, rs.reflectModel ?? m.none),
+              ),
+            ),
+        h(
+          "button",
+          {
+            className: "wb-btn sm",
+            "data-act-reflect-now": "",
+            onClick: () => env.onRequestReflection?.(botId),
+          },
+          wbIcon(env, "HistoryIcon", "wb-ic xs"),
+          m.reflectNow,
+        ),
+      ),
+      h("h4", { className: "wb-card-title" }, m.episodeTimelineTitle),
+      episodes.length === 0
+        ? h("div", { className: "wb-empty-note", "data-episode-timeline-empty": "" }, m.none)
+        : h(
+            "div",
+            { className: "wb-timeline", "data-episode-timeline": "" },
+            ...episodes.map((episode) => {
+              const isExpanded = expandedIds.includes(episode.id);
+              const loaded = props.episodeEventsById?.[episode.id];
+              return h(
+                "div",
+                { className: "wb-ep", "data-episode": String(episode.id) },
+                h(
+                  "div",
+                  { className: "wb-ep-t" },
+                  h("span", { "data-episode-title": String(episode.id) }, episode.title),
+                ),
+                h(
+                  "div",
+                  { className: "wb-ep-meta mono" },
+                  `${episode.kind} · ${episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
+                ),
+                h("div", { className: "wb-ep-sum" }, episode.summary),
+                h(
+                  "button",
+                  {
+                    className: "wb-btn sm ghost",
+                    "data-episode-expand": String(episode.id),
+                    onClick: () => env.onExpandEpisode?.(botId, episode.id),
+                  },
+                  isExpanded ? m.collapse : m.expand,
+                ),
+                isExpanded
+                  ? h(
+                      "div",
+                      { className: "wb-ep-evlist", "data-episode-events": String(episode.id) },
+                      loaded === undefined
+                        ? h("div", { className: "wb-ep-ev" }, m.loading)
+                        : loaded.length === 0
+                          ? h("div", { className: "wb-ep-ev" }, m.noEventsInEpisode)
+                          : loaded.map((event) =>
+                              h(
+                                "div",
+                                { className: "wb-ep-ev mono", key: String(event.id) },
+                                `[#e${event.id}] ${event.actor}/${event.kind}: ${event.content}`,
+                              ),
+                            ),
+                    )
+                  : null,
+              );
+            }),
+          ),
     );
   }
   const history = props.cognition?.history ?? [];
@@ -1424,13 +1585,30 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         wbIcon(env, "MenuBookIcon", "wb-ic xs"),
         m.pendingChecksTitle,
         h("span", { className: "wb-sp" }),
-        h("span", { className: "wb-mono" }, String(checks.filter((c) => !props.pendingChecksDone.includes(c.id)).length)),
+        h(
+          "span",
+          { className: "wb-mono", "data-pending-open-count": "" },
+          String(checks.filter((c) => c.status === "open").length),
+        ),
       ),
       checks.length === 0
         ? h("div", { className: "wb-empty-note" }, m.none)
         : null,
       ...checks.map((check) => {
         const done = props.pendingChecksDone.includes(check.id);
+        const isOpen = check.status === "open";
+        const isProposal = check.type === "proposal";
+        const draft = props.pendingDrafts?.[check.id];
+        const layer: ConventionLayer = draft?.layer ?? check.suggestedLayer ?? "bot";
+        const textValue = draft?.text ?? check.suggestedText ?? check.conventionExcerpt;
+        const evidenceIds = [
+          ...new Set([
+            ...(check.conventionEventId != null ? [check.conventionEventId] : []),
+            ...check.evidenceEventIds,
+          ]),
+        ];
+        const stop = (event: { stopPropagation?: () => void } | undefined): void =>
+          event?.stopPropagation?.();
         return h(
           "div",
           {
@@ -1442,8 +1620,88 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
           h(
             "div",
             { className: "wb-t" },
+            h(
+              "div",
+              { className: "wb-check-kind" },
+              isProposal ? m.proposedConvention : m.conflictSuspect,
+            ),
             check.conventionExcerpt,
             h("div", { className: "wb-src mono" }, check.suspicion),
+            h(
+              "div",
+              { className: "wb-src mono", "data-pending-evidence": check.id },
+              `${m.evidenceLabel}: ${evidenceIds.map((id) => `[#e${id}]`).join(" ") || m.none}`,
+            ),
+            isOpen && isProposal
+              ? h(
+                  "div",
+                  { className: "wb-check-layers", "data-pending-layers": check.id },
+                  (
+                    [
+                      ["global", m.convLayerGlobal],
+                      ["workspace", m.convLayerWorkspace],
+                      ["bot", m.convLayerBot],
+                    ] as Array<[ConventionLayer, string]>
+                  ).map(([key, label]) =>
+                    h(
+                      "button",
+                      {
+                        className: layer === key ? "wb-btn primary sm" : "wb-btn sm",
+                        "data-pending-layer": `${check.id}:${key}`,
+                        onClick: (event: { stopPropagation?: () => void } | undefined) => {
+                          stop(event);
+                          env.onPendingDraft?.(check.id, { layer: key });
+                        },
+                      },
+                      label,
+                    ),
+                  ),
+                )
+              : null,
+            isOpen && isProposal
+              ? h("textarea", {
+                  className: "wb-md-edit wb-check-text",
+                  "data-pending-text": check.id,
+                  spellCheck: false,
+                  value: textValue,
+                  // QA Round 1 P1: editing the wording must never bubble
+                  // into the card row's done-toggle (green check +
+                  // strikethrough) — only Approve/Dismiss change status.
+                  onClick: (event: { stopPropagation?: () => void } | undefined) => stop(event),
+                  onChange: (event: { target?: { value?: unknown } } | undefined) =>
+                    env.onPendingDraft?.(check.id, { text: fieldValue(event) }),
+                })
+              : null,
+            isOpen
+              ? h(
+                  "div",
+                  { className: "wb-check-actions" },
+                  h(
+                    "button",
+                    {
+                      className: "wb-btn primary sm",
+                      "data-pending-approve": check.id,
+                      onClick: (event: { stopPropagation?: () => void } | undefined) => {
+                        stop(event);
+                        env.onApprovePendingCheck?.(view.bot.botId, check.id, layer, textValue);
+                      },
+                    },
+                    m.approveConvention,
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "wb-btn sm",
+                      "data-pending-dismiss": check.id,
+                      onClick: (event: { stopPropagation?: () => void } | undefined) => {
+                        stop(event);
+                        env.onDismissPendingCheck?.(view.bot.botId, check.id);
+                      },
+                    },
+                    m.dismissCheck,
+                  ),
+                )
+              : h("div", { className: "wb-src mono" }, pendingCheckStatusLabel(check.status, m)),
           ),
         );
       }),
@@ -1746,8 +2004,12 @@ export function WorkbenchInspector(props: WorkbenchAppProps, env: WorkbenchAppEn
           onClick: () => env.onInspTab?.("session"),
         },
         m.sessionTab,
-        (props.cognition?.pendingChecks.length ?? 0) > 0
-          ? h("span", { className: "wb-n" }, String(props.cognition?.pendingChecks.length))
+        (props.cognition?.pendingChecks.filter((c) => c.status === "open").length ?? 0) > 0
+          ? h(
+              "span",
+              { className: "wb-n", "data-pending-open-count": "" },
+              String(props.cognition?.pendingChecks.filter((c) => c.status === "open").length ?? 0),
+            )
           : null,
       ),
     ),

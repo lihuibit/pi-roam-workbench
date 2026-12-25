@@ -12,12 +12,14 @@ import type {
   DelegationRole,
   DelegationStatus,
   EpisodeCard,
+  EventRecord,
   EventWindow,
   ListEpisodesInput,
   MemoryQueryInput,
   MemoryReadInput,
   MemorySearchInput,
   QueryResult,
+  ReflectionStatus,
   RenderedContext,
   SearchHit,
   StewardDecision,
@@ -26,7 +28,7 @@ import type {
   StewardOperationState,
 } from "../../packages/memory-core/src/index.ts";
 
-export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus };
+export type { ConventionLayer, DelegationRecord, DelegationRole, DelegationStatus, EventRecord, PendingCheck, ReflectionStatus };
 
 /** A registered project workspace (M1), as stored. */
 export interface WorkspaceRecord {
@@ -173,6 +175,40 @@ export interface MemoryBookmarkInput {
 
 export interface MemoryBookmarkResult {
   bookmarkEventId: number;
+}
+
+/**
+ * One captured Bot-session event (PR-12): a real user message, a Bot
+ * reply, a tool call, or a tool result, extracted by the worker from
+ * the durable conversation and appended by the server (sole writer)
+ * with secret redaction and dedupe-key idempotency. The worker
+ * supplies no bot/workspace identity — the server derives both from
+ * the calling `sessionId` and stamps its own session id.
+ */
+export interface CapturedBotEventInput {
+  actor: "user" | "bot";
+  kind: "message" | "tool_call" | "tool_result";
+  content: string;
+  /** ISO-8601 message time when the host provides one. */
+  ts?: string | null | undefined;
+  /** Stable idempotency key (tool-call id or session+time+hash). */
+  dedupeKey?: string | null | undefined;
+  meta?: Record<string, unknown> | undefined;
+}
+
+/** `captureEvents` batches appended events (bounded per call server-side). */
+export interface CaptureBotEventsInput {
+  events: CapturedBotEventInput[];
+}
+
+export interface CaptureBotEventsResult {
+  /** Rows newly written by this call. */
+  captured: number;
+  /** Events whose dedupe key was already on disk (no duplicate written). */
+  duplicates: number;
+  /** Events refused as malformed (bad actor/kind/content/key). */
+  skipped: number;
+  eventIds: number[];
 }
 
 export type MemoryToolInput =
@@ -373,6 +409,13 @@ export interface WorkbenchBridge {
   cancelDelegation(sessionId: string, input: CancelDelegationInput): Promise<DelegationResult>;
   /** `update_bot_profile`: name/profile only, scoped by the calling Bot's session. */
   updateBotProfile(sessionId: string, input: BotProfileInput): Promise<BotProfileView>;
+  /**
+   * PR-12 event capture: append this Bot session's real messages /
+   * tool calls / tool results to `events.sqlite` (secret-redacted,
+   * dedupe-key idempotent). Fire-and-forget from the worker's hooks;
+   * failures must never break a request, so the worker swallows.
+   */
+  captureEvents(sessionId: string, input: CaptureBotEventsInput): Promise<CaptureBotEventsResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +550,7 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "checkDelegation",
   "cancelDelegation",
   "updateBotProfile",
+  "captureEvents",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -514,11 +558,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 14 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 15 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 14 methods are declared, so
+ * `hostAddress` is a function and all 15 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -529,7 +573,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 14 bridge methods, declared. */
+  /** All 15 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -558,6 +602,7 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       checkDelegation: piRoamPeer.method(args()),
       cancelDelegation: piRoamPeer.method(args()),
       updateBotProfile: piRoamPeer.method(args()),
+      captureEvents: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -620,6 +665,7 @@ export function createWorkbenchBridgeClient(
     checkDelegation: (sessionId, input) => call("checkDelegation", { sessionId, input }),
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
     updateBotProfile: (sessionId, input) => call("updateBotProfile", { sessionId, input }),
+    captureEvents: (sessionId, input) => call("captureEvents", { sessionId, input }),
   };
 }
 
@@ -750,12 +796,88 @@ export interface CognitionHistoryView {
   content: string;
 }
 
+/** One episode as the timeline shows it (title/kind/time/range/summary). */
+export interface EpisodeTimelineEntry {
+  id: number;
+  kind: string;
+  title: string;
+  summary: string;
+  ts: string;
+  startEventId: number;
+  endEventId: number;
+  /** Raw events inside the range, when the host counted them. */
+  eventCount?: number | undefined;
+}
+
+/** The episode timeline (PR-12): episodes newest first. */
+export interface EpisodeTimelineView {
+  botId: string;
+  episodes: EpisodeTimelineEntry[];
+}
+
+/** The raw events inside one episode (timeline expand view). */
+export interface EpisodeEventsView {
+  botId: string;
+  episodeId: number;
+  events: EventRecord[];
+}
+
+/**
+ * Reflection status (PR-12): lifecycle state, last run, the persisted
+ * cursor, what is still pending behind it, and the configured
+ * reflection model. `status` is `idle` until the first pass records
+ * otherwise.
+ */
+export interface ReflectionStatusView {
+  botId: string;
+  status: ReflectionStatus;
+  reason: string;
+  lastRunAt: string;
+  lastEventId: number;
+  lastEpisodeId: number;
+  pendingEvents: number;
+  pendingBookmarks: number;
+  pendingEpisodes: number;
+  /** The Bot's configured `reflectModel`, or null for the host default. */
+  reflectModel: string | null;
+}
+
 /** The cognition panel's data: current text, recent versions, pending checks. */
 export interface CognitionPanelView {
   botId: string;
   current: string;
   history: CognitionHistoryView[];
   pendingChecks: PendingCheck[];
+  /** PR-12: episode timeline and reflection status, when the server fills them. */
+  episodes?: EpisodeTimelineEntry[] | undefined;
+  reflectionStatus?: ReflectionStatusView | undefined;
+}
+
+/** The result of a manual cognition save (UI bridge only). */
+export interface SaveCognitionResult {
+  botId: string;
+  content: string;
+  eventId: number;
+  panel: CognitionPanelView;
+}
+
+/** `resolvePendingCheck` input: approve (with layer/text) or dismiss one check. */
+export interface ResolvePendingCheckInput {
+  checkId: string;
+  action: "approve" | "dismiss";
+  /** Approval target layer for proposals; defaults to the suggested layer. */
+  layer?: ConventionLayer | null | undefined;
+  /** Optional user-tweaked convention wording for proposals. */
+  text?: string | null | undefined;
+}
+
+/** The result of resolving one pending check (UI bridge only). */
+export interface ResolvePendingCheckResult {
+  botId: string;
+  check: PendingCheck;
+  /** True when an approval appended a line to a conventions layer. */
+  appended: boolean;
+  panel: CognitionPanelView;
 }
 
 /** The result of a one-click cognition rollback: the panel as it stands after. */
@@ -792,6 +914,23 @@ export interface WorkbenchUiBridge {
   updateBotProfile(botId: string, input: BotProfileInput): Promise<BotRecord>;
   cognitionPanel(botId: string): Promise<CognitionPanelView>;
   rollbackCognition(botId: string, historyName: string): Promise<CognitionRollbackResult>;
+  /** PR-12: manually save `cognition.md` (archives the replaced version, newest 5 kept). */
+  saveCognition(botId: string, content: string): Promise<SaveCognitionResult>;
+  /**
+   * PR-12: approve/dismiss one `pending_checks.json` entry. Approval
+   * of a proposal appends the wording (with `[#e<id>]`) to the chosen
+   * layer's `conventions.md` — the only proposal→conventions path,
+   * reachable from the user UI only, never from a model tool.
+   */
+  resolvePendingCheck(botId: string, input: ResolvePendingCheckInput): Promise<ResolvePendingCheckResult>;
+  /** PR-12: reverse-chronological episode timeline for the memory panel. */
+  episodeTimeline(botId: string): Promise<EpisodeTimelineView>;
+  /** PR-12: raw events inside one episode (timeline expand). */
+  episodeEvents(botId: string, episodeId: string): Promise<EpisodeEventsView>;
+  /** PR-12: current reflection status (state, cursor, pending counts, model). */
+  reflectionStatus(botId: string): Promise<ReflectionStatusView>;
+  /** PR-12: manual reflection trigger (“立即整理”): segment, then reflect now. */
+  requestReflection(botId: string): Promise<ReflectionStatusView>;
   createWorkspaceBot(input: CreateWorkspaceBotInput): Promise<WorkbenchBotView>;
   /**
    * Create/bind the Bot's session on retry (a `sessionId === null` Bot
@@ -855,6 +994,12 @@ export const WORKBENCH_UI_METHODS = [
   "readLayeredConventions",
   "saveLayerConventions",
   "updateBotProfile",
+  "saveCognition",
+  "resolvePendingCheck",
+  "episodeTimeline",
+  "episodeEvents",
+  "reflectionStatus",
+  "requestReflection",
 ] as const;
 
 export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
@@ -863,9 +1008,9 @@ export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
  * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
  * the server host). Declared through the real peer when present —
  * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
- * hostAddress: () => Server(), methods: { …all 19 } })` — so real chord
+ * hostAddress: () => Server(), methods: { …all 25 } })` — so real chord
  * `setUp`/`contractData` accept it; headlessly the marked structural
- * fallback below (function `hostAddress`, all 19 methods) is used.
+ * fallback below (function `hostAddress`, all 25 methods) is used.
  */
 export interface WorkbenchUiContractShape {
   readonly kind: "remote";
@@ -873,7 +1018,7 @@ export interface WorkbenchUiContractShape {
   readonly version: 1;
   readonly params: Record<string, never>;
   readonly hostAddress: (params: Record<string, never>) => unknown;
-  /** All 19 UI methods, declared. */
+  /** All 25 UI methods, declared. */
   readonly methods: Readonly<Record<WorkbenchUiMethodName, unknown>>;
 }
 
@@ -892,7 +1037,10 @@ function declareUiContract(): WorkbenchUiContractShape {
     // createBot {input}, createWorkspaceAgentSession {input},
     // listWorkspaceSessions {workspaceId, showBotSessions},
     // archiveWorkspaceAgentSession {sessionRecordId},
-    // handOffAgentSessionToBot {input}, cancelDelegation {botId, execId}.
+    // handOffAgentSessionToBot {input}, cancelDelegation {botId, execId},
+    // saveCognition {botId, content}, resolvePendingCheck {botId, checkId,
+    // action, layer, text}, episodeTimeline {botId}, episodeEvents
+    // {botId, episodeId}, reflectionStatus {botId}, requestReflection {botId}.
     const args = (): unknown =>
       piRoamPeer.obj({
         botId: piRoamPeer.opt(piRoamPeer.str()),
@@ -907,6 +1055,10 @@ function declareUiContract(): WorkbenchUiContractShape {
         layer: piRoamPeer.opt(piRoamPeer.str()),
         name: piRoamPeer.opt(piRoamPeer.str()),
         profile: piRoamPeer.opt(piRoamPeer.str()),
+        checkId: piRoamPeer.opt(piRoamPeer.str()),
+        action: piRoamPeer.opt(piRoamPeer.str()),
+        text: piRoamPeer.opt(piRoamPeer.str()),
+        episodeId: piRoamPeer.opt(piRoamPeer.str()),
         showBotSessions: piRoamPeer.opt(
           typeof piRoamPeer.bool === "function" ? piRoamPeer.bool() : piRoamPeer.unknown(),
         ),
@@ -931,6 +1083,12 @@ function declareUiContract(): WorkbenchUiContractShape {
       readLayeredConventions: piRoamPeer.method(args()),
       saveLayerConventions: piRoamPeer.method(args()),
       updateBotProfile: piRoamPeer.method(args()),
+      saveCognition: piRoamPeer.method(args()),
+      resolvePendingCheck: piRoamPeer.method(args()),
+      episodeTimeline: piRoamPeer.method(args()),
+      episodeEvents: piRoamPeer.method(args()),
+      reflectionStatus: piRoamPeer.method(args()),
+      requestReflection: piRoamPeer.method(args()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("ui", {
       version: 1,
@@ -996,5 +1154,18 @@ export function createWorkbenchUiClient(
     saveLayerConventions: (botId, layer, content) =>
       call("saveLayerConventions", { botId, layer, content }),
     updateBotProfile: (botId, input) => call("updateBotProfile", { botId, name: input.name ?? undefined, profile: input.profile ?? undefined }),
+    saveCognition: (botId, content) => call("saveCognition", { botId, content }),
+    resolvePendingCheck: (botId, input) =>
+      call("resolvePendingCheck", {
+        botId,
+        checkId: input.checkId,
+        action: input.action,
+        layer: input.layer ?? undefined,
+        text: input.text ?? undefined,
+      }),
+    episodeTimeline: (botId) => call("episodeTimeline", { botId }),
+    episodeEvents: (botId, episodeId) => call("episodeEvents", { botId, episodeId }),
+    reflectionStatus: (botId) => call("reflectionStatus", { botId }),
+    requestReflection: (botId) => call("requestReflection", { botId }),
   };
 }

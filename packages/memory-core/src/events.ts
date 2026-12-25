@@ -43,6 +43,14 @@ export interface AppendEventInput {
   content: string;
   meta?: Record<string, unknown>;
   ts?: string;
+  /**
+   * Idempotency key for captured events (PR-12): a second append with
+   * the same key returns the existing row instead of duplicating it,
+   * so streaming chunks, reconnects, restarts, and repeated hook
+   * invocations never double-write one message/tool event. Also
+   * honored when carried in `meta` as `dedupeKey` / `dedupe_key`.
+   */
+  dedupeKey?: string | null | undefined;
 }
 
 export interface CreateEpisodeInput {
@@ -149,15 +157,38 @@ export function mapEpisode(row: Record<string, unknown>): EpisodeRecord {
   };
 }
 
+/** The idempotency key carried by an append input (explicit field wins over meta spellings). */
+export function appendDedupeKey(input: AppendEventInput): string | null {
+  const candidates: unknown[] = [input.dedupeKey, input.meta?.dedupeKey, input.meta?.dedupe_key];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate;
+  }
+  return null;
+}
+
+/** The already-captured row for a dedupe key, when one was ever written. */
+export function findEventByDedupeKey(db: DatabaseSync, dedupeKey: string): EventRecord | undefined {
+  if (typeof dedupeKey !== "string" || dedupeKey.length === 0) return undefined;
+  const row = db.prepare("SELECT * FROM events WHERE dedupe_key = ?").get(dedupeKey) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapEvent(row) : undefined;
+}
+
 export function appendEvent(db: DatabaseSync, input: AppendEventInput): EventRecord {
   const scope = input.scope ?? (input.botId ? "bot" : input.workspaceId ? "workspace" : "global");
+  const dedupeKey = appendDedupeKey(input);
+  if (dedupeKey != null) {
+    const existing = findEventByDedupeKey(db, dedupeKey);
+    if (existing) return existing;
+  }
   const content = redactSecrets(input.content);
   const metaJson = JSON.stringify(input.meta ?? {});
   const ts = input.ts ?? nowIso();
   const result = db
     .prepare(
-      `INSERT INTO events (ts, scope, workspace_id, bot_id, session_id, actor, kind, content, meta_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO events (ts, scope, workspace_id, bot_id, session_id, actor, kind, content, meta_json, dedupe_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       ts,
@@ -169,6 +200,7 @@ export function appendEvent(db: DatabaseSync, input: AppendEventInput): EventRec
       input.kind,
       content,
       redactSecrets(metaJson),
+      dedupeKey,
     );
   const id = Number(result.lastInsertRowid);
   const row = db.prepare("SELECT * FROM events WHERE id = ?").get(id) as Record<string, unknown>;
