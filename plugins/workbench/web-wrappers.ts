@@ -50,6 +50,33 @@ import {
   type ElementFactory,
 } from "./web-host.ts";
 
+/**
+ * Module-level refresh signal shared by the three wrappers mounted
+ * together in one page: each wrapper keeps its own `refreshTick`
+ * for its own fetches, so a mutation in one wrapper (e.g. creating
+ * a workspace/Bot through the Cmd+K modal) must also tell the
+ * others — `WorkbenchRailSectionWrapper` subscribes and refetches
+ * its snapshot on every notification, so a just-created workspace
+ * appears in the sidebar immediately, without a remount.
+ */
+const workbenchRefreshListeners = new Set<() => void>();
+
+/** Subscribe to workbench refreshes; returns the unsubscribe function. */
+export function subscribeWorkbenchRefresh(listener: () => void): () => void {
+  workbenchRefreshListeners.add(listener);
+  return () => {
+    workbenchRefreshListeners.delete(listener);
+  };
+}
+
+/** Tell every subscribed wrapper that workbench data changed. */
+export function notifyWorkbenchRefresh(): void {
+  // Snapshot first: a listener may unsubscribe while being notified.
+  for (const listener of [...workbenchRefreshListeners]) {
+    listener();
+  }
+}
+
 /** The callable snapshot of a held UI-bridge reference (`held.plain`). */
 export interface HeldUiPlain {
   [method: string]: (args: Record<string, unknown>, ctx: object) => Promise<unknown>;
@@ -187,6 +214,10 @@ export function WorkbenchRailSectionWrapper(
       live = false;
     };
   }, [plain, refreshTick]);
+  // Refresh signal: mutations in the sibling wrappers (Cmd+K modal
+  // creation, Bot-header actions) bump this section's tick so the
+  // snapshot refetches while it stays mounted; unsubscribed on unmount.
+  useEffectHook(() => subscribeWorkbenchRefresh(() => setRefreshTick(refreshTick + 1)), [refreshTick]);
   // Inline creation submit: client validation first (shown inline,
   // form stays open), then the bridge; success collapses + resets
   // the form and refreshes the snapshot, RPC failure stays inline.
@@ -202,7 +233,9 @@ export function WorkbenchRailSectionWrapper(
         setError(null);
         setCreateOpen(false);
         setCreateForm(initialCreateWorkspaceBotFormState());
-        setRefreshTick(refreshTick + 1);
+        // Notify (not a local tick): our own subscription refetches,
+        // and every other mounted wrapper refreshes too.
+        notifyWorkbenchRefresh();
       } catch (caught) {
         setError(errorText(caught));
       }
@@ -307,6 +340,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         await action();
         setError(null);
         setRefreshTick(refreshTick + 1);
+        notifyWorkbenchRefresh();
       } catch (caught) {
         setError(errorText(caught));
       }
@@ -443,12 +477,34 @@ export function WorkbenchCommandHoldWrapper(
     };
   }, [plain, firstBotId, refreshTick]);
 
+  // Escape closes the Cmd+K modal while it is open (listener cleaned
+  // up on close/unmount). Structural document typing: the repo
+  // tsconfig has no DOM lib, and headless runs have no document.
+  useEffectHook(() => {
+    if (panel !== "create") return;
+    const doc = (globalThis as unknown as {
+      document?: {
+        addEventListener: (type: string, listener: (event: { key?: string }) => void) => void;
+        removeEventListener: (type: string, listener: (event: { key?: string }) => void) => void;
+      };
+    }).document;
+    if (doc === undefined || typeof doc.addEventListener !== "function") return;
+    const onKeydown = (event: { key?: string }): void => {
+      if (event.key === "Escape") setPanel("");
+    };
+    doc.addEventListener("keydown", onKeydown);
+    return () => {
+      doc.removeEventListener("keydown", onKeydown);
+    };
+  }, [panel]);
+
   const runAction = (action: () => Promise<unknown>): void => {
     void (async () => {
       try {
         await action();
         setError(null);
         setRefreshTick(refreshTick + 1);
+        notifyWorkbenchRefresh();
       } catch (caught) {
         setError(errorText(caught));
       }
@@ -502,6 +558,9 @@ export function WorkbenchCommandHoldWrapper(
           setPanel("");
           setCreateForm(initialCreateWorkspaceBotFormState());
           setRefreshTick(refreshTick + 1);
+          // The sidebar section is a sibling wrapper with its own
+          // tick: notify it so the new workspace appears immediately.
+          notifyWorkbenchRefresh();
         } catch (caught) {
           setError(errorText(caught));
         }

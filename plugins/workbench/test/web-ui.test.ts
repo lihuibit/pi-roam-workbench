@@ -49,6 +49,7 @@ import {
   workbenchTranslations,
   type ElementFactory,
 } from "../web-host.ts";
+import { notifyWorkbenchRefresh, subscribeWorkbenchRefresh } from "../web-wrappers.ts";
 import { FakeFacetSelf } from "./helpers.ts";
 
 interface Descriptor {
@@ -858,4 +859,18 @@ describe("web peer tokens (real chord 1.11.0 when installed)", () => {
       assert.equal((TranslationsToken as { name: string }).name, "chord.translations");
     },
   );
+});
+
+describe("workbench refresh signal (web-wrappers)", () => {
+  it("notifies subscribers until unsubscribed (sibling wrappers share one signal)", () => {
+    let heard = 0;
+    const unsubscribe = subscribeWorkbenchRefresh(() => {
+      heard += 1;
+    });
+    notifyWorkbenchRefresh();
+    assert.equal(heard, 1);
+    unsubscribe();
+    notifyWorkbenchRefresh();
+    assert.equal(heard, 1, "unsubscribed listener is no longer notified");
+  });
 });

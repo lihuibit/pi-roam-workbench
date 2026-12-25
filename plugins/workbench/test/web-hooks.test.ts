@@ -665,4 +665,182 @@ describe("web wrappers render with hook-enforcing useHeld (peer installed)", () 
       }
     },
   );
+
+  it(
+    "Cmd+K modal creation refreshes the mounted sidebar via the refresh signal (no remount)",
+    { skip: !peerReady, timeout: 60_000 },
+    async () => {
+      const React = reactModule as unknown as {
+        createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown;
+        Fragment: unknown;
+        useState: <T>(initial: T) => [T, (next: T) => void];
+        useEffect: (run: () => void | (() => void), deps?: readonly unknown[]) => void;
+        act: FakeAct;
+      };
+      const { JSDOM } = jsdomModule as unknown as {
+        JSDOM: new (html: string, options?: Record<string, unknown>) => { window: Record<string, unknown> };
+      };
+      const dom = new JSDOM("<!doctype html><html><body><div id=\"root5\"></div></body></html>", {
+        url: "http://localhost/",
+        pretendToBeVisual: true,
+      });
+      const win = dom.window as unknown as Record<string, unknown>;
+      setDomGlobals(win);
+      const { createRoot } = reactDomClientModule as unknown as {
+        createRoot: (container: unknown) => { render: (node: unknown) => void; unmount: () => void };
+      };
+      const act = React.act;
+      let snapshotCalls = 0;
+      let createdInput: unknown = null;
+      const plain: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+        workbenchSnapshot: async () => {
+          snapshotCalls += 1;
+          if (createdInput === null) return { workspaces: [] };
+          return {
+            workspaces: [
+              {
+                workspace: {
+                  workspaceId: "beta-space",
+                  name: "Beta Space",
+                  dir: "/tmp/beta-space",
+                  defaultDevModel: null,
+                  defaultReviewModel: null,
+                  agentsMdPath: null,
+                },
+                bots: [
+                  {
+                    bot: {
+                      botId: "beta-bot",
+                      name: "Beta Bot",
+                      role: "manager",
+                      workspaceId: "beta-space",
+                      mainModel: null,
+                      reflectModel: null,
+                      sessionId: null,
+                    },
+                    session: null,
+                    executions: [],
+                  },
+                ],
+              },
+            ],
+          };
+        },
+        createWorkspaceBot: async (args) => {
+          createdInput = args["input"];
+          return {};
+        },
+        readConventions: async (args) => ({ botId: args["botId"], content: "- rule" }),
+      };
+      const registrations: Array<{ cmd: unknown; handler: unknown }> = [];
+      const deps: WebWrapperDeps = {
+        useHeld: () => {
+          React.useState(0);
+          return { kind: "ready", held: { plain } };
+        },
+        useState: React.useState,
+        useEffect: React.useEffect,
+        useCommand: (cmd, handler) => {
+          registrations.push({ cmd, handler });
+        },
+        useLinks: () => ({}),
+        createElement: React.createElement as WebWrapperDeps["createElement"],
+      };
+      const RailWithDeps = (): unknown => WorkbenchRailSectionWrapper(undefined, deps);
+      const HoldWithDeps = (): unknown => WorkbenchCommandHoldWrapper(undefined, deps);
+      const BothWithDeps = (): unknown =>
+        React.createElement(React.Fragment, null, React.createElement(RailWithDeps), React.createElement(HoldWithDeps));
+      const container = (globalThis as unknown as { document: FakeDocument }).document.getElementById("root5")!;
+      const root = createRoot(container);
+      const inputOf = (selector: string): { value: string; dispatchEvent: (e: unknown) => void } => {
+        const el = container.querySelector(selector) as unknown as
+          | { value: string; dispatchEvent: (e: unknown) => void }
+          | null;
+        assert.ok(el, `${selector} rendered`);
+        return el;
+      };
+      const typeInto = async (selector: string, value: string): Promise<void> => {
+        const input = inputOf(selector);
+        const proto = (win["HTMLInputElement"] as { prototype: object }).prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        assert.ok(setter, "input value setter present");
+        (input as { focus?: () => void }).focus?.();
+        setter.call(input, value);
+        await act(async () => {
+          input.dispatchEvent(new (win["Event"] as new (type: string, init?: object) => unknown)("keyup", { bubbles: true }));
+        });
+        const propsKey = Object.keys(input).find((key) => key.startsWith("__reactProps$"));
+        const reactProps = propsKey
+          ? (input as unknown as Record<string, { onChange?: (event: unknown) => void } | undefined>)[propsKey]
+          : undefined;
+        if (typeof reactProps?.onChange === "function") {
+          const onChange = reactProps.onChange;
+          await act(async () => {
+            onChange({ target: input });
+          });
+        }
+      };
+      const openCreate = async (): Promise<void> => {
+        const registration = [...registrations]
+          .reverse()
+          .find((entry) => (entry.cmd as { id?: string })?.id === "lihui.workbench.new-workspace-bot");
+        assert.ok(registration, "new-workspace-bot command mounted at top level");
+        await act(async () => {
+          (registration.handler as () => void)();
+        });
+      };
+      try {
+        await act(async () => {
+          root.render(React.createElement(BothWithDeps));
+        });
+        // Both wrappers mounted together: the rail shows its empty state.
+        assert.match(container.textContent ?? "", /还没有工作区，点击下方创建第一个 Bot/);
+        const railBefore = container.querySelector("[data-workbench-rail]");
+        assert.ok(railBefore, "rail section mounted");
+        const snapshotsBeforeOpen = snapshotCalls;
+        assert.ok(snapshotsBeforeOpen >= 1, "snapshot fetched on mount");
+
+        // Escape closes the Cmd+K modal.
+        await openCreate();
+        assert.ok(container.querySelector("[data-workbench-create-modal]"), "modal opened via Cmd+K command");
+        const doc = win["document"] as { dispatchEvent: (event: unknown) => void };
+        const KeyboardEventCtor = win["KeyboardEvent"] as new (type: string, init?: object) => unknown;
+        await act(async () => {
+          doc.dispatchEvent(new KeyboardEventCtor("keydown", { key: "Escape", bubbles: true }));
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "Escape closes the modal");
+
+        // Reopen and submit a new workspace/Bot through the modal.
+        await openCreate();
+        await typeInto("[data-create-workspace-name]", "Beta Space");
+        assert.equal(inputOf("[data-create-workspace-id]").value, "beta-space", "modal form auto-slugs the workspace ID");
+        await typeInto("[data-create-workspace-dir]", "/tmp/beta-space");
+        await typeInto("[data-create-bot-name]", "Beta Bot");
+        const snapshotsBeforeSubmit = snapshotCalls;
+        await act(async () => {
+          container.querySelector("[data-create-submit]")!.click();
+        });
+        assert.deepEqual(createdInput, {
+          workspace: { workspaceId: "beta-space", name: "Beta Space", dir: "/tmp/beta-space" },
+          bot: { botId: "beta-bot", name: "Beta Bot", workspaceId: "beta-space" },
+        });
+        assert.equal(container.querySelector("[data-workbench-create-modal]"), null, "modal closes on success");
+
+        // Regression: the still-mounted sidebar refetched and shows the
+        // new workspace immediately (same DOM node — no remount).
+        assert.ok(snapshotCalls > snapshotsBeforeSubmit, "snapshot refetched after Cmd+K creation");
+        assert.equal(
+          container.querySelector("[data-workbench-rail]"),
+          railBefore,
+          "rail section was not remounted",
+        );
+        assert.match(railBefore.textContent ?? container.textContent ?? "", /Beta Space/);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+        (win.close as (() => void) | undefined)?.();
+      }
+    },
+  );
 });
