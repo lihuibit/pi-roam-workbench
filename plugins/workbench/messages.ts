@@ -19,11 +19,13 @@ const en = {
   memoryBookmark:
     "Append a bookmark note to this Bot's memory, through the server (the sole writer).",
   delegateToAgent:
-    "Dispatch a brief to an execution Agent session in a workspace (role dev/review/research). Durable first, then the server creates the session and sends the brief exactly once; returns the delegation id and event anchors.",
+    "Dispatch a brief to an execution Agent session in a workspace (role dev/review/research; optional name for a short human-readable label, optional model, optional workspaceId). Durable first, then the server creates the session and sends the brief exactly once; returns the delegation id and event anchors. Whether and when to delegate is decided by the user's request, this Bot's profile/workflow, and the conventions.",
   checkDelegation:
-    "Check one of this Bot's delegations by id (status, workspace, execution session, anchors, concise summary), or list recent delegations when no id is given.",
+    "Check one of this Bot's delegations by id (status, workspace, execution session, anchors, concise summary), or list recent delegations when no id is given (archived ones only with includeArchived).",
   cancelDelegation:
     "Cancel one of this Bot's in-flight delegations: stops the execution session and locks the delegation as cancelled so it can never complete or deliver afterwards.",
+  archiveDelegation:
+    "Archive one of this Bot's finished delegations (done/failed/stopped/cancelled). Archived history stays readable; whether to archive is decided by the user's request, this Bot's profile/workflow, and the conventions.",
   updateBotProfile:
     "Update this Bot's own name and/or profile (who this Bot is and what it is responsible for). This never changes conventions, which only the user can edit.",
   botProfile: "Profile",
@@ -116,6 +118,9 @@ const en = {
   newSessionAction: "New Session",
   archiveSession: "Archive Session",
   archiveConfirmQuestion: "Archive this session?",
+  archiveDelegationConfirmQuestion: "Archive this sub-agent?",
+  archivedDelegations: "Archived",
+  delegationArchived: "Sub-agent archived",
   archive: "Archive",
   agentSessionNote: "Independent Workspace Agent Session · Direct interaction in this project folder",
   noBotForHandoff: "This workspace has no steward Bot yet — create a Bot linked to it first",
@@ -255,11 +260,13 @@ const zh: Record<keyof typeof en, string> = {
   memoryQuery: "对一条只读 SELECT 查询此 Bot 可见的记忆事件/片段（最多 50 行）。",
   memoryBookmark: "通过服务端（唯一写入方）向此 Bot 的记忆追加一条书签笔记。",
   delegateToAgent:
-    "向工作区中的执行 Agent 会话派活（角色 dev/review/research）：先落盘，再由服务端建会话并恰好投递一次，返回委派编号与事件锚点。",
+    "向工作区中的执行 Agent 会话派活（角色 dev/review/research；可选 name 作为简短易读的名称标签、可选 model、可选 workspaceId）：先落盘，再由服务端建会话并恰好投递一次，返回委派编号与事件锚点。是否派活、何时派活由用户请求、此 Bot 的简介/工作方式与约定决定。",
   checkDelegation:
-    "按编号查询此 Bot 的一次委派（状态、工作区、执行会话、锚点、简要结论），或在未给编号时列出最近委派。",
+    "按编号查询此 Bot 的一次委派（状态、工作区、执行会话、锚点、简要结论），或在未给编号时列出最近委派（已归档的仅在 includeArchived 时返回）。",
   cancelDelegation:
     "取消此 Bot 进行中的一次委派：停止执行会话，并把委派锁定为 cancelled，此后不能再完成或回传。",
+  archiveDelegation:
+    "归档此 Bot 的一次已完成委派（done/failed/stopped/cancelled），归档后历史仍可读取；是否归档由用户请求、此 Bot 的简介/工作方式与约定决定。",
   updateBotProfile: "更新此 Bot 自身的名称和/或简介（它是谁、负责什么）。不能修改约定，约定只能由用户编辑。",
   botProfile: "简介",
   botProfileHint: "这个 Bot 是谁、负责什么，只属于这个 Bot。",
@@ -349,6 +356,9 @@ const zh: Record<keyof typeof en, string> = {
   newSessionAction: "新建会话",
   archiveSession: "归档会话",
   archiveConfirmQuestion: "归档这个会话？",
+  archiveDelegationConfirmQuestion: "归档这个子 Agent？",
+  archivedDelegations: "已归档",
+  delegationArchived: "已归档子 Agent",
   archive: "归档",
   agentSessionNote: "工作区独立会话 · 直接在当前项目目录交互",
   noBotForHandoff: "该工作区还没有管家 Bot，可先新建一个 Bot 并关联此工作区",

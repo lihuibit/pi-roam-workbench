@@ -55,6 +55,7 @@ import {
 } from "./render.ts";
 import {
   advancePart,
+  archiveDelegation,
   cancelDelegation,
   claimStewardOperation,
   completeStewardOperation,
@@ -79,6 +80,7 @@ import {
   transitionDelegation,
   updateBotSessionContextUsage,
   type AdvancePartInput,
+  type ArchiveDelegationResult,
   type AdvancePartResult,
   type BotSessionRecord,
   type ClaimStewardOperationInput,
@@ -307,10 +309,12 @@ export {
   setDelegationExecSession,
   transitionDelegation,
   cancelDelegation,
+  archiveDelegation,
   markDelegationDelivered,
   finishDelegation,
 } from "./schema.ts";
 export type {
+  ArchiveDelegationResult,
   AdvancePartInput,
   AdvancePartResult,
   BotSessionRecord,
@@ -833,6 +837,11 @@ export class Memory {
   /** Lock as `cancelled` (idempotent; terminal rows return unchanged). */
   cancelDelegation(execId: string, now?: number): DelegationRecord {
     return cancelDelegation(this.db, execId, now);
+  }
+
+  /** Archive a terminal delegation (PR #19); null when the row is unknown. */
+  archiveDelegation(execId: string, now?: number): ArchiveDelegationResult | null {
+    return archiveDelegation(this.db, execId, now);
   }
 
   /** Flip `delivered` 0 -> 1 for a terminal row (strictly idempotent). */

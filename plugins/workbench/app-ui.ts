@@ -141,6 +141,14 @@ export interface WorkbenchAppEnv {
   onRequestReflection?: ((botId: string) => void) | undefined;
   onRollover?: ((sessionId: string) => void) | undefined;
   onCancelDelegation?: ((botId: string, execId: string) => void) | undefined;
+  /** PR #19: first tap on a terminal task card's Archive button arms the inline confirmation. */
+  onArchiveDelegation?: ((botId: string, execId: string) => void) | undefined;
+  /** PR #19: confirmed archive of a sub-agent from the tasks panel. */
+  onConfirmArchiveDelegation?: ((botId: string, execId: string) => void) | undefined;
+  /** PR #19: dismiss the armed archive confirmation without archiving. */
+  onCancelArchiveDelegation?: (() => void) | undefined;
+  /** PR #19: expand/collapse the archived section of the tasks panel. */
+  onToggleArchivedTasks?: (() => void) | undefined;
   onTogglePendingCheck?: ((checkId: string) => void) | undefined;
   onHandoffBotChange?: ((botId: string) => void) | undefined;
   onHandOffAgentSession?: ((sessionRecordId: string, botId: string | null) => void) | undefined;
@@ -188,6 +196,10 @@ export interface WorkbenchAppProps {
   readonly handoffBotId: string;
   /** Record id awaiting archive confirmation in the Session Info panel, else null. */
   readonly confirmingArchiveRecordId?: string | null | undefined;
+  /** PR #19: exec id whose task-card archive confirmation is armed, else null. */
+  readonly confirmingArchiveExecId?: string | null | undefined;
+  /** PR #19: archived section expanded in the tasks panel (collapsed by default). */
+  readonly archivedTasksExpanded?: boolean | undefined;
   readonly nativeView: unknown;
   readonly homeHref: string;
   readonly error: string | null;
@@ -310,6 +322,26 @@ export function workbenchStatusLabel(status: string, m: Msg): string {
   }
 }
 
+/**
+ * PR #19: how a sub-agent is named everywhere it appears — its trimmed
+ * human-readable `name` when set, else the raw `execId`.
+ */
+export function delegationDisplayName(exec: { name?: string | null; execId: string }): string {
+  const name = typeof exec.name === "string" ? exec.name.trim() : "";
+  return name.length > 0 ? name : exec.execId;
+}
+
+/** PR #19: the `title` attribute carrying the exec id for debugging (named rows keep `<name> · <execId>`). */
+export function delegationTitle(exec: { name?: string | null; execId: string }): string {
+  const name = typeof exec.name === "string" ? exec.name.trim() : "";
+  return name.length > 0 ? `${name} · ${exec.execId}` : exec.execId;
+}
+
+/** PR #19: archived executions are hidden from sidebars/badges/active groups. */
+export function isArchivedExec(exec: { archivedAt?: number | null | undefined }): boolean {
+  return exec.archivedAt != null;
+}
+
 /** Bot live-status summary over its executions: running count, else idle. */
 export function workbenchBotStatus(view: WorkbenchBotView, m: Msg): { kind: "run" | "idle"; label: string } {
   const run = view.executions.filter((e) => e.status === "creating" || e.status === "running").length;
@@ -430,7 +462,9 @@ function botRow(
     (selection.kind === "bot" && selection.botId === view.bot.botId) ||
     (selection.kind === "worker" && selection.botId === view.bot.botId);
   const status = workbenchBotStatus(view, m);
-  const showWorkers = view.executions.length > 0 && (expanded || selected || searchActive);
+  // PR #19: archived sub-agents never appear under the Bot.
+  const visibleExecutions = view.executions.filter((exec) => !isArchivedExec(exec));
+  const showWorkers = visibleExecutions.length > 0 && (expanded || selected || searchActive);
   const children: unknown[] = [
     h(
       "div",
@@ -456,7 +490,7 @@ function botRow(
         ),
       ),
       h("span", { className: `wb-pill ${status.kind}` }, status.label),
-      view.executions.length > 0
+      visibleExecutions.length > 0
         ? h(
             "button",
             {
@@ -479,17 +513,20 @@ function botRow(
       h(
         "div",
         { className: "wb-workers" },
-        ...view.executions.map((exec) => {
+        ...visibleExecutions.map((exec) => {
           const wsel = selection.kind === "worker" && selection.execId === exec.execId;
+          const named = typeof exec.name === "string" && exec.name.trim().length > 0;
           return h(
             "div",
             {
               className: `wb-worker${wsel ? " sel" : ""}`,
               "data-worker-row": exec.execId,
+              title: delegationTitle(exec),
               onClick: () => env.onSelectWorker?.(view.bot.botId, exec.execId),
             },
             h("span", { className: `wb-dot ${exec.status === "running" || exec.status === "creating" ? "run" : exec.status === "done" ? "done" : exec.status === "failed" ? "wait" : "idle"}` }),
-            h("span", { className: "wb-wn" }, exec.execId),
+            // Names are prose (no mono look); unnamed rows keep the mono id.
+            h("span", { className: named ? "wb-wn plain" : "wb-wn" }, delegationDisplayName(exec)),
             h("span", { className: "wb-ws" }, workbenchStatusLabel(exec.status, m)),
           );
         }),
@@ -511,10 +548,13 @@ function workspaceBlock(
 ): unknown {
   const { h } = env;
   const agents = group.agentSessions;
-  const workers: Array<{ view: WorkbenchBotView; execId: string; status: string }> = [];
+  const workers: Array<{ view: WorkbenchBotView; exec: WorkbenchBotView["executions"][number] }> = [];
   if (props.showBotSessions) {
     for (const view of group.bots) {
-      for (const exec of view.executions) workers.push({ view, execId: exec.execId, status: exec.status });
+      // PR #19: archived sub-agents never appear under a Workspace.
+      for (const exec of view.executions) {
+        if (!isArchivedExec(exec)) workers.push({ view, exec });
+      }
     }
   }
   const children: unknown[] = [
@@ -591,21 +631,23 @@ function workspaceBlock(
       );
     });
     for (const worker of workers) {
+      const exec = worker.exec;
       const sel =
         props.selection.kind === "worker" &&
         props.selection.botId === worker.view.bot.botId &&
-        props.selection.execId === worker.execId;
+        props.selection.execId === exec.execId;
+      const named = typeof exec.name === "string" && exec.name.trim().length > 0;
       rows.push(
         h(
           "div",
           {
             className: `wb-agentrow botmade${sel ? " sel" : ""}`,
-            "data-worker-session-row": worker.execId,
-            title: `${worker.execId} · ${worker.view.bot.name}`,
-            onClick: () => env.onSelectWorker?.(worker.view.bot.botId, worker.execId),
+            "data-worker-session-row": exec.execId,
+            title: delegationTitle(exec),
+            onClick: () => env.onSelectWorker?.(worker.view.bot.botId, exec.execId),
           },
-          h("span", { className: `wb-dot ${worker.status === "running" || worker.status === "creating" ? "run" : worker.status === "done" ? "done" : "idle"}` }),
-          h("span", { className: "wb-an mono" }, worker.execId),
+          h("span", { className: `wb-dot ${exec.status === "running" || exec.status === "creating" ? "run" : exec.status === "done" ? "done" : "idle"}` }),
+          h("span", { className: named ? "wb-an" : "wb-an mono" }, delegationDisplayName(exec)),
           h("span", { className: "wb-src-tag" }, worker.view.bot.name),
         ),
       );
@@ -630,7 +672,12 @@ export function WorkbenchLeftRail(props: WorkbenchAppProps, env: WorkbenchAppEnv
     return (
       view.bot.name.toLowerCase().includes(q) ||
       group.workspace.name.toLowerCase().includes(q) ||
-      view.executions.some((e) => e.execId.toLowerCase().includes(q))
+      // PR #19: search matches sub-agent names too, ignoring archived rows.
+      view.executions.some(
+        (e) =>
+          !isArchivedExec(e) &&
+          (e.execId.toLowerCase().includes(q) || (e.name ?? "").toLowerCase().includes(q)),
+      )
     );
   };
   const matchesWorkspace = (group: WorkbenchWorkspaceGroup): boolean => {
@@ -641,7 +688,13 @@ export function WorkbenchLeftRail(props: WorkbenchAppProps, env: WorkbenchAppEnv
       group.bots.some((v) => v.bot.name.toLowerCase().includes(q)) ||
       group.agentSessions.some((r, i) => agentSessionTitle(r, m, i).toLowerCase().includes(q)) ||
       (props.showBotSessions &&
-        group.bots.some((v) => v.executions.some((e) => e.execId.toLowerCase().includes(q))))
+        group.bots.some((v) =>
+          v.executions.some(
+            (e) =>
+              !isArchivedExec(e) &&
+              (e.execId.toLowerCase().includes(q) || (e.name ?? "").toLowerCase().includes(q)),
+          ),
+        ))
     );
   };
   const visibleBots: Array<{ group: WorkbenchWorkspaceGroup; view: WorkbenchBotView }> = [];
@@ -793,7 +846,10 @@ export function workbenchCrumb(
   if (botView !== null) {
     const group = snapshot?.workspaces.find((g) => g.workspace.workspaceId === botView.bot.workspaceId);
     const parts = [group?.workspace.name ?? "", botView.bot.name];
-    if (selection.kind === "worker") parts.push(selection.execId);
+    if (selection.kind === "worker") {
+      const exec = botView.executions.find((candidate) => candidate.execId === selection.execId);
+      parts.push(exec !== undefined ? delegationDisplayName(exec) : selection.execId);
+    }
     return parts.filter((part) => part.length > 0);
   }
   const agent = selectedAgentSession(snapshot, selection);
@@ -938,6 +994,7 @@ export function WorkbenchCenter(props: WorkbenchAppProps, env: WorkbenchAppEnv):
   ];
   const headChildren: unknown[] = [];
   let title = m.selectSessionHint;
+  let titleAttr: string | null = null;
   let roleBadge: unknown = null;
   let dir: string | null = null;
   if (agent !== null) {
@@ -951,7 +1008,9 @@ export function WorkbenchCenter(props: WorkbenchAppProps, env: WorkbenchAppEnv):
     const group = props.snapshot?.workspaces.find((g) => g.workspace.workspaceId === botView.bot.workspaceId);
     dir = group?.workspace.dir ?? null;
     if (selection.kind === "worker") {
-      title = selection.execId;
+      const exec = botView.executions.find((candidate) => candidate.execId === selection.execId);
+      title = exec !== undefined ? delegationDisplayName(exec) : selection.execId;
+      titleAttr = exec !== undefined ? delegationTitle(exec) : selection.execId;
       roleBadge = h("span", { className: "wb-role worker" }, m.executionWorker);
       headChildren.push(
         h(
@@ -992,7 +1051,9 @@ export function WorkbenchCenter(props: WorkbenchAppProps, env: WorkbenchAppEnv):
       );
     }
   }
-  headChildren.push(h("span", { className: "wb-ctx-title" }, title));
+  headChildren.push(
+    h("span", { className: "wb-ctx-title", ...(titleAttr !== null ? { title: titleAttr } : {}) }, title),
+  );
   if (roleBadge !== null) headChildren.push(roleBadge);
   if (dir !== null) {
     headChildren.push(
@@ -1079,13 +1140,133 @@ function taskGroupsOf(executions: WorkbenchBotView["executions"], m: Msg): Array
   ].filter((group) => group.items.length > 0);
 }
 
-function tasksPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, view: WorkbenchBotView): unknown {
+function taskCard(
+  props: WorkbenchAppProps,
+  env: WorkbenchAppEnv,
+  m: Msg,
+  view: WorkbenchBotView,
+  exec: WorkbenchBotView["executions"][number],
+  archived: boolean,
+): unknown {
   const { h } = env;
-  const groups = taskGroupsOf(view.executions, m);
-  if (groups.length === 0) return h("div", { className: "wb-empty-note" }, m.none);
+  const sel =
+    props.selection.kind === "worker" &&
+    props.selection.botId === view.bot.botId &&
+    props.selection.execId === exec.execId;
+  const named = typeof exec.name === "string" && exec.name.trim().length > 0;
+  const modelLabel = exec.model ? formatModelDisplay(exec.model) : null;
+  const terminal =
+    exec.status === "done" || exec.status === "failed" || exec.status === "stopped" || exec.status === "cancelled";
+  const actions: unknown[] = [
+    h(
+      "button",
+      {
+        className: "wb-btn sm",
+        "data-act-open-worker": exec.execId,
+        onClick: () => env.onSelectWorker?.(view.bot.botId, exec.execId),
+      },
+      wbIcon(env, "VisibilityIcon", "wb-ic xs"),
+      m.viewTakeOver,
+    ),
+  ];
+  if (!archived && (exec.status === "creating" || exec.status === "running")) {
+    actions.push(
+      h(
+        "button",
+        {
+          className: "wb-btn sm danger",
+          "data-act-cancel-worker": exec.execId,
+          onClick: () => env.onCancelDelegation?.(view.bot.botId, exec.execId),
+        },
+        m.cancel,
+      ),
+    );
+  }
+  if (!archived && terminal) {
+    actions.push(
+      h(
+        "button",
+        {
+          className: "wb-btn sm",
+          "data-act-archive-worker": exec.execId,
+          onClick: () => env.onArchiveDelegation?.(view.bot.botId, exec.execId),
+        },
+        wbIcon(env, "ArchiveIcon", "wb-ic xs"),
+        m.archive,
+      ),
+    );
+  }
+  const confirming = !archived && props.confirmingArchiveExecId === exec.execId;
   return h(
     "div",
-    null,
+    {
+      className: `wb-task${sel ? " sel" : ""}${archived ? " archived" : ""}`,
+      "data-task": exec.execId,
+      title: delegationTitle(exec),
+      key: exec.execId,
+    },
+    h(
+      "div",
+      { className: "wb-task-top" },
+      h("span", { className: `wb-dot ${exec.status === "running" || exec.status === "creating" ? "run" : exec.status === "done" ? "done" : exec.status === "failed" ? "wait" : "idle"}` }),
+      h("span", { className: named ? "wb-wn plain" : "wb-wn mono" }, delegationDisplayName(exec)),
+      h("span", { className: "wb-pill idle" }, workbenchStatusLabel(exec.status, m)),
+    ),
+    h(
+      "div",
+      { className: "wb-task-sum" },
+      `${exec.role} · ${workbenchStatusLabel(exec.status, m)}${modelLabel !== null && modelLabel.length > 0 ? ` · ${modelLabel}` : ""}`,
+    ),
+    h(
+      "div",
+      { className: "wb-task-meta" },
+      ...(named ? [h("span", { className: "wb-mono" }, exec.execId.slice(0, 13))] : []),
+      h(
+        "span",
+        { className: "wb-mono" },
+        workbenchTimeLabel(archived ? (exec.archivedAt ?? exec.createdAt) : exec.createdAt),
+      ),
+    ),
+    h("div", { className: "wb-task-actions" }, ...actions),
+    confirming
+      ? h(
+          "div",
+          { className: "wb-archive-confirm", "data-archive-confirm": "", role: "alert" },
+          h("span", null, m.archiveDelegationConfirmQuestion),
+          h(
+            "button",
+            {
+              className: "wb-btn danger",
+              "data-act-archive-worker-confirm": exec.execId,
+              onClick: () => env.onConfirmArchiveDelegation?.(view.bot.botId, exec.execId),
+            },
+            m.archive,
+          ),
+          h(
+            "button",
+            {
+              className: "wb-btn",
+              "data-act-archive-worker-cancel": exec.execId,
+              onClick: () => env.onCancelArchiveDelegation?.(),
+            },
+            m.cancel,
+          ),
+        )
+      : null,
+  );
+}
+
+function tasksPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, view: WorkbenchBotView): unknown {
+  const { h } = env;
+  // PR #19: active groups list only unarchived rows; archived rows get
+  // their own collapsed-by-default section at the bottom.
+  const unarchived = view.executions.filter((exec) => !isArchivedExec(exec));
+  const archived = view.executions.filter((exec) => isArchivedExec(exec));
+  const groups = taskGroupsOf(unarchived, m);
+  if (groups.length === 0 && archived.length === 0) {
+    return h("div", { className: "wb-empty-note" }, m.none);
+  }
+  const children: unknown[] = [
     ...groups.flatMap((group) => [
       h(
         "div",
@@ -1093,61 +1274,36 @@ function tasksPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, view
         group.label,
         h("span", { className: "wb-n" }, String(group.items.length)),
       ),
-      ...group.items.map((exec) => {
-        const sel =
-          props.selection.kind === "worker" &&
-          props.selection.botId === view.bot.botId &&
-          props.selection.execId === exec.execId;
-        const actions: unknown[] = [
-          h(
-            "button",
-            {
-              className: "wb-btn sm",
-              "data-act-open-worker": exec.execId,
-              onClick: () => env.onSelectWorker?.(view.bot.botId, exec.execId),
-            },
-            wbIcon(env, "VisibilityIcon", "wb-ic xs"),
-            m.viewTakeOver,
-          ),
-        ];
-        if (exec.status === "creating" || exec.status === "running") {
-          actions.push(
-            h(
-              "button",
-              {
-                className: "wb-btn sm danger",
-                "data-act-cancel-worker": exec.execId,
-                onClick: () => env.onCancelDelegation?.(view.bot.botId, exec.execId),
-              },
-              m.cancel,
-            ),
-          );
-        }
-        return h(
-          "div",
-          { className: `wb-task${sel ? " sel" : ""}`, "data-task": exec.execId, key: exec.execId },
-          h(
-            "div",
-            { className: "wb-task-top" },
-            h("span", { className: `wb-dot ${exec.status === "running" || exec.status === "creating" ? "run" : exec.status === "done" ? "done" : exec.status === "failed" ? "wait" : "idle"}` }),
-            h("span", { className: "wb-wn mono" }, exec.execId),
-            h("span", { className: "wb-pill idle" }, workbenchStatusLabel(exec.status, m)),
-          ),
-          h(
-            "div",
-            { className: "wb-task-sum" },
-            `${exec.role} · ${workbenchStatusLabel(exec.status, m)}`,
-          ),
-          h(
-            "div",
-            { className: "wb-task-meta" },
-            h("span", { className: "wb-mono" }, workbenchTimeLabel(exec.createdAt)),
-          ),
-          h("div", { className: "wb-task-actions" }, ...actions),
-        );
-      }),
+      ...group.items.map((exec) => taskCard(props, env, m, view, exec, false)),
     ]),
-  );
+  ];
+  if (archived.length > 0) {
+    const expanded = props.archivedTasksExpanded === true;
+    children.push(
+      h(
+        "button",
+        {
+          className: "wb-archived-h",
+          "data-archived-tasks-toggle": "",
+          "aria-expanded": expanded,
+          key: "archived-h",
+          onClick: () => env.onToggleArchivedTasks?.(),
+        },
+        wbIcon(env, "ChevronRightIcon", "wb-ic xs"),
+        `${m.archivedDelegations} (${archived.length})`,
+      ),
+    );
+    if (expanded) {
+      children.push(
+        h(
+          "div",
+          { key: "archived-list" },
+          ...archived.map((exec) => taskCard(props, env, m, view, exec, true)),
+        ),
+      );
+    }
+  }
+  return h("div", null, ...children);
 }
 
 function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, view: WorkbenchBotView): unknown {
@@ -2110,7 +2266,9 @@ export function WorkbenchInspector(props: WorkbenchAppProps, env: WorkbenchAppEn
           onClick: () => env.onInspTab?.("tasks"),
         },
         m.tasksTab,
-        view !== null ? h("span", { className: "wb-n" }, String(view.executions.length)) : null,
+        view !== null
+          ? h("span", { className: "wb-n" }, String(view.executions.filter((exec) => !isArchivedExec(exec)).length))
+          : null,
       ),
       h(
         "button",

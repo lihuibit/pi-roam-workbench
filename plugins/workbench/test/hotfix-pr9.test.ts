@@ -281,6 +281,7 @@ describe("PR #9: PartSelf release lifecycle (no cross-instance handle caching)",
       // reconciler (background, no per-call host) must resolve host
       // #2 — pruned host #1 would throw "released" on every step.
       setControlAnswer(host2, delegation.execSession!, "all done");
+      setControlAnswer(host2, bot1.sessionId!, "idle bot");
       const sweep = await server.reconcileDelegations();
       assert.ok(
         sweep.outcomes.every((o) => o.error === null || !o.error.includes("released")),

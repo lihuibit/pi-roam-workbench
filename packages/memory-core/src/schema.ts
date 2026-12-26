@@ -153,7 +153,11 @@ CREATE TABLE IF NOT EXISTS delegations (
   delivered       INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0, 1)),
   dispatched_part INTEGER NOT NULL,
   created_at      INTEGER NOT NULL,
-  ended_at        INTEGER
+  ended_at        INTEGER,
+  -- PR #19: optional human-readable sub-agent name and archive stamp.
+  -- Pre-PR-19 databases gain both via migrateDelegationPr19Columns.
+  name            TEXT,
+  archived_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS delegations_bot_created ON delegations (bot_id, created_at);
 CREATE INDEX IF NOT EXISTS delegations_status_delivered ON delegations (status, delivered);
@@ -275,6 +279,22 @@ function migratePr12Columns(db: DatabaseSync): void {
   addStateColumn("last_run_at", "last_run_at TEXT NOT NULL DEFAULT ''");
 }
 
+/**
+ * PR #19 migrations for pre-PR-19 databases: `delegations.name` and
+ * `delegations.archived_at`. Fresh databases already have both from
+ * SCHEMA_SQL; existing rows read back NULL. Idempotent; never touches
+ * events/episodes.
+ */
+function migrateDelegationPr19Columns(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA table_info(delegations)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "name")) {
+    db.exec("ALTER TABLE delegations ADD COLUMN name TEXT");
+  }
+  if (!columns.some((column) => column.name === "archived_at")) {
+    db.exec("ALTER TABLE delegations ADD COLUMN archived_at INTEGER");
+  }
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -284,6 +304,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
   migrateBotSessionsColumns(db);
   migrateStewardOperationColumns(db);
   migratePr12Columns(db);
+  migrateDelegationPr19Columns(db);
   return db;
 }
 
@@ -1139,6 +1160,10 @@ export function completeStewardOperation(
 // session, and terminal rows with `delivered = 0` re-deliver their concise
 // summary exactly once (`request_id = "result:" + exec_id`).
 //
+// `delivered = 1` means the completion is accounted for — pushed to the
+// owning Bot or already observed by it (PR #19 notice dedup); cancelled
+// rows are never delivered or marked.
+//
 // Transition law, enforced here in SQL guards (never by caller convention):
 // - `cancelled` is a lock: once cancelled, NO transition overwrites it to
 //   `done`/`failed`/`stopped` (or anything else), and cancelled rows are
@@ -1174,6 +1199,10 @@ export interface DelegationRecord {
   dispatched_part: number;
   created_at: number;
   ended_at: number | null;
+  /** PR #19: optional human-readable sub-agent name, else null. */
+  name: string | null;
+  /** PR #19: epoch-ms when a terminal delegation was archived, else null. */
+  archived_at: number | null;
 }
 
 export interface CreateDelegationInput {
@@ -1184,6 +1213,8 @@ export interface CreateDelegationInput {
   role: DelegationRole;
   briefEvent: number;
   dispatchedPart: number;
+  /** PR #19: optional human-readable sub-agent name. */
+  name?: string | null;
   now?: number;
 }
 
@@ -1192,6 +1223,8 @@ export interface ListDelegationsInput {
   workspaceId?: string | undefined;
   status?: DelegationStatus | undefined;
   limit?: number | undefined;
+  /** PR #19: true = only archived rows, false = only unarchived, omitted = both. */
+  archived?: boolean | undefined;
 }
 
 export interface TransitionDelegationInput {
@@ -1256,6 +1289,8 @@ function mapDelegation(row: Record<string, unknown>): DelegationRecord {
     dispatched_part: asNumber(row.dispatched_part),
     created_at: asNumber(row.created_at),
     ended_at: asNumberOrNull(row.ended_at),
+    name: asStringOrNull(row.name),
+    archived_at: asNumberOrNull(row.archived_at),
   };
 }
 
@@ -1297,9 +1332,9 @@ export function createDelegation(db: DatabaseSync, input: CreateDelegationInput)
   db.prepare(
     `INSERT INTO delegations
        (exec_id, bot_id, bot_session, workspace_id, exec_session, role, status,
-        brief_event, result_event, request_id, delivered, dispatched_part, created_at, ended_at)
-     VALUES (?, ?, ?, ?, NULL, ?, 'creating', ?, NULL, ?, 0, ?, ?, NULL)`,
-  ).run(execId, botId, botSession, workspaceId, input.role, input.briefEvent, execId, input.dispatchedPart, now);
+        brief_event, result_event, request_id, delivered, dispatched_part, created_at, ended_at, name, archived_at)
+     VALUES (?, ?, ?, ?, NULL, ?, 'creating', ?, NULL, ?, 0, ?, ?, NULL, ?, NULL)`,
+  ).run(execId, botId, botSession, workspaceId, input.role, input.briefEvent, execId, input.dispatchedPart, now, input.name ?? null);
   return requireDelegation(db, execId);
 }
 
@@ -1322,6 +1357,11 @@ export function listDelegations(db: DatabaseSync, input: ListDelegationsInput = 
   if (input.status !== undefined) {
     clauses.push("status = ?");
     params.push(input.status);
+  }
+  if (input.archived === true) {
+    clauses.push("archived_at IS NOT NULL");
+  } else if (input.archived === false) {
+    clauses.push("archived_at IS NULL");
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = db
@@ -1444,12 +1484,58 @@ export function cancelDelegation(db: DatabaseSync, execId: string, now?: number)
   return requireDelegation(db, execId);
 }
 
+/** PR #19: the outcome of an `archiveDelegation` call for one row. */
+export interface ArchiveDelegationResult {
+  record: DelegationRecord;
+  outcome: "archived" | "already_archived" | "not_terminal";
+}
+
+/**
+ * Archive one TERMINAL delegation (done/failed/stopped/cancelled) by
+ * stamping `archived_at`. Archiving never modifies `status`,
+ * `delivered`, events, episodes, or the execution session, and never
+ * deletes anything — history stays fully readable. Active
+ * (`creating`/`running`) rows report `not_terminal` with no write;
+ * re-archiving an already-archived row reports `already_archived` with
+ * the original stamp unchanged. Returns `null` when no such row exists.
+ */
+export function archiveDelegation(
+  db: DatabaseSync,
+  execId: string,
+  now?: number,
+): ArchiveDelegationResult | null {
+  const current = getDelegation(db, execId);
+  if (!current) return null;
+  if (current.status === "creating" || current.status === "running") {
+    return { record: current, outcome: "not_terminal" };
+  }
+  if (current.archived_at !== null) {
+    return { record: current, outcome: "already_archived" };
+  }
+  const at = resolveNow(now);
+  const result = db
+    .prepare(
+      `UPDATE delegations SET archived_at = ?
+       WHERE exec_id = ? AND archived_at IS NULL
+         AND status IN ('done', 'failed', 'stopped', 'cancelled')`,
+    )
+    .run(at, execId);
+  const record = requireDelegation(db, execId);
+  // A concurrent archive landing between read and write keeps its own
+  // (earlier) stamp; this call then honestly reports already_archived.
+  return { record, outcome: Number(result.changes) === 0 ? "already_archived" : "archived" };
+}
+
 /**
  * Flip `delivered` 0 -> 1 for a terminal row. Strictly idempotent:
  * calling it on an already-delivered (or non-terminal/cancelled) row is
- * a no-op returning the row unchanged. Callers must only invoke this
- * AFTER the delivery send succeeded, so retries keep the same
- * idempotency key and deliver exactly once.
+ * a no-op returning the row unchanged. `delivered = 1` means the
+ * completion is accounted for: either it was pushed to the owning Bot
+ * (the reconciler's delivery send succeeded) or the Bot already
+ * observed it itself (`check_delegation` with an `execId`, or
+ * `memory_read` returning the result event) — in both cases the
+ * reconciler must not push a duplicate notice. Cancelled rows are
+ * never delivered or marked.
  */
 export function markDelegationDelivered(db: DatabaseSync, execId: string, now?: number): DelegationRecord {
   const current = requireDelegation(db, execId);

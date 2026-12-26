@@ -299,3 +299,17 @@
 .wb-app .wb-md-edit.wb-check-text{min-height:48px;max-height:120px;height:auto;resize:vertical;padding:6px 8px;font-size:12px;line-height:1.5;overflow:auto}
 .wb-app .wb-check .wb-check-layers{margin:4px 0 2px}
 .wb-app .wb-check .wb-check-actions{margin-top:4px}
+/* --- PR #19: archived sub-agents --------------------------------------- */
+/* Named sub-agent rows are prose, not mono ids. */
+.wb-app .wb-worker .wb-wn.plain{font-family:var(--wb-sans);font-size:12px}
+.wb-app .wb-task-top .wb-wn.plain{font-family:var(--wb-sans);font-size:12px}
+/* Muted archived task cards. */
+.wb-app .wb-task.archived{opacity:.62;background:var(--wb-subtle)}
+.wb-app .wb-task.archived:hover{border-color:var(--wb-border-strong)}
+/* Collapsible archived-section header (chevron + count). */
+.wb-app .wb-archived-h{display:flex;align-items:center;gap:6px;width:100%;text-align:left;padding:9px 4px 5px;font-size:11px;font-weight:600;color:var(--wb-muted);letter-spacing:.03em;border-radius:6px}
+.wb-app .wb-archived-h:hover{background:var(--wb-hover);color:var(--wb-ink2)}
+.wb-app .wb-archived-h .wb-ic{color:var(--wb-faint);transition:transform .15s ease}
+.wb-app .wb-archived-h[aria-expanded="true"] .wb-ic{transform:rotate(90deg)}
+/* Inline archive confirmation inside a task card. */
+.wb-app .wb-task .wb-archive-confirm{margin-top:8px}

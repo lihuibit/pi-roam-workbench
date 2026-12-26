@@ -118,6 +118,7 @@ const DELEGATION_TOOL_DESCRIPTIONS: Record<DelegationToolName, string> = {
   delegate_to_agent: messages.en.delegateToAgent,
   check_delegation: messages.en.checkDelegation,
   cancel_delegation: messages.en.cancelDelegation,
+  archive_delegation: messages.en.archiveDelegation,
 };
 
 const PROFILE_TOOL_DESCRIPTIONS: Record<BotProfileToolName, string> = {
@@ -250,6 +251,7 @@ export const DELEGATION_TOOL_PARAMETER_SCHEMAS: Record<DelegationToolName, ToolP
         description: "Execution role: dev (implement), review (verify), research (investigate).",
       },
       brief: { type: "string", description: "The task brief handed to the execution Agent, verbatim." },
+      name: { type: "string", description: 'Optional short human-readable name for this sub-agent, shown in the sidebar and Tasks panel, e.g. "月度预算开发" or "Budget code review". Max 80 characters.' },
       model: {
         type: "string",
         description: "Optional explicit model. Defaults to the workspace role model, else this Bot's main model.",
@@ -262,6 +264,7 @@ export const DELEGATION_TOOL_PARAMETER_SCHEMAS: Record<DelegationToolName, ToolP
     properties: {
       execId: { type: "string", description: "Delegation id to check. Omit to list this Bot's recent delegations." },
       limit: { type: "integer", description: "How many recent delegations to list when execId is omitted (default 20, max 100)." },
+      includeArchived: { type: "boolean", description: "When listing delegations (no execId), include archived ones. Default false." },
     },
     required: [],
   },
@@ -269,6 +272,13 @@ export const DELEGATION_TOOL_PARAMETER_SCHEMAS: Record<DelegationToolName, ToolP
     type: "object",
     properties: {
       execId: { type: "string", description: "Id of the in-flight delegation to cancel (stops its execution session)." },
+    },
+    required: ["execId"],
+  },
+  archive_delegation: {
+    type: "object",
+    properties: {
+      execId: { type: "string", description: "Id of the finished delegation to archive (done/failed/stopped/cancelled). Its history stays readable afterwards." },
     },
     required: ["execId"],
   },
@@ -364,6 +374,9 @@ const delegationViewSchema = {
     workspaceId: schemaString,
     execSession: schemaStringOrNull,
     role: { type: "string", enum: ["dev", "review", "research"] },
+    // PR #19: optional sub-agent name + archive stamp (declared, never required).
+    name: schemaStringOrNull,
+    archivedAt: schemaIntegerOrNull,
     // PR #18 §5: optional resolved-model label (declared, never required).
     model: schemaStringOrNull,
     status: schemaString,
@@ -401,7 +414,7 @@ const delegationViewSchema = {
   ],
 } as const;
 
-/** Accurate `structuredOutput` schemas for all nine Bot-facing tools (PR #14 §2). */
+/** Accurate `structuredOutput` schemas for all ten Bot-facing tools (PR #14 §2). */
 export const MEMORY_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<MemoryToolName, object> = {
   memory_search: { type: "array", items: searchHitSchema },
   memory_read: {
@@ -437,6 +450,7 @@ export const DELEGATION_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<DelegationToolNam
     required: ["delegation", "delegations"],
   },
   cancel_delegation: delegationViewSchema,
+  archive_delegation: delegationViewSchema,
 };
 
 export const PROFILE_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<BotProfileToolName, object> = {
@@ -1232,7 +1246,7 @@ export class BotWorker {
   }
 
   /**
-   * The three Bot-to-agent delegation tools (PR-5), primary-conversation
+   * The four Bot-to-agent delegation tools (PR-5, PR #19), primary-conversation
    * only like the memory tools. Execution crosses the server bridge
    * scoped by the calling session — the server reverse-resolves Bot
    * ownership from it, so a Bot can only ever act on its own delegations.
@@ -1264,16 +1278,22 @@ export class BotWorker {
                     workspaceId: (args.workspaceId as string | null | undefined) ?? undefined,
                     role: args.role as "dev" | "review" | "research",
                     brief: args.brief as string,
+                    name: (args.name as string | null | undefined) ?? undefined,
                     model: (args.model as string | null | undefined) ?? undefined,
                   })
                 : name === "check_delegation"
                   ? await this.bridge.checkDelegation(this.sessionId, {
                       execId: (args.execId as string | null | undefined) ?? undefined,
                       limit: (args.limit as number | null | undefined) ?? undefined,
+                      includeArchived: (args.includeArchived as boolean | null | undefined) ?? undefined,
                     })
-                  : await this.bridge.cancelDelegation(this.sessionId, {
-                      execId: args.execId as string,
-                    });
+                  : name === "archive_delegation"
+                    ? await this.bridge.archiveDelegation(this.sessionId, {
+                        execId: args.execId as string,
+                      })
+                    : await this.bridge.cancelDelegation(this.sessionId, {
+                        execId: args.execId as string,
+                      });
             return {
               output: [{ type: "text", text: JSON.stringify(result) }],
               structuredOutput: result,

@@ -168,6 +168,7 @@ describe("beforeRequest memory injection", () => {
           delegateToAgent: () => Promise.reject(new Error("unused")),
           checkDelegation: () => Promise.reject(new Error("unused")),
           cancelDelegation: () => Promise.reject(new Error("unused")),
+          archiveDelegation: () => Promise.reject(new Error("unused")),
           updateBotProfile: () => Promise.reject(new Error("unused")),
           captureEvents: () => Promise.reject(new Error("unused")),
           reportContextUsage: () => Promise.reject(new Error("unused")),
@@ -281,6 +282,7 @@ describe("memory tool registration and scoping", () => {
         "delegate_to_agent",
         "check_delegation",
         "cancel_delegation",
+        "archive_delegation",
         "update_bot_profile",
       ]);
       for (const tool of tools) {

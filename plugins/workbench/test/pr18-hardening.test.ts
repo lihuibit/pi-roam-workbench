@@ -1077,20 +1077,30 @@ describe("PR #18 §5: delegation model resolution", () => {
     }
   });
 
-  it("orchestrator guidance mentions design-then-delegate and memory_read on resultEvent", async () => {
+  it("delegation guidance is strictly neutral (PR #19 §3): all four tools, name/model/includeArchived, no workflow prescription", async () => {
     const tmp = createTempWorkbench();
     try {
       const { sessionId } = await setupBot(tmp, "planner", { mainModel: "main-model" });
       const rendered = await tmp.server.renderContext(sessionId);
       const all = `${rendered.staticPrefix}\n${rendered.epochSnapshot}`;
-      assert.match(all, /self-contained brief/);
-      assert.match(all, /goal, files, constraints, acceptance, test command/);
-      assert.match(all, /check_delegation/);
-      assert.match(all, /memory_read/);
-      assert.match(all, /resultEvent/);
-      assert.match(all, /do not implement code yourself/i);
-      assert.match(MEMORY_CAPABILITY_NOTES, /delegate review|then delegate/);
-      assert.match(BOT_BUILTIN_TOOLS_NOTES, /Design-then-delegate/);
+      for (const tool of ["delegate_to_agent", "check_delegation", "cancel_delegation", "archive_delegation"]) {
+        assert.match(all, new RegExp(tool), `${tool} named in the rendered guidance`);
+        assert.match(MEMORY_CAPABILITY_NOTES, new RegExp(tool));
+        assert.match(BOT_BUILTIN_TOOLS_NOTES, new RegExp(tool));
+      }
+      for (const needle of [/name/, /model/, /role/, /workspaceId/, /includeArchived/, /memory_read/, /resultEvent/]) {
+        assert.match(MEMORY_CAPABILITY_NOTES, needle);
+        assert.match(all, needle);
+      }
+      for (const needle of [/name/, /model/, /workspaceId/, /includeArchived/]) {
+        assert.match(BOT_BUILTIN_TOOLS_NOTES, needle);
+      }
+      assert.match(all, /decided by the user's request, this Bot's profile\/workflow, and the conventions/);
+      for (const banned of [/design-then-delegate/i, /do not implement code yourself/i, /produce the design/i, /then delegate review/i]) {
+        assert.doesNotMatch(all, banned, `guidance must stay neutral: ${banned}`);
+        assert.doesNotMatch(MEMORY_CAPABILITY_NOTES, banned);
+        assert.doesNotMatch(BOT_BUILTIN_TOOLS_NOTES, banned);
+      }
     } finally {
       tmp.cleanup();
     }

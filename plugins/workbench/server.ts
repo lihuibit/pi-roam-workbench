@@ -126,6 +126,7 @@ import {
   type StewardOperationClaimInput,
   type WorkbenchBridge,
   type WorkbenchBridgeCallArgs,
+  type ArchiveDelegationInput,
 } from "./contract.ts";
 import {
   defineFacet,
@@ -256,6 +257,33 @@ export const DEFAULT_DELEGATION_STARTUP_GRACE_MS = 30_000;
 
 /** Recent executions per Bot carried in one sidebar snapshot. */
 export const SNAPSHOT_EXECUTIONS_PER_BOT = 20;
+
+/** PR #19: most recent ARCHIVED executions per Bot carried in one snapshot (kept alongside the unarchived window so an opened archived sub-agent stays viewable). */
+export const SNAPSHOT_ARCHIVED_EXECUTIONS_PER_BOT = 50;
+
+/**
+ * PR #19: normalise an optional `delegate_to_agent` sub-agent name.
+ * `undefined`/`null` -> `null`; a non-string throws BEFORE anything is
+ * persisted. Unicode control characters and line/paragraph separators
+ * become spaces, whitespace runs collapse to one space, and the result
+ * is trimmed (empty -> `null`). Names longer than 80 Unicode code
+ * points keep the first 79 and gain an ellipsis — never rejected and
+ * never split mid-surrogate-pair.
+ */
+export function normalizeDelegationName(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new TypeError("delegate_to_agent name must be a string");
+  }
+  const collapsed = value
+    .replace(/\p{Cc}|[\u2028\u2029]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (collapsed.length === 0) return null;
+  const codePoints = [...collapsed];
+  if (codePoints.length <= 80) return collapsed;
+  return `${codePoints.slice(0, 79).join("").trimEnd()}…`;
+}
 
 /** History versions shown (and kept) in the cognition panel. */
 export const MAX_HISTORY_SHOWN = MAX_COGNITION_HISTORY;
@@ -845,6 +873,18 @@ export function matchingDelegationAnswer(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Strip a leading provider-UUID segment from a stored model label —
+ * the exact rule `formatModelDisplay` applies in the web UI
+ * (`plugins/workbench/ui.ts`): `<uuid>/<provider>/<model>` displays as
+ * `<provider>/<model>`; anything else passes through unchanged.
+ */
+function stripProviderUuidPrefix(raw: string | null): string | null {
+  if (raw == null || raw.length === 0) return null;
+  const match = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(.+)$/i.exec(raw);
+  return match !== null ? (match[1] ?? raw) : raw;
 }
 
 /**
@@ -2008,8 +2048,26 @@ export class WorkbenchServer implements WorkbenchBridge {
     switch (tool) {
       case "memory_search":
         return memory.memory_search(input as MemorySearchInput);
-      case "memory_read":
-        return memory.memory_read(input as MemoryReadInput);
+      case "memory_read": {
+        const window = memory.memory_read(input as MemoryReadInput);
+        // PR #19 §4.1: returning a terminal delegation's result event
+        // to its owning Bot accounts for that completion (list-mode
+        // check and memory_search must NOT mark delivered).
+        const returnedIds = new Set((window.events ?? []).map((event) => event.id));
+        if (returnedIds.size > 0) {
+          for (const delegation of memory.listDelegations({ botId: bot.botId, limit: 1000 })) {
+            if (
+              delegation.result_event !== null &&
+              delegation.delivered === 0 &&
+              (delegation.status === "done" || delegation.status === "failed" || delegation.status === "stopped") &&
+              returnedIds.has(delegation.result_event)
+            ) {
+              memory.markDelegationDelivered(delegation.exec_id);
+            }
+          }
+        }
+        return window;
+      }
       case "memory_episodes":
         return memory.memory_episodes(input as ListEpisodesInput);
       case "memory_query":
@@ -2359,6 +2417,10 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (typeof brief !== "string" || brief.trim().length === 0) {
       throw new TypeError("delegate_to_agent requires a non-empty brief");
     }
+    // PR #19: validate/normalise the optional sub-agent name BEFORE
+    // anything is persisted (a non-string name throws with no row and
+    // no brief event written).
+    const delegationName = normalizeDelegationName(input.name);
     const workspaceId =
       input.workspaceId != null && String(input.workspaceId).trim().length > 0
         ? String(input.workspaceId).trim()
@@ -2410,6 +2472,7 @@ export class WorkbenchServer implements WorkbenchBridge {
         exec_id: execId,
         role,
         workspaceId,
+        ...(delegationName !== null ? { name: delegationName } : {}),
         model: resolvedModel?.label ?? null,
         ...(resolvedModel !== null && typeof resolvedModel.hostModel === "object"
           ? { modelChoice: resolvedModel.hostModel }
@@ -2425,6 +2488,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       role,
       briefEvent: briefEvent.id,
       dispatchedPart: session.part,
+      name: delegationName,
     });
     if (resolvedModel === null) {
       // Fail cleanly: terminal `failed` row, NO execution session is
@@ -2454,19 +2518,29 @@ export class WorkbenchServer implements WorkbenchBridge {
   async checkDelegation(sessionId: string, input: CheckDelegationInput = {}): Promise<CheckDelegationResult> {
     const { bot, memory } = this.memoryForSession(sessionId);
     const args = input ?? {};
+    if (args.includeArchived !== undefined && typeof args.includeArchived !== "boolean") {
+      throw new TypeError("check_delegation includeArchived must be a boolean");
+    }
     const execId = args.execId != null && String(args.execId).trim().length > 0 ? String(args.execId).trim() : null;
     if (execId !== null) {
       const delegation = memory.getDelegation(execId);
       if (!delegation || delegation.bot_id !== bot.botId) {
         return { delegation: null, delegations: [] };
       }
-      const view = this.delegationView(memory, delegation);
+      // PR #19 §4.1: the owning Bot observing a terminal completion by
+      // id accounts for it — the reconciler must not also push the
+      // notice. (List mode below deliberately never marks delivered;
+      // archived rows are always returned in id mode.)
+      if (delegation.status === "done" || delegation.status === "failed" || delegation.status === "stopped") {
+        memory.markDelegationDelivered(execId);
+      }
+      const view = this.delegationView(memory, memory.getDelegation(execId) ?? delegation);
       return { delegation: view, delegations: [view] };
     }
     const limit =
       args.limit == null ? 20 : Math.max(1, Math.min(100, Math.floor(Number(args.limit)) || 20));
     const delegations = memory
-      .listDelegations({ botId: bot.botId, limit })
+      .listDelegations({ botId: bot.botId, limit, ...(args.includeArchived === true ? {} : { archived: false }) })
       .map((delegation) => this.delegationView(memory, delegation));
     return { delegation: null, delegations };
   }
@@ -2511,6 +2585,38 @@ export class WorkbenchServer implements WorkbenchBridge {
     return this.delegationView(memory, current, error);
   }
 
+  /**
+   * `archive_delegation` (PR #19), scoped to the calling Bot: archive
+   * one of its TERMINAL delegations. Idempotent — re-archiving returns
+   * the current view with the original `archivedAt`. An active
+   * delegation is refused by name; another Bot's row reads unknown.
+   * History stays readable afterwards (nothing is deleted).
+   */
+  async archiveDelegation(sessionId: string, input: ArchiveDelegationInput): Promise<DelegationResult> {
+    const { bot, memory } = this.memoryForSession(sessionId);
+    const execId = input?.execId != null ? String(input.execId).trim() : "";
+    if (execId.length === 0 || typeof input?.execId !== "string") {
+      throw new TypeError("archive_delegation requires a non-empty execId");
+    }
+    return this.archiveDelegationInMemory(memory, bot.botId, execId);
+  }
+
+  /** Shared archive logic for the worker bridge and the UI bridge. */
+  private archiveDelegationInMemory(memory: Memory, botId: string, execId: string): DelegationResult {
+    const delegation = memory.getDelegation(execId);
+    if (!delegation || delegation.bot_id !== botId) {
+      throw new Error(`Unknown delegation for this bot: ${execId}`);
+    }
+    if (delegation.status === "creating" || delegation.status === "running") {
+      throw new Error(
+        `Cannot archive delegation ${execId}: it is still ${delegation.status}. Wait for it to finish or cancel it first.`,
+      );
+    }
+    const result = memory.archiveDelegation(execId);
+    const current = result?.record ?? memory.getDelegation(execId) ?? delegation;
+    return this.delegationView(memory, current);
+  }
+
   // -- Browser UI bridge (PR-6, sole writer) --------------------------------
   // Reached ONLY through `WorkbenchUiContract` (a separate remote contract
   // from the model-side `WorkbenchBridge`): these methods are never
@@ -2536,16 +2642,29 @@ export class WorkbenchServer implements WorkbenchBridge {
 
   private workbenchBotView(bot: BotRecord): WorkbenchBotView {
     const { memory } = this.memoryFor(bot.botId);
-    const executions = memory
-      .listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT })
-      .map((row) => ({
-        execId: row.exec_id,
-        execSession: row.exec_session,
-        role: row.role,
-        status: row.status,
-        delivered: row.delivered !== 0,
-        createdAt: row.created_at,
-      }));
+    // PR #19 §1.5: one executions array — the newest unarchived window
+    // PLUS the newest archived window, so archived rows never displace
+    // recent unarchived ones (and an opened archived sub-agent stays
+    // viewable for its transcript).
+    const toExecView = (row: DelegationRecord): WorkbenchBotView["executions"][number] => ({
+      execId: row.exec_id,
+      execSession: row.exec_session,
+      role: row.role,
+      status: row.status,
+      delivered: row.delivered !== 0,
+      createdAt: row.created_at,
+      name: row.name ?? null,
+      model: this.delegationModelLabel(memory, row),
+      archivedAt: row.archived_at ?? null,
+    });
+    const executions = [
+      ...memory
+        .listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT, archived: false })
+        .map(toExecView),
+      ...memory
+        .listDelegations({ limit: SNAPSHOT_ARCHIVED_EXECUTIONS_PER_BOT, archived: true })
+        .map(toExecView),
+    ];
     return { bot, session: memory.getBotSession() ?? null, executions };
   }
 
@@ -3102,13 +3221,15 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (showBotSessions) {
       for (const bot of this.store.listBots().filter((candidate) => candidate.workspaceId === workspace.workspaceId)) {
         const { memory } = this.memoryFor(bot.botId);
-        for (const row of memory.listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT })) {
+        // PR #19: archived worker rows never surface here (this list
+        // feeds no archived UI); named rows title by their name.
+        for (const row of memory.listDelegations({ limit: SNAPSHOT_EXECUTIONS_PER_BOT, archived: false })) {
           items.push({
             recordId: row.exec_id,
             kind: "worker",
             workspaceId: workspace.workspaceId,
             sessionId: row.exec_session,
-            title: row.exec_id,
+            title: row.name ?? row.exec_id,
             status: row.status,
             sourceBotId: bot.botId,
             sourceBotName: bot.name,
@@ -3210,6 +3331,21 @@ export class WorkbenchServer implements WorkbenchBridge {
       throw new Error(`Bot has no session to cancel delegations from: ${botId}`);
     }
     return this.cancelDelegation(bot.sessionId, { execId });
+  }
+
+  /**
+   * PR #19: archive one of a Bot's delegations from the browser UI
+   * (the tasks panel), by bot id — the UI-bridge twin of the
+   * session-scoped worker-bridge `archiveDelegation`. Unlike cancel,
+   * archiving needs no session control, so an unbound Bot is fine.
+   */
+  async archiveDelegationForBot(botId: string, execId: string): Promise<DelegationResult> {
+    const { memory } = this.memoryFor(botId);
+    const target = typeof execId === "string" ? execId.trim() : "";
+    if (target.length === 0) {
+      throw new TypeError("archive_delegation requires a non-empty execId");
+    }
+    return this.archiveDelegationInMemory(memory, botId, target);
   }
 
   /** A fresh, collision-checked `workspace_sessions` record id (`as-…` slug). */
@@ -3470,6 +3606,10 @@ export class WorkbenchServer implements WorkbenchBridge {
           return outcome("unchanged", null);
         }
         if (deliveryError !== null) return outcome("unchanged", deliveryError);
+        // PR #19: a busy-deferred (or just-observed) delivery returns
+        // null WITHOUT flipping `delivered` — report it honestly as
+        // unchanged rather than delivered.
+        if (current.delivered !== 1) return outcome("unchanged", null);
         return outcome("delivered", null);
       }
       return outcome("unchanged", null);
@@ -3745,8 +3885,34 @@ export class WorkbenchServer implements WorkbenchBridge {
       this.ensureDelegationEpisode(memory, delegation);
       const control = this.resolveSessionHost()?.sessionControl?.(delegation.bot_session);
       if (!control) throw new Error(`No session control for bot session: ${delegation.bot_session}`);
+      // PR #19 §4.1: defer while the Bot is busy. A `working` Bot may
+      // already be reading this completion itself (`check_delegation`
+      // by id / `memory_read` of the result event both account for it
+      // server-side), so pushing a notice would duplicate what it is
+      // about to see. Deferral leaves `delivered = 0` and records no
+      // error; the next sweep retries. An `answer()` throw defers the
+      // same way but records the error, exactly as a failed delivery.
+      if (typeof control.answer === "function") {
+        let answer: SessionControlAnswerResult;
+        try {
+          answer = await control.answer({ entries: 1 });
+        } catch (error) {
+          const message = errorMessage(error);
+          this.delegationErrors.set(delegation.exec_id, message);
+          return message;
+        }
+        if (answer?.state === "working") return null;
+      }
+      // Re-read right before sending: the Bot may have observed the
+      // completion (or the row may have been cancelled) while the
+      // busy check was in flight. A tiny residual race window remains
+      // between this re-read and `send()` — a marking landing exactly
+      // there can still produce one notice, deduped host-side by the
+      // `result:<exec_id>` request id.
+      const fresh = memory.getDelegation(delegation.exec_id) ?? delegation;
+      if (fresh.delivered === 1 || fresh.status === "cancelled") return null;
       await control.send({
-        text: this.deliveryText(memory, delegation),
+        text: this.deliveryText(memory, fresh),
         author: workbenchSessionAuthor(),
         requestId: `result:${delegation.exec_id}`,
         whenBusy: "followUp",
@@ -3777,12 +3943,20 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   private deliveryText(memory: Memory, delegation: DelegationRecord): string {
-    const resultContent = delegation.result_event != null ? memory.getEvent(delegation.result_event)?.content : undefined;
-    const concise = resultContent ? conciseDelegationSummary(resultContent) : "";
-    const anchor = delegation.result_event != null ? `Result [#e${delegation.result_event}]. ` : "";
+    // PR #19 §4.2: a concise plain-text notice only — never the raw
+    // result body (no markdown headings/bold/fences can leak through).
+    // The full result stays one `memory_read` away via the anchor.
+    const label = stripProviderUuidPrefix(this.delegationModelLabel(memory, delegation));
+    const modelPart = label !== null && label.length > 0 ? ` · model ${label}` : "";
+    const resultPart =
+      delegation.result_event != null ? ` Result [#e${delegation.result_event}] — read it with memory_read.` : "";
     const sessionRef = delegation.exec_session ?? "none";
-    const core = concise.length > 0 ? `${concise} ` : "";
-    return `Delegation ${delegation.exec_id} ${delegation.status} (${delegation.role}, workspace ${delegation.workspace_id}). ${core}${anchor}Exec session: ${sessionRef}`;
+    const name = delegation.name != null && delegation.name.trim().length > 0 ? delegation.name.trim() : null;
+    const head =
+      name !== null
+        ? `Sub-agent "${name}" (${delegation.exec_id.slice(0, 13)}) ${delegation.role} ${delegation.status}`
+        : `Sub-agent ${delegation.exec_id} ${delegation.role} ${delegation.status}`;
+    return `${head}${modelPart} · workspace ${delegation.workspace_id}.${resultPart} Exec session: ${sessionRef}`;
   }
 
   private defaultDelegationModel(
@@ -3898,6 +4072,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       workspaceId: delegation.workspace_id,
       execSession: delegation.exec_session,
       role: delegation.role,
+      name: delegation.name ?? null,
       model: this.delegationModelLabel(memory, delegation),
       status: delegation.status,
       briefEvent: delegation.brief_event,
@@ -3909,6 +4084,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       dispatchedPart: delegation.dispatched_part,
       createdAt: delegation.created_at,
       endedAt: delegation.ended_at,
+      archivedAt: delegation.archived_at ?? null,
       summary,
       error: errorOverride !== undefined ? errorOverride : (this.delegationErrors.get(delegation.exec_id) ?? null),
     };
@@ -4233,6 +4409,8 @@ export function workbenchBridgeImplementation(
       withHost(() => bridge.checkDelegation(args.sessionId, (args.input ?? {}) as CheckDelegationInput)),
     cancelDelegation: async (args) =>
       withHost(() => bridge.cancelDelegation(args.sessionId, args.input as CancelDelegationInput)),
+    archiveDelegation: async (args) =>
+      withHost(() => bridge.archiveDelegation(args.sessionId, (args.input ?? {}) as ArchiveDelegationInput)),
     updateBotProfile: async (args) =>
       withHost(() => bridge.updateBotProfile(args.sessionId, (args.input ?? {}) as BotProfileInput)),
     captureEvents: async (args) =>
@@ -4295,6 +4473,7 @@ export interface WorkbenchUiServer {
   archiveWorkspaceAgentSession(sessionRecordId: string): Promise<WorkspaceSessionRecord>;
   handOffAgentSessionToBot(input: HandOffAgentSessionInput): Promise<HandOffAgentSessionResult>;
   cancelDelegationForBot(botId: string, execId: string): Promise<DelegationResult>;
+  archiveDelegationForBot(botId: string, execId: string): Promise<DelegationResult>;
 }
 
 /** The UI bridge implementation served on `WorkbenchUiContract`, dispatching wire args to the server. */
@@ -4337,6 +4516,8 @@ export function workbenchUiImplementation(
       withHost(() => server.handOffAgentSessionToBot(args.input as HandOffAgentSessionInput)),
     cancelDelegation: async (args) =>
       withHost(() => server.cancelDelegationForBot(args.botId as string, args.execId as string)),
+    archiveDelegation: async (args) =>
+      withHost(() => server.archiveDelegationForBot(args.botId as string, args.execId as string)),
     readLayeredConventions: async (args) =>
       withHost(() => server.readLayeredConventions(args.botId as string)),
     saveLayerConventions: async (args) =>

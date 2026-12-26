@@ -707,18 +707,25 @@ export function WorkbenchRailSection(
       const status = view.session
         ? `${m.part} ${view.session.part} · ${m.epoch} ${view.session.epoch}`
         : m.noBotSession;
-      const executions = view.executions.map((exec) =>
-        h(
-          "div",
-          {
-            "data-workbench-exec": exec.execId,
-            "data-exec-status": exec.status,
-            "data-exec-session": exec.execSession ?? "",
-            style: { fontSize: 12, opacity: 0.8, paddingLeft: 14 },
-          },
-          `${exec.role} · ${exec.status}`,
-        ),
-      );
+      // PR #19: archived executions are hidden; named sub-agents show
+      // `<display name> · <role> · <status>` with the exec id in `title`.
+      const executions = view.executions
+        .filter((exec) => exec.archivedAt == null)
+        .map((exec) => {
+          const displayName =
+            typeof exec.name === "string" && exec.name.trim().length > 0 ? exec.name.trim() : exec.execId;
+          return h(
+            "div",
+            {
+              "data-workbench-exec": exec.execId,
+              "data-exec-status": exec.status,
+              "data-exec-session": exec.execSession ?? "",
+              title: displayName === exec.execId ? exec.execId : `${displayName} · ${exec.execId}`,
+              style: { fontSize: 12, opacity: 0.8, paddingLeft: 14 },
+            },
+            `${displayName} · ${exec.role} · ${exec.status}`,
+          );
+        });
       return h(
         "div",
         { "data-workbench-bot": view.bot.botId, key: view.bot.botId },

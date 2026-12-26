@@ -350,6 +350,7 @@ export const DELEGATION_TOOL_NAMES = [
   "delegate_to_agent",
   "check_delegation",
   "cancel_delegation",
+  "archive_delegation",
 ] as const;
 
 export type DelegationToolName = (typeof DELEGATION_TOOL_NAMES)[number];
@@ -359,6 +360,8 @@ export interface DelegateToAgentInput {
   workspaceId?: string | null | undefined;
   role: DelegationRole;
   brief: string;
+  /** Optional short human-readable name for the sub-agent (PR #19). */
+  name?: string | null | undefined;
   /** Explicit model; else the workspace role default, else the Bot's main model. */
   model?: string | null | undefined;
 }
@@ -367,10 +370,17 @@ export interface DelegateToAgentInput {
 export interface CheckDelegationInput {
   execId?: string | null | undefined;
   limit?: number | null | undefined;
+  /** List mode only: include archived delegations (default false). Ignored with `execId`. */
+  includeArchived?: boolean | undefined;
 }
 
 /** `cancel_delegation` input. */
 export interface CancelDelegationInput {
+  execId: string;
+}
+
+/** `archive_delegation` input (PR #19): archive one finished delegation. */
+export interface ArchiveDelegationInput {
   execId: string;
 }
 
@@ -389,6 +399,8 @@ export interface DelegationView {
   workspaceId: string;
   execSession: string | null;
   role: DelegationRole;
+  /** PR #19: optional human-readable sub-agent name; null when unnamed. */
+  name: string | null;
   /** PR #18 §5: resolved model label (optional; never required by the tool schema). */
   model?: string | null | undefined;
   status: DelegationStatus;
@@ -401,6 +413,8 @@ export interface DelegationView {
   dispatchedPart: number;
   createdAt: number;
   endedAt: number | null;
+  /** PR #19: epoch-ms when archived; null while unarchived. */
+  archivedAt: number | null;
   summary: string;
   error: string | null;
 }
@@ -435,6 +449,8 @@ export interface WorkbenchBridge {
   delegateToAgent(sessionId: string, input: DelegateToAgentInput): Promise<DelegationResult>;
   checkDelegation(sessionId: string, input: CheckDelegationInput): Promise<CheckDelegationResult>;
   cancelDelegation(sessionId: string, input: CancelDelegationInput): Promise<DelegationResult>;
+  /** `archive_delegation` (PR #19): archive one finished delegation of the calling Bot. */
+  archiveDelegation(sessionId: string, input: ArchiveDelegationInput): Promise<DelegationResult>;
   /** `update_bot_profile`: name/profile only, scoped by the calling Bot's session. */
   updateBotProfile(sessionId: string, input: BotProfileInput): Promise<BotProfileView>;
   /**
@@ -601,6 +617,7 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "delegateToAgent",
   "checkDelegation",
   "cancelDelegation",
+  "archiveDelegation",
   "updateBotProfile",
   "captureEvents",
   "reportContextUsage",
@@ -613,11 +630,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 18 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 19 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 18 methods are declared, so
+ * `hostAddress` is a function and all 19 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -628,7 +645,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 18 bridge methods, declared. */
+  /** All 19 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -660,6 +677,7 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       delegateToAgent: piRoamPeer.method(args(), piRoamPeer.unknown()),
       checkDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
       cancelDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      archiveDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
       updateBotProfile: piRoamPeer.method(args(), piRoamPeer.unknown()),
       captureEvents: piRoamPeer.method(args(), piRoamPeer.unknown()),
       reportContextUsage: piRoamPeer.method(args(), piRoamPeer.unknown()),
@@ -726,6 +744,7 @@ export function createWorkbenchBridgeClient(
     delegateToAgent: (sessionId, input) => call("delegateToAgent", { sessionId, input }),
     checkDelegation: (sessionId, input) => call("checkDelegation", { sessionId, input }),
     cancelDelegation: (sessionId, input) => call("cancelDelegation", { sessionId, input }),
+    archiveDelegation: (sessionId, input) => call("archiveDelegation", { sessionId, input }),
     updateBotProfile: (sessionId, input) => call("updateBotProfile", { sessionId, input }),
     captureEvents: (sessionId, input) => call("captureEvents", { sessionId, input }),
     reportContextUsage: (sessionId, input) =>
@@ -761,6 +780,12 @@ export interface WorkbenchExecView {
   status: DelegationStatus;
   delivered: boolean;
   createdAt: number;
+  /** PR #19: optional human-readable sub-agent name; null when unnamed. */
+  name: string | null;
+  /** PR #19: resolved model label (same source as `DelegationView.model`). */
+  model: string | null;
+  /** PR #19: epoch-ms when archived; null while unarchived. */
+  archivedAt: number | null;
 }
 
 /** One Bot as the sidebar shows it: registry record, steward session, recent executions. */
@@ -1060,6 +1085,8 @@ export interface WorkbenchUiBridge {
   ): Promise<HandOffAgentSessionResult>;
   /** PR #10: cancel one of a Bot's delegations from the UI (tasks panel). */
   cancelDelegation(botId: string, execId: string): Promise<DelegationView>;
+  /** PR #19: archive one finished delegation from the UI (tasks panel). */
+  archiveDelegation(botId: string, execId: string): Promise<DelegationView>;
 }
 
 /** The UI bridge contract's method names, in interface order. */
@@ -1080,6 +1107,7 @@ export const WORKBENCH_UI_METHODS = [
   "archiveWorkspaceAgentSession",
   "handOffAgentSessionToBot",
   "cancelDelegation",
+  "archiveDelegation",
   "readLayeredConventions",
   "saveLayerConventions",
   "updateBotProfile",
@@ -1097,9 +1125,9 @@ export type WorkbenchUiMethodName = (typeof WORKBENCH_UI_METHODS)[number];
  * The UI bridge contract token (`lihui.workbench.ui` v1, singleton on
  * the server host). Declared through the real peer when present —
  * `plugin("lihui.workbench").remote("ui", { version: 1, params: {},
- * hostAddress: () => Server(), methods: { …all 25 } })` — so real chord
+ * hostAddress: () => Server(), methods: { …all 26 } })` — so real chord
  * `setUp`/`contractData` accept it; headlessly the marked structural
- * fallback below (function `hostAddress`, all 25 methods) is used.
+ * fallback below (function `hostAddress`, all 26 methods) is used.
  */
 export interface WorkbenchUiContractShape {
   readonly kind: "remote";
@@ -1107,7 +1135,7 @@ export interface WorkbenchUiContractShape {
   readonly version: 1;
   readonly params: Record<string, never>;
   readonly hostAddress: (params: Record<string, never>) => unknown;
-  /** All 25 UI methods, declared. */
+  /** All 26 UI methods, declared. */
   readonly methods: Readonly<Record<WorkbenchUiMethodName, unknown>>;
 }
 
@@ -1130,6 +1158,7 @@ function declareUiContract(): WorkbenchUiContractShape {
     // listWorkspaceSessions {workspaceId, showBotSessions},
     // archiveWorkspaceAgentSession {sessionRecordId},
     // handOffAgentSessionToBot {input}, cancelDelegation {botId, execId},
+    // archiveDelegation {botId, execId},
     // saveCognition {botId, content}, resolvePendingCheck {botId, checkId,
     // action, layer, text}, episodeTimeline {botId}, episodeEvents
     // {botId, episodeId}, reflectionStatus {botId}, requestReflection {botId}.
@@ -1172,6 +1201,7 @@ function declareUiContract(): WorkbenchUiContractShape {
       archiveWorkspaceAgentSession: piRoamPeer.method(args(), piRoamPeer.unknown()),
       handOffAgentSessionToBot: piRoamPeer.method(args(), piRoamPeer.unknown()),
       cancelDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      archiveDelegation: piRoamPeer.method(args(), piRoamPeer.unknown()),
       readLayeredConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
       saveLayerConventions: piRoamPeer.method(args(), piRoamPeer.unknown()),
       updateBotProfile: piRoamPeer.method(args(), piRoamPeer.unknown()),
@@ -1242,6 +1272,7 @@ export function createWorkbenchUiClient(
       call("archiveWorkspaceAgentSession", { sessionRecordId }),
     handOffAgentSessionToBot: (input) => call("handOffAgentSessionToBot", { input }),
     cancelDelegation: (botId, execId) => call("cancelDelegation", { botId, execId }),
+    archiveDelegation: (botId, execId) => call("archiveDelegation", { botId, execId }),
     readLayeredConventions: (botId) => call("readLayeredConventions", { botId }),
     saveLayerConventions: (botId, layer, content) =>
       call("saveLayerConventions", { botId, layer, content }),
