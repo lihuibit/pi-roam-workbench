@@ -102,7 +102,9 @@ interface ToolOutcome {
   result: Awaited<ReturnType<ToolRegistration["execute"]>>;
 }
 
-async function runSuccesses(tmp: TempWorkbench): Promise<{ outcomes: ToolOutcome[]; sessionId: string }> {
+async function runSuccesses(
+  tmp: TempWorkbench,
+): Promise<{ outcomes: ToolOutcome[]; sessionId: string; worker: BotWorker }> {
   const { sessionId, worker } = await setupWorker(tmp);
   const captured = await tmp.server.captureEvents(sessionId, {
     events: [
@@ -155,7 +157,7 @@ async function runSuccesses(tmp: TempWorkbench): Promise<{ outcomes: ToolOutcome
   // Replace the duplicate check entry name sanity: second check is the list form.
   outcomes[outcomes.length - 1]!.tool = extensionTool(worker, "check_delegation");
   await push("cancel_delegation", {}, exec("cancel_delegation", { execId }));
-  return { outcomes, sessionId };
+  return { outcomes, sessionId, worker };
 }
 
 describe("PR #14 §2 structuredOutputSchema on all nine tools", () => {
@@ -241,7 +243,7 @@ describe("PR #14 §2 structuredOutputSchema on all nine tools", () => {
 
     const tmp = createTempWorkbench();
     try {
-      const { outcomes } = await runSuccesses(tmp);
+      const { outcomes, sessionId, worker } = await runSuccesses(tmp);
       for (const { tool, result } of outcomes) {
         assert.ok(durableAccepts(tool, result), `real Pi Roam validation must accept ${tool.name} success`);
       }
@@ -254,7 +256,6 @@ describe("PR #14 §2 structuredOutputSchema on all nine tools", () => {
         "schema-less structuredOutput reproduces the original bug under real validation",
       );
       // Error results without structuredOutput pass the real rule.
-      const { sessionId, worker } = await setupWorker(tmp);
       const tool = extensionTool(worker, "update_bot_profile");
       const failed = await tool.execute({}, { conversationId: sessionId }, {});
       assert.ok(durableAccepts(tool, failed), "error without structuredOutput passes real validation");
