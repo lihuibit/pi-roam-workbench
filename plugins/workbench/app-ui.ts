@@ -1624,7 +1624,14 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         "div",
         { className: "wb-kv" },
         h("span", { className: "wb-k" }, m.modelLabel),
-        h("span", { className: "wb-v" }, view.bot.mainModel ?? m.none),
+        h(
+          "span",
+          { className: "wb-v", "data-session-model": "" },
+          // Effective model (PR #15): configured mainModel, else the
+          // bound session's composer selection carried by the header —
+          // the board fallback keeps older headers working.
+          header?.effectiveModel ?? view.bot.mainModel ?? m.none,
+        ),
       ),
     ),
     h(

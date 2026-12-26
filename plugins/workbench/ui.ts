@@ -406,6 +406,8 @@ export interface BotHeaderModel {
   lastRolloverReason: string | null;
   /** Localized reason label for the current locale ("" when no code). */
   lastRolloverLabel: string;
+  /** Effective session model `provider/model` (PR #15), or null when unknown. */
+  effectiveModel: string | null;
 }
 
 /** Reduce a header (or its absence) to what the header item draws. Non-Bot sessions render nothing. */
@@ -424,6 +426,7 @@ export function botHeaderModel(
       pendingCompaction: false,
       lastRolloverReason: null,
       lastRolloverLabel: "",
+      effectiveModel: null,
     };
   }
   const denominator = header.windowTokens ?? header.usableTokens ?? header.contextTokens;
@@ -443,6 +446,7 @@ export function botHeaderModel(
     pendingCompaction: header.pendingCompaction ?? false,
     lastRolloverReason: header.lastRolloverReason ?? null,
     lastRolloverLabel: rolloverReasonLabel(header.lastRolloverReason ?? null, locale),
+    effectiveModel: header.effectiveModel ?? null,
   };
 }
 

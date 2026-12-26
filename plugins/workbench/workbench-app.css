@@ -179,8 +179,8 @@
 .wb-app .wb-card h4 .wb-sp{flex:1}
 .wb-app .wb-kv{display:flex;align-items:center;justify-content:space-between;padding:4px 0;font-size:12.5px}
 .wb-app .wb-kv.wb-block{display:block}
-.wb-app .wb-kv .wb-k{color:var(--wb-muted)}
-.wb-app .wb-kv .wb-v{font-weight:500}
+.wb-app .wb-kv .wb-k{color:var(--wb-muted);white-space:nowrap;flex-shrink:0}
+.wb-app .wb-kv .wb-v{font-weight:500;min-width:0;overflow-wrap:anywhere}
 .wb-app .wb-kv .wb-v.wb-mono{font-size:12px}
 .wb-app .wb-info-path{font-family:var(--wb-mono);font-size:11px;color:var(--wb-ink2);background:var(--wb-code-bg);border:1px solid var(--wb-border);border-radius:6px;padding:5px 8px;word-break:break-all;margin-top:2px}
 .wb-app .wb-big-seg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:6px 0 8px}

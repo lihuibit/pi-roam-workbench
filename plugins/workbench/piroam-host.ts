@@ -290,11 +290,20 @@ function contractName(contract: unknown): string | undefined {
 async function readWatchedValue(holder: any, context: unknown): Promise<unknown> {
   if (holder === null || holder === undefined) return undefined;
   if (typeof holder.watch === "function") {
+    // Member call on the holder (`this` = holder): real chord
+    // watchables are `#private`-field classes, so a detached call
+    // would throw. The one-shot watch is stopped (awaited) before
+    // returning so it never leaks, and a throwing/rejecting stop is
+    // swallowed so cleanup can never mask the value just read.
     const watched = await holder.watch(context);
     try {
       return watched?.value;
     } finally {
-      watched?.stop?.();
+      try {
+        await watched?.stop?.();
+      } catch {
+        // Safe cleanup only: the read above already succeeded.
+      }
     }
   }
   if (typeof holder === "object" && "value" in holder) return holder.value;
@@ -449,7 +458,11 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
         const value: unknown = watched?.value;
         return typeof value === "string" && value.length > 0 ? value : undefined;
       } finally {
-        watched?.stop?.();
+        try {
+          await watched?.stop?.();
+        } catch {
+          // Same one-shot-watch cleanup rule as `readWatchedValue`.
+        }
       }
     }
     return undefined;
@@ -724,16 +737,34 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
       const conversation = deps.rootMainConversationKey ?? rootMain ?? "1";
       const choice = await rootFn(async (root) => {
         const ref = await root.get(contract, { session: sessionId, conversation });
-        // `state: { model, name, archived }` is the contract's state
-        // member; fall back to a lone `model` member / the ref itself
-        // across host spellings.
-        const state = await readWatchedValue(ref?.state, root);
-        const raw =
-          state !== null && typeof state === "object" && "model" in (state as Record<string, unknown>)
-            ? (state as { model?: unknown }).model
-            : state !== undefined
-              ? state
-              : await readWatchedValue(ref?.model, root);
+        // PR #15: every real Chord `Reference<C>` exposes its own
+        // lifecycle watchable on `ref.state` (`NativeWatchable<RefState>`:
+        // `{ kind: "live" }`, `{ kind: "loading" }`, …), which SHADOWED
+        // the contract when read first — the old code short-circuited
+        // on `state !== undefined` and returned `null` on real Pi Roam
+        // 1.10/1.11 every time. The contract's members are exposed
+        // directly (`ref.model`, `ref.name`, `ref.archived`), so read
+        // `ref.model` FIRST. Only when it is absent (`undefined`) fall
+        // back to `ref.state`, and only when that object actually
+        // carries a `"model"` property (legacy `{ model, name,
+        // archived }` spelling, or a bare choice object) — a Chord
+        // `RefState` such as `{ kind: "live" }` is never a model choice.
+        const model = await readWatchedValue(ref?.model, root);
+        let raw: unknown = model;
+        if (model === undefined) {
+          const state = await readWatchedValue(ref?.state, root);
+          if (normalizeSessionModelChoice(state) !== null) {
+            raw = state;
+          } else if (
+            state !== null &&
+            typeof state === "object" &&
+            "model" in (state as Record<string, unknown>)
+          ) {
+            raw = (state as { model?: unknown }).model;
+          } else {
+            raw = undefined;
+          }
+        }
         return normalizeSessionModelChoice(raw);
       });
       let contextWindow: number | undefined;
