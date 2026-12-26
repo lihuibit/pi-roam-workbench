@@ -940,23 +940,81 @@ describe("PR #18 §5: delegation model resolution", () => {
     const tmp = createTempWorkbench();
     try {
       tmp.server.store.updateWorkspace("ws-a", {
-        defaultDevModel: "ws-dev-model",
-        defaultReviewModel: "ws-review-model",
+        defaultDevModel: "acme/ws-dev",
+        defaultReviewModel: "acme/ws-review",
       });
-      const { sessionId } = await setupBot(tmp, "planner", { mainModel: "main-model" });
+      const { sessionId } = await setupBot(tmp, "planner", { mainModel: "acme/main" });
       tmp.fakeHost.modelInfoBySession.set(sessionId, { choice: { ...PARENT_CHOICE } });
 
       await tmp.server.delegateToAgent(sessionId, { role: "dev", brief: "dev work" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "ws-dev-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/ws-dev");
 
       await tmp.server.delegateToAgent(sessionId, { role: "review", brief: "review work" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "ws-review-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/ws-review");
 
       await tmp.server.delegateToAgent(sessionId, { role: "research", brief: "research work" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "ws-dev-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/ws-dev");
 
-      await tmp.server.delegateToAgent(sessionId, { role: "dev", brief: "explicit work", model: "chosen-model" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "chosen-model");
+      await tmp.server.delegateToAgent(sessionId, { role: "dev", brief: "explicit work", model: "acme/chosen" });
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/chosen");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("QA ①: bare non-provider/model strings are skipped down to the parent session choice", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      // Workspace dev default and bot mainModel are both bare (no `/`):
+      // neither is host-usable, so delegation must inherit the parent
+      // session's selected choice object instead of either string.
+      tmp.server.store.updateWorkspace("ws-a", { defaultDevModel: "bare-dev" });
+      const { sessionId } = await setupBot(tmp, "planner", { mainModel: "bare-main" });
+      tmp.fakeHost.modelInfoBySession.set(sessionId, { choice: { ...PARENT_CHOICE } });
+
+      const view = await tmp.server.delegateToAgent(sessionId, { role: "dev", brief: "inherit past bare strings" });
+      assert.equal(view.status, "running");
+      assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, { ...PARENT_CHOICE });
+      assert.equal(view.model, "prov-uuid-1234/acme/dev-1");
+
+      // A bare explicit model is likewise skipped, falling through to
+      // the (valid) workspace role default once one is configured.
+      tmp.server.store.updateWorkspace("ws-a", { defaultDevModel: "acme/ws-dev" });
+      await tmp.server.delegateToAgent(sessionId, {
+        role: "dev",
+        brief: "bare explicit skipped",
+        model: "bare-explicit",
+      });
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/ws-dev");
+    } finally {
+      tmp.cleanup();
+    }
+  });
+
+  it("QA ②: review never falls through to defaultDevModel", async () => {
+    const tmp = createTempWorkbench();
+    try {
+      // defaultReviewModel unset, defaultDevModel set: review must use
+      // bot.mainModel — never the dev default.
+      tmp.server.store.updateWorkspace("ws-a", {
+        defaultDevModel: "acme/ws-dev",
+        defaultReviewModel: null,
+      });
+      const { sessionId } = await setupBot(tmp, "planner", { mainModel: "acme/main" });
+      tmp.fakeHost.modelInfoBySession.set(sessionId, { choice: { ...PARENT_CHOICE } });
+
+      await tmp.server.delegateToAgent(sessionId, { role: "review", brief: "review me" });
+      assert.equal(
+        tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model,
+        "acme/main",
+        "review uses mainModel, not defaultDevModel",
+      );
+
+      // With mainModel also unusable (bare), review inherits the parent
+      // session choice — still never defaultDevModel.
+      tmp.server.store.updateBot("planner", { mainModel: "bare-main" });
+      await tmp.server.delegateToAgent(sessionId, { role: "review", brief: "review inherited" });
+      assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, { ...PARENT_CHOICE });
     } finally {
       tmp.cleanup();
     }

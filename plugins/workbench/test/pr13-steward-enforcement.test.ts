@@ -44,7 +44,7 @@ async function setupBot(
   tmp: TempWorkbench,
   botId = "planner",
 ): Promise<{ sessionId: string; eventId: number }> {
-  tmp.server.store.registerBot({ botId, name: botId, workspaceId: "ws-a", mainModel: "main-model" });
+  tmp.server.store.registerBot({ botId, name: botId, workspaceId: "ws-a", mainModel: "acme/main" });
   const bot = await tmp.server.ensureBotSession(botId);
   assert.ok(bot.sessionId);
   writeLayerFile(tmp.dataDir, "global/conventions.md", `- ${GLOBAL_RULE}\n`);

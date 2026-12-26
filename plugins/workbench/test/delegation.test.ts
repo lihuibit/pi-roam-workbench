@@ -31,7 +31,7 @@ async function setupBot(
     workspaceId: "ws-a",
     // PR #18 §5: delegation requires a resolvable model; default to a
     // main model unless a test explicitly opts out with null.
-    ...(opts.mainModel !== undefined ? { mainModel: opts.mainModel } : { mainModel: "main-model" }),
+    ...(opts.mainModel !== undefined ? { mainModel: opts.mainModel } : { mainModel: "acme/main" }),
   });
   const bot = await tmp.server.ensureBotSession(botId);
   assert.ok(bot.sessionId);
@@ -51,8 +51,8 @@ describe("bot-to-agent delegation (PR-5)", () => {
   it("full flow: delegate -> check -> reconcile -> concise anchored delivery exactly once", async () => {
     const tmp = createTempWorkbench();
     try {
-      tmp.server.store.updateWorkspace("ws-a", { defaultDevModel: "dev-model", defaultReviewModel: "review-model" });
-      const { botSession } = await setupBot(tmp, "planner", { mainModel: "main-model" });
+      tmp.server.store.updateWorkspace("ws-a", { defaultDevModel: "acme/dev", defaultReviewModel: "acme/review" });
+      const { botSession } = await setupBot(tmp, "planner", { mainModel: "acme/main" });
       assert.equal(botSession, "sess-1");
 
       const view = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "Fix the port mirror counter" });
@@ -66,7 +66,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
       // makeWorkspace bound to the target workspace dir with the role-default model.
       assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls[1], {
         name: `workbench-exec-${view.execId}`,
-        model: "dev-model",
+        model: "acme/dev",
         location: tmp.projectDir,
         shared: false,
       });
@@ -120,20 +120,20 @@ describe("bot-to-agent delegation (PR-5)", () => {
   it("model resolution: explicit > workspace role default > bot main model", async () => {
     const tmp = createTempWorkbench();
     try {
-      const { botSession } = await setupBot(tmp, "planner", { mainModel: "main-model" });
+      const { botSession } = await setupBot(tmp, "planner", { mainModel: "acme/main" });
       // No workspace defaults: dev and research fall back to the Bot main model.
       const dev = await tmp.server.delegateToAgent(botSession, { role: "dev", brief: "dev work" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "main-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/main");
       const explicit = await tmp.server.delegateToAgent(botSession, {
         role: "dev",
         brief: "explicit work",
-        model: "chosen-model",
+        model: "acme/chosen",
       });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "chosen-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/chosen");
 
-      tmp.server.store.updateWorkspace("ws-a", { defaultReviewModel: "review-model" });
+      tmp.server.store.updateWorkspace("ws-a", { defaultReviewModel: "acme/review" });
       const review = await tmp.server.delegateToAgent(botSession, { role: "review", brief: "review work" });
-      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "review-model");
+      assert.equal(tmp.fakeHost.makeWorkspaceCalls.at(-1)?.model, "acme/review");
       assert.ok(dev.execId && explicit.execId && review.execId);
     } finally {
       tmp.cleanup();
@@ -421,7 +421,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
     const otherDir = mkdtempSync(join(tmpdir(), "pi-workbench-other-"));
     try {
       const { botSession } = await setupBot(tmp);
-      tmp.server.store.registerWorkspace({ workspaceId: "ws-b", name: "B", dir: otherDir, defaultDevModel: "b-dev" });
+      tmp.server.store.registerWorkspace({ workspaceId: "ws-b", name: "B", dir: otherDir, defaultDevModel: "acme/b-dev" });
       const view = await tmp.server.delegateToAgent(botSession, {
         workspaceId: "ws-b",
         role: "dev",
@@ -430,7 +430,7 @@ describe("bot-to-agent delegation (PR-5)", () => {
       assert.equal(view.workspaceId, "ws-b");
       assert.deepEqual(tmp.fakeHost.makeWorkspaceCalls.at(-1), {
         name: `workbench-exec-${view.execId}`,
-        model: "b-dev",
+        model: "acme/b-dev",
         location: otherDir,
         shared: false,
       });

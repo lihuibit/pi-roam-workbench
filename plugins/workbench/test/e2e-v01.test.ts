@@ -42,7 +42,7 @@ describe("v0.1 end-to-end chain", () => {
         {
           input: {
             workspace: { workspaceId: "ws-e2e", name: "E2E", dir: tmp.projectDir },
-            bot: { botId: "planner", name: "Planner", workspaceId: "ws-e2e", mainModel: "main-model" },
+            bot: { botId: "planner", name: "Planner", workspaceId: "ws-e2e", mainModel: "acme/main" },
           },
         },
         {},

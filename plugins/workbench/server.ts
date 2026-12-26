@@ -384,6 +384,18 @@ function sleepMs(ms: number): Promise<void> {
 }
 
 /**
+ * A usable `provider/model` name (PR #18 QA): a bare string without a
+ * `/` (or with an empty side) is never a host-usable model — every
+ * delegation/one-shot candidate must pass this before it can win.
+ */
+function usableProviderModelName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const slash = trimmed.indexOf("/");
+  return slash > 0 && slash < trimmed.length - 1 ? trimmed : null;
+}
+
+/**
  * Detected conversation language for prompt rules (PR #18 §4): delta
  * user/bookmark texts first, current cognition as fallback, `"zh"`
  * when still undecidable (the detector's own default).
@@ -1690,13 +1702,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   private async resolveOneShotModel(
     bot: BotRecord,
   ): Promise<{ hostModel: string | SessionModelChoice; runnerModel: string; label: string } | null> {
-    const usableName = (value: string | null | undefined): string | null => {
-      if (typeof value !== "string") return null;
-      const trimmed = value.trim();
-      const slash = trimmed.indexOf("/");
-      return slash > 0 && slash < trimmed.length - 1 ? trimmed : null;
-    };
-    const fromName = usableName(bot.reflectModel) ?? usableName(bot.mainModel);
+    const fromName =
+      usableProviderModelName(bot.reflectModel) ?? usableProviderModelName(bot.mainModel);
     if (fromName !== null) {
       return { hostModel: fromName, runnerModel: fromName, label: fromName };
     }
@@ -3783,10 +3790,14 @@ export class WorkbenchServer implements WorkbenchBridge {
     workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
     role: DelegationRole,
   ): string | null {
-    if (role === "review" && workspace.defaultReviewModel) return workspace.defaultReviewModel;
-    // dev and research both use the workspace dev default when set.
-    if (workspace.defaultDevModel) return workspace.defaultDevModel;
-    return bot.mainModel ?? null;
+    const main = usableProviderModelName(bot.mainModel);
+    // PR #18 QA: `review` checks ONLY its own workspace default — it
+    // never falls through to `defaultDevModel`; unset/unusable goes
+    // straight to `bot.mainModel`. Only dev/research use the dev default.
+    if (role === "review") {
+      return usableProviderModelName(workspace.defaultReviewModel) ?? main;
+    }
+    return usableProviderModelName(workspace.defaultDevModel) ?? main;
   }
 
   /**
@@ -3802,11 +3813,11 @@ export class WorkbenchServer implements WorkbenchBridge {
     role: DelegationRole,
     explicitModel: string | null,
   ): Promise<{ hostModel: string | SessionModelChoice; label: string } | null> {
-    const usable = (value: string | null | undefined): string | null =>
-      typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-    const explicit = usable(explicitModel);
+    // Every string candidate must be a usable `provider/model` name;
+    // bare strings are skipped down the chain (PR #18 QA).
+    const explicit = usableProviderModelName(explicitModel);
     if (explicit !== null) return { hostModel: explicit, label: explicit };
-    const fallback = usable(this.defaultDelegationModel(bot, workspace, role));
+    const fallback = usableProviderModelName(this.defaultDelegationModel(bot, workspace, role));
     if (fallback !== null) return { hostModel: fallback, label: fallback };
     const info = await this.sessionModelInfoFor(bot).catch(() => undefined);
     const choice = normalizeSessionModelChoice(info?.choice);
@@ -3824,7 +3835,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown; modelChoice?: unknown };
       const choice = normalizeSessionModelChoice(meta.modelChoice);
       if (choice !== null) return `${choice.provider}/${choice.model}`;
-      return typeof meta.model === "string" && meta.model.trim().length > 0 ? meta.model.trim() : null;
+      return usableProviderModelName(meta.model);
     } catch {
       return null;
     }
@@ -3848,10 +3859,11 @@ export class WorkbenchServer implements WorkbenchBridge {
         const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown; modelChoice?: unknown };
         const choice = normalizeSessionModelChoice(meta.modelChoice);
         if (choice !== null) return choice;
-        if (typeof meta.model === "string" && meta.model.trim().length > 0) return meta.model.trim();
-        // meta.model === null is the legacy stored-null shape: fall
-        // through to a fresh resolution below instead of dispatching
-        // a session that cannot run.
+        const stored = usableProviderModelName(meta.model);
+        if (stored !== null) return stored;
+        // meta.model null or a bare non-`provider/model` string is not
+        // a usable stored model: fall through to a fresh resolution
+        // below instead of dispatching a session that cannot run.
       } catch {
         // Fall through to a fresh resolution.
       }
