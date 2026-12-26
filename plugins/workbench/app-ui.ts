@@ -21,10 +21,11 @@ import type {
   WorkbenchWorkspaceGroup,
   WorkspaceSessionRecord,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
-import { diffLines, formatTokenCount, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
+import { episodeKindLabel, formatReflectionReason, messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
+import { diffLines, formatModelDisplay, formatTokenCount, pendingCheckStatusLabel, reflectionStatusLabel, type PendingCheckDraft, type UiEnv } from "./ui.ts";
 
 export type { MessageLocale } from "./messages.ts";
+export { episodeKindLabel, formatModelDisplay, formatReflectionReason };
 
 type Msg = (typeof messages)[MessageLocale];
 
@@ -125,6 +126,10 @@ export interface WorkbenchAppEnv {
   /** PR-12: cognition editor draft edited / saved (manual edit archives the old version). */
   onCognitionDraft?: ((content: string) => void) | undefined;
   onSaveCognition?: ((botId: string, content: string) => void) | undefined;
+  /** PR #16: enter cognition edit mode (view → editor). */
+  onStartEditCognition?: (() => void) | undefined;
+  /** PR #16: leave cognition edit mode without saving (editor → view). */
+  onCancelEditCognition?: (() => void) | undefined;
   /** PR-12: pending-check layer/text draft edited. */
   onPendingDraft?: ((checkId: string, patch: PendingCheckDraft) => void) | undefined;
   /** PR-12: approve/dismiss one pending check from the UI. */
@@ -173,6 +178,8 @@ export interface WorkbenchAppProps {
   readonly pendingChecksDone: readonly string[];
   /** PR-12: manual cognition draft (null = the saved text), pending drafts, timeline expansion. */
   readonly cognitionDraft?: string | null | undefined;
+  /** PR #16: cognition view/edit toggle (default false = view `wb-md-view` only). */
+  readonly editingCognition?: boolean | undefined;
   readonly pendingDrafts?: Readonly<Record<string, PendingCheckDraft>> | undefined;
   readonly expandedEpisodeIds?: readonly number[] | undefined;
   readonly episodeEventsById?: Readonly<Record<number, readonly EventRecord[]>> | undefined;
@@ -1294,6 +1301,7 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
   }
   if (props.memTab === "cog") {
     const cognitionDraft = props.cognitionDraft ?? props.cognition?.current ?? "";
+    const editingCognition = props.editingCognition ?? false;
     const rs = props.cognition?.reflectionStatus;
     const episodes = props.cognition?.episodes ?? [];
     const expandedIds = props.expandedEpisodeIds ?? [];
@@ -1306,40 +1314,58 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
         { className: "wb-file-h" },
         wbIcon(env, "DescriptionIcon", "wb-ic xs"),
         h("span", { className: "wb-mono" }, `bots/${botId}/cognition.md`),
+        editingCognition
+          ? null
+          : h(
+              "button",
+              {
+                className: "wb-btn sm",
+                "data-act-edit-cognition": "",
+                onClick: () => env.onStartEditCognition?.(),
+              },
+              m.edit,
+            ),
       ),
-      h(
-        "pre",
-        { className: "wb-md-view", "data-cognition-current": "" },
-        props.cognition?.current ?? "",
-      ),
-      h(
-        "div",
-        { className: "wb-field" },
-        h("label", null, m.editCognition),
-        h("textarea", {
-          className: "wb-md-edit",
-          "data-cognition-editor": "",
-          spellCheck: false,
-          value: cognitionDraft,
-          onChange: (event: { target?: { value?: unknown } } | undefined) =>
-            env.onCognitionDraft?.(fieldValue(event)),
-        }),
-      ),
-      h(
-        "div",
-        { className: "wb-md-foot" },
-        h("span", { className: "wb-sp" }),
-        h(
-          "button",
-          {
-            className: "wb-btn primary sm",
-            "data-act-save-cognition": "",
-            onClick: () => env.onSaveCognition?.(botId, cognitionDraft),
-          },
-          wbIcon(env, "CheckIcon", "wb-ic xs"),
-          m.saveCognition,
-        ),
-      ),
+      editingCognition
+        ? h("textarea", {
+            className: "wb-md-edit",
+            "data-cognition-editor": "",
+            spellCheck: false,
+            value: cognitionDraft,
+            onChange: (event: { target?: { value?: unknown } } | undefined) =>
+              env.onCognitionDraft?.(fieldValue(event)),
+          })
+        : h(
+            "pre",
+            { className: "wb-md-view", "data-cognition-current": "" },
+            props.cognition?.current ?? "",
+          ),
+      editingCognition
+        ? h(
+            "div",
+            { className: "wb-md-foot" },
+            h("span", { className: "wb-sp" }),
+            h(
+              "button",
+              {
+                className: "wb-btn sm",
+                "data-act-cancel-cognition": "",
+                onClick: () => env.onCancelEditCognition?.(),
+              },
+              m.cancel,
+            ),
+            h(
+              "button",
+              {
+                className: "wb-btn primary sm",
+                "data-act-save-cognition": "",
+                onClick: () => env.onSaveCognition?.(botId, cognitionDraft),
+              },
+              wbIcon(env, "CheckIcon", "wb-ic xs"),
+              m.saveCognition,
+            ),
+          )
+        : null,
       h(
         "div",
         { className: "wb-card", "data-reflection-status": "" },
@@ -1356,14 +1382,24 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
                 h(
                   "span",
                   { className: "wb-v", "data-reflection-state": "" },
-                  `${reflectionStatusLabel(rs.status, m)}${rs.reason.length > 0 ? ` — ${rs.reason}` : ""}`,
+                  (() => {
+                    const reasonText = formatReflectionReason(rs.status, rs.reason, m);
+                    return `${reflectionStatusLabel(rs.status, m)}${reasonText !== null ? ` — ${reasonText}` : ""}`;
+                  })(),
                 ),
               ),
               h(
                 "div",
                 { className: "wb-kv" },
                 h("span", { className: "wb-k" }, m.lastReflection),
-                h("span", { className: "wb-v mono" }, rs.lastRunAt.length > 0 ? rs.lastRunAt : m.none),
+                h(
+                  "span",
+                  {
+                    className: "wb-v mono",
+                    ...(rs.lastRunAt.length > 0 ? { title: rs.lastRunAt } : {}),
+                  },
+                  rs.lastRunAt.length > 0 ? formatLocalTimestamp(rs.lastRunAt) : m.none,
+                ),
               ),
               h(
                 "div",
@@ -1385,7 +1421,14 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
                 "div",
                 { className: "wb-kv" },
                 h("span", { className: "wb-k" }, m.reflectModelLabel),
-                h("span", { className: "wb-v mono" }, rs.reflectModel ?? m.none),
+                h(
+                  "span",
+                  {
+                    className: "wb-v mono",
+                    ...(rs.reflectModel != null && rs.reflectModel.length > 0 ? { title: rs.reflectModel } : {}),
+                  },
+                  formatModelDisplay(rs.reflectModel) ?? m.none,
+                ),
               ),
             ),
         h(
@@ -1418,8 +1461,11 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
                 ),
                 h(
                   "div",
-                  { className: "wb-ep-meta mono" },
-                  `${episode.kind} · ${episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
+                  {
+                    className: "wb-ep-meta mono",
+                    ...(episode.ts.length > 0 ? { title: episode.ts } : {}),
+                  },
+                  `${episodeKindLabel(episode.kind, m)} · ${episode.ts.length > 0 ? formatLocalTimestamp(episode.ts) : episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
                 ),
                 h("div", { className: "wb-ep-sum" }, episode.summary),
                 h(
@@ -1546,6 +1592,7 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
 function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, view: WorkbenchBotView): unknown {
   const { h } = env;
   const header = props.header;
+  const rawSessionModel = header?.effectiveModel ?? view.bot.mainModel ?? null;
   const checks = props.cognition?.pendingChecks ?? [];
   const usageDenominator = header?.windowTokens ?? header?.usableTokens ?? header?.contextTokens;
   const usageText =
@@ -1626,11 +1673,16 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
         h("span", { className: "wb-k" }, m.modelLabel),
         h(
           "span",
-          { className: "wb-v", "data-session-model": "" },
+          {
+            className: "wb-v",
+            "data-session-model": "",
+            ...(rawSessionModel != null && rawSessionModel.length > 0 ? { title: rawSessionModel } : {}),
+          },
           // Effective model (PR #15): configured mainModel, else the
           // bound session's composer selection carried by the header —
-          // the board fallback keeps older headers working.
-          header?.effectiveModel ?? view.bot.mainModel ?? m.none,
+          // the board fallback keeps older headers working. PR #16:
+          // provider-UUID prefix stripped for display, full raw in title.
+          formatModelDisplay(rawSessionModel) ?? m.none,
         ),
       ),
     ),
@@ -1684,7 +1736,7 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
               isProposal ? m.proposedConvention : m.conflictSuspect,
             ),
             check.conventionExcerpt,
-            h("div", { className: "wb-src mono" }, check.suspicion),
+            h("div", { className: "wb-check-reason" }, check.suspicion),
             h(
               "div",
               { className: "wb-src mono", "data-pending-evidence": check.id },

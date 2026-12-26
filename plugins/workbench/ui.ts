@@ -27,9 +27,10 @@ import type {
   WorkbenchSnapshot,
   WorkbenchWorkspaceGroup,
 } from "./contract.ts";
-import { messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
+import { episodeKindLabel, formatReflectionReason, messages, resolveWorkbenchLocale, rolloverReasonLabel, type MessageLocale } from "./messages.ts";
 
 export type { MessageLocale } from "./messages.ts";
+export { episodeKindLabel, formatReflectionReason };
 export { resolveWorkbenchLocale } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import type { ElementFactory } from "./web-host.ts";
@@ -382,6 +383,18 @@ export function groupWorkbenchSnapshot(snapshot: WorkbenchSnapshot): WorkbenchWo
       agentSessions: [...(group.agentSessions ?? [])],
     }))
     .sort((a, b) => a.workspace.name.localeCompare(b.workspace.name));
+}
+
+/**
+ * Display name for a provider-qualified model string: a provider-UUID
+ * prefix (`<uuid>/<provider>/<model>`) is stripped to the tail
+ * (`workbuddy/hy4.1-flash`), other strings pass through unchanged,
+ * and empty/nullish input yields `null` (callers fall back to `(none)`).
+ */
+export function formatModelDisplay(raw: string | null | undefined): string | null {
+  if (raw == null || raw.length === 0) return null;
+  const match = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(.+)$/i.exec(raw);
+  return match !== null ? (match[1] ?? raw) : raw;
 }
 
 /** Compact token count for occupancy labels: `999`, `28K`, `1.2M`. */
