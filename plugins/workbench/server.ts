@@ -1238,16 +1238,30 @@ export class WorkbenchServer implements WorkbenchBridge {
    * or the model declares no window — callers then fall back down
    * their chain, ending at the steward default ONLY in that case.
    */
-  private async hostModelContextWindow(bot: BotRecord): Promise<number | undefined> {
+  /**
+   * The bound session's `sessionModelInfo` read once, safely (PR #15):
+   * `undefined` when the host cannot tell, has no bound session, or the
+   * read throws — callers fall back down their own chains and never
+   * fabricate a model/window from an unreadable host.
+   */
+  private async sessionModelInfoFor(
+    bot: BotRecord,
+  ): Promise<
+    { choice: SessionModelChoice | null; contextWindow?: number | null | undefined } | undefined
+  > {
     const host = this.resolveSessionHost();
     if (!host?.sessionModelInfo || bot.sessionId === null) return undefined;
     try {
-      const info = await host.sessionModelInfo(bot.sessionId);
-      const window = info?.contextWindow;
-      return window != null && Number.isFinite(window) && window > 0 ? Math.floor(window) : undefined;
+      return await host.sessionModelInfo(bot.sessionId);
     } catch {
       return undefined;
     }
+  }
+
+  private async hostModelContextWindow(bot: BotRecord): Promise<number | undefined> {
+    const info = await this.sessionModelInfoFor(bot);
+    const window = info?.contextWindow;
+    return window != null && Number.isFinite(window) && window > 0 ? Math.floor(window) : undefined;
   }
 
   /** Model window from the configured source, when it can name one (PR-13). */
@@ -2368,8 +2382,25 @@ export class WorkbenchServer implements WorkbenchBridge {
       report?.contextTokens ??
       session.last_context_tokens ??
       (session.base_tokens > 0 ? session.base_tokens : null);
+    // One host read serves both the real model window (PR #14 §4.2)
+    // and the effective session model (PR #15): the Session panel's
+    // Model row shows the configured `mainModel` when set, else the
+    // bound session's composer-selected model — never `(none)` while
+    // the session has a usable selection, mirroring the Memory tab's
+    // effective reflection model.
+    const modelInfo = await this.sessionModelInfoFor(bot);
+    const hostWindow = modelInfo?.contextWindow;
+    const sessionChoice = normalizeSessionModelChoice(modelInfo?.choice);
+    const effectiveModel: string | null =
+      typeof bot.mainModel === "string" && bot.mainModel.trim().length > 0
+        ? bot.mainModel
+        : sessionChoice !== null
+          ? `${sessionChoice.provider}/${sessionChoice.model}`
+          : null;
     const windowTokens: number | null =
-      (await this.hostModelContextWindow(bot)) ??
+      (hostWindow != null && Number.isFinite(hostWindow) && hostWindow > 0
+        ? Math.floor(hostWindow)
+        : undefined) ??
       report?.windowTokens ??
       session.last_context_window_tokens ??
       (await this.resolveContextWindowTokens(bot)) ??
@@ -2404,6 +2435,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       // Structured reason CODE (QA Round 3 P2): the UI localizes it
       // through the catalog; raw decision prose never reaches either locale.
       lastRolloverReason: rolloverReasonCode(lastClosed?.reason),
+      effectiveModel,
     };
   }
 

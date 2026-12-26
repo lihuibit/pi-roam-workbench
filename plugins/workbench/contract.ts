@@ -833,6 +833,15 @@ export interface BotHeaderView {
   pendingCompaction?: boolean | undefined;
   /** Reason recorded on the most recently closed part, when any (PR-13). */
   lastRolloverReason?: string | null | undefined;
+  /**
+   * Effective session model as `provider/model` (PR #15): the Bot's
+   * configured `mainModel` when set, else the bound session's
+   * currently selected model (the composer picker choice via
+   * `sessionModelInfo`); `null` only when neither source names one.
+   * Optional so older headers/fixtures without it stay valid — the
+   * Session panel falls back to `bot.mainModel`.
+   */
+  effectiveModel?: string | null | undefined;
 }
 
 /** The conventions editor's data for one Bot (user-authored verbatim text). */
