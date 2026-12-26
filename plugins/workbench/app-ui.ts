@@ -1465,7 +1465,7 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
                     className: "wb-ep-meta mono",
                     ...(episode.ts.length > 0 ? { title: episode.ts } : {}),
                   },
-                  `${episodeKindLabel(episode.kind, m)} · ${episode.ts.length > 0 ? formatLocalTimestamp(episode.ts) : episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
+                  `${episodeKindLabel(episode.kind, m)} · ${episode.ts.length > 0 ? formatLocalTimestamp(episode.ts) : episode.ts} · ${m.eventsLabel} ${episode.startEventId}-${episode.endEventId}`,
                 ),
                 h("div", { className: "wb-ep-sum" }, episode.summary),
                 h(
