@@ -30,7 +30,7 @@ import {
 import { workbenchBridgeImplementation, workbenchUiImplementation } from "../server.ts";
 
 async function setupBot(tmp: TempWorkbench, botId = "planner"): Promise<{ sessionId: string }> {
-  tmp.server.store.registerBot({ botId, name: botId, workspaceId: "ws-a" });
+  tmp.server.store.registerBot({ botId, name: botId, workspaceId: "ws-a", mainModel: "main-model" });
   const bot = await tmp.server.ensureBotSession(botId);
   assert.ok(bot.sessionId);
   return { sessionId: bot.sessionId };

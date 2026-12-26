@@ -96,7 +96,8 @@ describe("PR #14 §4.1 sender-tag stripping", () => {
     assert.match(title, /请把你的简介更新为新简介/);
     const summary = deterministicSegmentSummary(events);
     assert.ok(!summary.includes("<sender"), `summary leaked the tag: ${summary}`);
-    assert.match(summary, /User first: 请把你的简介更新为新简介/);
+    // PR #18 §4: Chinese conversations get the localized fallback labels.
+    assert.match(summary, /用户首条：请把你的简介更新为新简介/);
     // The stored event itself is never rewritten by display helpers.
     assert.ok(events[0]?.content.startsWith("<sender"));
   });

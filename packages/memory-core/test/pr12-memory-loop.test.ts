@@ -310,7 +310,9 @@ describe("PR-12 reflection proposals, conflicts, approval path", () => {
       assert.equal(p1?.scope, "bot", "proposal provenance stays bot-scoped (QA3)");
       assert.deepEqual(p1?.evidenceEventIds, [bookmark.id], "dangling evidence is dropped");
       assert.equal(p2?.suggestedLayer, "bot", "an invalid suggested layer defaults to bot");
-      assert.match(p2?.suspicion ?? "", /awaiting user confirmation|Hard-rule/);
+      // PR #18 §4: this delta is Chinese, so the default proposal
+      // suspicion is the localized wording.
+      assert.equal(p2?.suspicion, "硬规矩书签，建议写入约定，等待用户确认。");
       assert.equal(conflict?.type, "conflict");
       assert.equal(conflict?.suggestedLayer, null);
 

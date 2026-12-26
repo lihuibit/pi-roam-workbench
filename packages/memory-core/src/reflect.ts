@@ -21,6 +21,11 @@ import {
   type PendingCheckStatus,
 } from "./files.ts";
 import { buildConventionsBlock } from "./render.ts";
+import {
+  detectConversationLanguage,
+  hasConversationLanguageSignal,
+  type ConversationLanguage,
+} from "./segment.ts";
 
 /**
  * Idle reflection engine (Memory RFC section 6).
@@ -603,9 +608,19 @@ export class ReflectionEngine {
       );
     }
 
+    // PR #18 §4: deterministic proposal suspicion follows the
+    // conversation language (delta user/bookmark texts, cognition as
+    // fallback); model-supplied suspicion is never post-translated.
+    const deltaTexts = deltaEvents
+      .filter((event) => event.actor === "user" || event.kind === "bookmark")
+      .map((event) => event.content);
+    const language: ConversationLanguage = hasConversationLanguageSignal(deltaTexts)
+      ? detectConversationLanguage(deltaTexts)
+      : detectConversationLanguage([currentCognition]);
     const pending = this.preparePendingChecks(
       typeof raw === "string" ? [] : (raw.pendingChecks ?? []),
       nowIso(),
+      language,
     );
     const episodeSpecs = this.prepareEpisodeSpecs(
       typeof raw === "string" ? [] : (raw.episodes ?? []),
@@ -661,7 +676,11 @@ export class ReflectionEngine {
     };
   }
 
-  private preparePendingChecks(inputs: ReflectionPendingCheckInput[], stamp: string): PendingCheck[] {
+  private preparePendingChecks(
+    inputs: ReflectionPendingCheckInput[],
+    stamp: string,
+    language: ConversationLanguage = "en",
+  ): PendingCheck[] {
     const existing = this.files.readPendingChecks();
     const usedIds = new Set(existing.map((check) => check.id));
     const prepared: PendingCheck[] = [];
@@ -677,7 +696,11 @@ export class ReflectionEngine {
         : (item.conventionExcerpt ?? "").trim());
       const suspicion =
         (item.suspicion ?? "").trim() ||
-        (isProposal ? "Hard-rule bookmark proposed as a convention; awaiting user confirmation." : "");
+        (isProposal
+          ? language === "zh"
+            ? "硬规矩书签，建议写入约定，等待用户确认。"
+            : "Hard-rule bookmark proposed as a convention; awaiting user confirmation."
+          : "");
       if (excerpt.length === 0 || suspicion.length === 0) continue;
       const suggestedLayer: ConventionLayer | null = isProposal
         ? item.suggestedLayer === "global" ||

@@ -29,7 +29,9 @@ async function setupBot(
     botId,
     name: botId,
     workspaceId: "ws-a",
-    ...(opts.mainModel !== undefined ? { mainModel: opts.mainModel } : {}),
+    // PR #18 §5: delegation requires a resolvable model; default to a
+    // main model unless a test explicitly opts out with null.
+    ...(opts.mainModel !== undefined ? { mainModel: opts.mainModel } : { mainModel: "main-model" }),
   });
   const bot = await tmp.server.ensureBotSession(botId);
   assert.ok(bot.sessionId);

@@ -86,13 +86,80 @@ function excerpt(text: string, max: number): string {
   return flat.length <= max ? flat : `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+export type ConversationLanguage = "zh" | "en";
+
+function isCjkChar(char: string): boolean {
+  const code = char.codePointAt(0) ?? 0;
+  return (
+    (code >= 0x3400 && code <= 0x9dbf) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0x3040 && code <= 0x30ff)
+  );
+}
+
+function isLatinLetter(char: string): boolean {
+  return (char >= "A" && char <= "Z") || (char >= "a" && char <= "z");
+}
+
+/** Whether texts carry any CJK or Latin letter signal at all. */
+export function hasConversationLanguageSignal(texts: readonly string[]): boolean {
+  for (const text of texts) {
+    for (const char of text) {
+      if (isCjkChar(char) || isLatinLetter(char)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure conversation-language detection (PR #18 §4): count CJK chars
+ * vs Latin letters/words across `texts`; Chinese when CJK chars are
+ * at least 20% of all letters or outnumber Latin words. No signal at
+ * all falls back to `"zh"` (callers may pass current cognition as the
+ * fallback text first when the delta itself is undecidable).
+ */
+export function detectConversationLanguage(texts: readonly string[]): ConversationLanguage {
+  let cjk = 0;
+  let latinLetters = 0;
+  let latinWords = 0;
+  for (const text of texts) {
+    for (const char of text) {
+      if (isCjkChar(char)) cjk += 1;
+      else if (isLatinLetter(char)) latinLetters += 1;
+    }
+    latinWords += text.match(/[A-Za-z]+/g)?.length ?? 0;
+  }
+  const total = cjk + latinLetters;
+  if (total === 0) return "zh";
+  if (cjk > 0 && (cjk / total >= 0.2 || cjk > latinWords)) return "zh";
+  return "en";
+}
+
+/** Detected language for one segment's events (user/bookmark texts first). */
+function detectSegmentLanguage(
+  events: readonly EventRecord[],
+  language?: ConversationLanguage | undefined,
+): ConversationLanguage {
+  if (language !== undefined) return language;
+  const primary = events
+    .filter((event) => event.actor === "user" || event.kind === "bookmark")
+    .map((event) => event.content);
+  if (hasConversationLanguageSignal(primary)) return detectConversationLanguage(primary);
+  return detectConversationLanguage(events.map((event) => event.content));
+}
+
 /** Deterministic fallback title from the segment's first user words. */
-export function deterministicSegmentTitle(events: readonly EventRecord[]): string {
+export function deterministicSegmentTitle(
+  events: readonly EventRecord[],
+  language?: ConversationLanguage | undefined,
+): string {
+  const lang = detectSegmentLanguage(events, language);
+  const emptyTitle = lang === "zh" ? "对话片段" : "Chat segment";
   const firstUser = events.find((event) => event.actor === "user");
   const source = firstUser ?? events[0];
-  if (!source) return "Chat segment";
+  if (!source) return emptyTitle;
   const text = excerpt(source.content, 48);
-  return text.length > 0 ? text : "Chat segment";
+  return text.length > 0 ? text : emptyTitle;
 }
 
 /**
@@ -100,8 +167,12 @@ export function deterministicSegmentTitle(events: readonly EventRecord[]): strin
  * user words, last Bot words, tools, bookmarks) without any model.
  * Secrets are redacted by `createEpisode` on write regardless.
  */
-export function deterministicSegmentSummary(events: readonly EventRecord[]): string {
-  if (events.length === 0) return "Empty chat segment.";
+export function deterministicSegmentSummary(
+  events: readonly EventRecord[],
+  language?: ConversationLanguage | undefined,
+): string {
+  const lang = detectSegmentLanguage(events, language);
+  if (events.length === 0) return lang === "zh" ? "空对话片段。" : "Empty chat segment.";
   const first = events[0]!;
   const last = events[events.length - 1]!;
   const counts = { user: 0, bot: 0, agent: 0, system: 0 };
@@ -122,15 +193,19 @@ export function deterministicSegmentSummary(events: readonly EventRecord[]): str
     if (event.kind === "bookmark") bookmarks.push(excerpt(event.content, 120));
   }
   const kindText = [...kindCounts.entries()].map(([kind, n]) => `${n} ${kind}`).join(", ");
+  const zh = lang === "zh";
   const lines = [
-    `Chat segment (events ${first.id}-${last.id}, ${events.length} events: ${kindText}).`,
+    zh
+      ? `对话片段（events ${first.id}-${last.id}, ${events.length} events: ${kindText}）。`
+      : `Chat segment (events ${first.id}-${last.id}, ${events.length} events: ${kindText}).`,
   ];
+  const sep = zh ? "：" : ": ";
   const firstUser = events.find((event) => event.actor === "user");
-  if (firstUser) lines.push(`User first: ${excerpt(firstUser.content, 200)}`);
+  if (firstUser) lines.push(`${zh ? "用户首条" : "User first"}${sep}${excerpt(firstUser.content, 200)}`);
   const lastBot = [...events].reverse().find((event) => event.actor === "bot" && event.kind === "message");
-  if (lastBot) lines.push(`Bot last: ${excerpt(lastBot.content, 200)}`);
-  if (tools.size > 0) lines.push(`Tools: ${[...tools].sort().join(", ")}`);
-  if (bookmarks.length > 0) lines.push(`Bookmarks: ${bookmarks.join(" | ")}`);
+  if (lastBot) lines.push(`${zh ? "Bot 末条" : "Bot last"}${sep}${excerpt(lastBot.content, 200)}`);
+  if (tools.size > 0) lines.push(`${zh ? "工具" : "Tools"}${sep}${[...tools].sort().join(", ")}`);
+  if (bookmarks.length > 0) lines.push(`${zh ? "书签" : "Bookmarks"}${sep}${bookmarks.join(" | ")}`);
   return lines.join("\n");
 }
 

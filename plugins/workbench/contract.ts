@@ -389,6 +389,8 @@ export interface DelegationView {
   workspaceId: string;
   execSession: string | null;
   role: DelegationRole;
+  /** PR #18 §5: resolved model label (optional; never required by the tool schema). */
+  model?: string | null | undefined;
   status: DelegationStatus;
   briefEvent: number;
   resultEvent: number | null;

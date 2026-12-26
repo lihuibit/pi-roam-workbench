@@ -6,7 +6,9 @@ import {
   createEpisode,
   findEventByDedupeKey,
   getEvent,
+  listBookmarksSinceLastRollover,
   listEpisodes,
+  listRecentUserMessages,
   mapEvent,
   type AppendEventInput,
   type CreateEpisodeInput,
@@ -194,10 +196,13 @@ export {
   episodeEvents,
   deterministicSegmentTitle,
   deterministicSegmentSummary,
+  detectConversationLanguage,
+  hasConversationLanguageSignal,
   DEFAULT_CHAT_SEGMENT_IDLE_MS,
   CHAT_SEGMENT_SOURCE,
   CHAT_SEGMENT_EVENT_KINDS,
 } from "./segment.ts";
+export type { ConversationLanguage } from "./segment.ts";
 export type {
   ChatSegmentModelCaller,
   ChatSegmentModelInput,
@@ -207,7 +212,13 @@ export type {
   SegmentChatResult,
   SegmentUnsegmentedOptions,
 } from "./segment.ts";
-export { findEventByDedupeKey, appendDedupeKey } from "./events.ts";
+export {
+  findEventByDedupeKey,
+  appendDedupeKey,
+  listRecentUserMessages,
+  listBookmarksSinceLastRollover,
+} from "./events.ts";
+export { extractCognitionBullets } from "./files.ts";
 export type {
   AdvanceReflectionWatermarkInput,
   ReflectionEngineOptions,
@@ -489,6 +500,16 @@ export class Memory {
       });
     }
     return verdict;
+  }
+
+  /** This Bot's newest user messages, newest first, skipping empty content (PR #18 §1). */
+  listRecentUserMessages(limit = 5): EventRecord[] {
+    return listRecentUserMessages(this.db, this.botId, limit);
+  }
+
+  /** This Bot's bookmarks since the latest rollover, newest 5 chronological (PR #18 §1). */
+  listBookmarksSinceLastRollover(limit = 5): EventRecord[] {
+    return listBookmarksSinceLastRollover(this.db, this.botId, limit);
   }
 
   /** This Bot's most recent private events, oldest first (handoff enrichment). */

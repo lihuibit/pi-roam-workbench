@@ -444,6 +444,9 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
   const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
   const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
   const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
+  // PR #18 §3: locally-clicked manual reflection for this header's Bot.
+  const [reflectionPendingBotId, setReflectionPendingBotId] = useStateHook<string | null>(null);
+  const [reflectionPendingRefA] = useStateHook<{ botId: string | null }>({ botId: null });
   const [conventionsOpen, setConventionsOpen] = useStateHook(true);
   const [cognitionOpen, setCognitionOpen] = useStateHook(true);
   const [error, setError] = useStateHook<string | null>(null);
@@ -635,10 +638,27 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
         })();
       }
     },
-    onRequestReflection: (reflectBotId) =>
-      runAction(async () => {
-        await callUi(plain, "requestReflection", { botId: reflectBotId });
-      }),
+    onRequestReflection: (reflectBotId) => {
+      // PR #18 §3: synchronously show 运行中 before any await; clear
+      // this Bot's flag when the request settles, then refresh.
+      reflectionPendingRefA.botId = reflectBotId;
+      setReflectionPendingBotId(reflectBotId);
+      void (async () => {
+        try {
+          await callUi(plain, "requestReflection", { botId: reflectBotId });
+          setError(null);
+        } catch (caught) {
+          setError(errorText(caught));
+        } finally {
+          if (reflectionPendingRefA.botId === reflectBotId) {
+            reflectionPendingRefA.botId = null;
+            setReflectionPendingBotId(null);
+          }
+          setRefreshTick(refreshTick + 1);
+          notifyWorkbenchRefresh();
+        }
+      })();
+    },
     onCommandRollover: rollover,
     onToggleConventionsPanel: () => setConventionsOpen(!conventionsOpen),
     onToggleCognitionPanel: () => setCognitionOpen(!cognitionOpen),
@@ -681,6 +701,7 @@ export function BotSessionHeaderWrapper(props: BotSessionHeaderWrapperProps, dep
           pendingDrafts,
           expandedEpisodeIds,
           episodeEventsById,
+          reflectionPending: reflectionPendingBotId === cognition.botId,
         },
         env,
       ),
@@ -1278,6 +1299,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     cognitionDraft: string | null;
     cognitionCurrent: string;
   }>({ editingCognition: false, cognitionDraft: null, cognitionCurrent: "" });
+  // PR #18 §3: locally-clicked manual reflection (synchronous 运行中
+  // until the request settles), per Bot; the ref mirrors it for
+  // identity-checked clearing in async completions.
+  const [reflectionPendingBotId, setReflectionPendingBotId] = useStateHook<string | null>(null);
+  const [reflectionPendingRef] = useStateHook<{ botId: string | null }>({ botId: null });
   const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
   const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
   const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
@@ -1410,9 +1436,32 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
               if (liveRefreshGuard.editingCognition && liveRefreshGuard.cognitionDraft === null) {
                 setCognitionDraft(liveRefreshGuard.cognitionCurrent);
               }
+              // PR #18 §3: while a locally-clicked reflection for this
+              // Bot is pending, a stale non-running polled status must
+              // never replace the displayed 运行中.
+              if (
+                reflectionPendingRef.botId === memoryBotId &&
+                nextCognition?.reflectionStatus !== undefined &&
+                nextCognition.reflectionStatus.status !== "running"
+              ) {
+                setCognition({
+                  ...nextCognition,
+                  reflectionStatus: {
+                    ...nextCognition.reflectionStatus,
+                    status: "running",
+                    reason: "Reflection in progress",
+                  },
+                });
+                return;
+              }
               setCognition(nextCognition);
             },
           ),
+          // PR #18 §5.3: refresh the 任务 tab executions too — never
+          // touching selection or edit drafts (snapshot state only).
+          callUi<WorkbenchSnapshot>(plain, "workbenchSnapshot", {}).then((nextSnapshot) => {
+            if (live) setSnapshot(nextSnapshot);
+          }),
         ];
         if (memorySessionId !== null) {
           jobs.push(
@@ -1686,10 +1735,25 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   };
 
   const requestReflectionNow = (botId: string): void => {
-    void runGuarded(async () => {
-      await callUi(plain, "requestReflection", { botId });
-      refresh();
-    });
+    // PR #18 §3: synchronously show 运行中 for this Bot (disabled
+    // button) before any await; clear only this Bot's flag when the
+    // request settles, then refresh the polled data.
+    reflectionPendingRef.botId = botId;
+    setReflectionPendingBotId(botId);
+    void (async () => {
+      try {
+        await callUi(plain, "requestReflection", { botId });
+        setError(null);
+      } catch (caught) {
+        setError(errorText(caught));
+      } finally {
+        if (reflectionPendingRef.botId === botId) {
+          reflectionPendingRef.botId = null;
+          setReflectionPendingBotId(null);
+        }
+        refresh();
+      }
+    })();
   };
 
   const requestRollover = (sessionId: string): void => {
@@ -1956,6 +2020,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       pendingChecksDone,
       cognitionDraft,
       editingCognition,
+      reflectionPendingBotId,
       pendingDrafts,
       expandedEpisodeIds,
       episodeEventsById,

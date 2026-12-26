@@ -295,3 +295,7 @@
 .wb-app .wb-bot-toggle{white-space:nowrap;flex-shrink:0}
 /* Inline archive confirmation row in the Session Info actions. */
 .wb-app .wb-archive-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--wb-red-soft);border-radius:9px;background:var(--wb-red-soft);color:var(--wb-ink2);font-size:12.5px}
+/* PR #18 §2: compact convention-proposal editor in the Session tab. */
+.wb-app .wb-md-edit.wb-check-text{min-height:48px;max-height:120px;height:auto;resize:vertical;padding:6px 8px;font-size:12px;line-height:1.5;overflow:auto}
+.wb-app .wb-check .wb-check-layers{margin:4px 0 2px}
+.wb-app .wb-check .wb-check-actions{margin-top:4px}

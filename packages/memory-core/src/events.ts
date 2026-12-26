@@ -295,6 +295,66 @@ export function listEpisodes(db: DatabaseSync, input: ListEpisodesInput = {}): E
   return rows.map(mapEpisode);
 }
 
+/**
+ * This Bot's newest user messages (`actor = 'user' AND kind = 'message'`),
+ * newest first, skipping empty content (PR #18 §1). A dedicated query —
+ * never a filter over a mixed recent-events window, which trailing
+ * `tool_call`/`tool_result` rows would drown out.
+ */
+export function listRecentUserMessages(
+  db: DatabaseSync,
+  botId: string,
+  limit = 5,
+): EventRecord[] {
+  const bounded = Math.max(1, Math.min(100, Math.floor(limit) || 5));
+  const rows = db
+    .prepare(
+      `SELECT * FROM events
+       WHERE scope = 'bot' AND bot_id = ? AND actor = 'user' AND kind = 'message'
+         AND TRIM(content) <> ''
+       ORDER BY id DESC LIMIT ?`,
+    )
+    .all(botId, bounded * 3 + 10) as Array<Record<string, unknown>>;
+  return rows
+    .map((row) => mapEvent(row))
+    .filter((event) => stripSenderTags(event.content).trim().length > 0)
+    .slice(0, bounded);
+}
+
+/**
+ * This Bot's `bookmark` events in the part being closed — those after
+ * the latest `rollover` event (all bookmarks when never rolled over) —
+ * newest `limit` in chronological order (PR #18 §1).
+ */
+export function listBookmarksSinceLastRollover(
+  db: DatabaseSync,
+  botId: string,
+  limit = 5,
+): EventRecord[] {
+  const bounded = Math.max(1, Math.min(100, Math.floor(limit) || 5));
+  const rolloverRow = db
+    .prepare(
+      `SELECT MAX(id) AS max_id FROM events
+       WHERE scope = 'bot' AND bot_id = ? AND kind = 'rollover'`,
+    )
+    .get(botId) as Record<string, unknown> | undefined;
+  const rawMax = rolloverRow?.max_id;
+  const sinceId =
+    typeof rawMax === "bigint"
+      ? Number(rawMax)
+      : typeof rawMax === "number" && Number.isFinite(rawMax)
+        ? rawMax
+        : 0;
+  const rows = db
+    .prepare(
+      `SELECT * FROM events
+       WHERE scope = 'bot' AND bot_id = ? AND kind = 'bookmark' AND id > ?
+       ORDER BY id DESC LIMIT ?`,
+    )
+    .all(botId, sinceId, bounded) as Array<Record<string, unknown>>;
+  return rows.map((row) => mapEvent(row)).reverse();
+}
+
 export function clampLimit(value: number | undefined, fallback: number, max: number): number {
   if (value == null || !Number.isFinite(value)) return fallback;
   return Math.max(1, Math.min(max, Math.floor(value)));

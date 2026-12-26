@@ -1153,6 +1153,8 @@ export interface CognitionPanelProps {
   readonly expandedEpisodeIds?: readonly number[] | undefined;
   /** PR-12: raw events fetched per expanded episode id. */
   readonly episodeEventsById?: Readonly<Record<number, readonly EventRecord[]>> | undefined;
+  /** PR #18 §3: manual reflection just clicked for this Bot (shows 运行中 regardless of polled status). */
+  readonly reflectionPending?: boolean | undefined;
 }
 
 /**
@@ -1238,15 +1240,22 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
     "div",
     { "data-reflection-status": "", style: { marginTop: 8 } },
     h("h4", { style: { margin: "8px 0 2px", fontSize: 12 } }, m.reflectionStatusTitle),
-    rs === undefined
+    rs === undefined && props.reflectionPending !== true
       ? h("p", { style: smallLabelStyle }, m.none)
-      : h(
+      : rs === undefined
+        ? h(
+            "div",
+            { "data-reflection-state": "", style: { fontSize: 12 } },
+            m.statusRunning,
+          )
+        : h(
           "div",
           null,
           h(
             "div",
             { "data-reflection-state": "", style: { fontSize: 12 } },
             (() => {
+              if (props.reflectionPending === true) return m.statusRunning;
               const reasonText = formatReflectionReason(rs.status, rs.reason, m);
               return `${reflectionStatusLabel(rs.status, m)}${reasonText !== null ? ` — ${reasonText}` : ""}`;
             })(),
@@ -1273,6 +1282,8 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
         type: "button",
         style: { ...secondaryButtonStyle, marginTop: 4 },
         "data-reflect-now": "",
+        disabled: props.reflectionPending === true,
+        "aria-busy": props.reflectionPending === true,
         onClick: () => void env.onRequestReflection?.(panel.botId),
       },
       m.reflectNow,
@@ -1333,7 +1344,17 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
         ),
         h("textarea", {
           "data-pending-text": check.id,
-          style: { ...cognitionViewStyle, width: "100%", boxSizing: "border-box" as const },
+          rows: 2,
+          style: {
+            ...cognitionViewStyle,
+            width: "100%",
+            boxSizing: "border-box" as const,
+            minHeight: 48,
+            maxHeight: 120,
+            height: "auto",
+            resize: "vertical" as const,
+            overflow: "auto" as const,
+          },
           value: textValue,
           onChange: (event: { target?: { value?: unknown } } | undefined) =>
             env.onPendingDraft?.(panel.botId, check.id, {

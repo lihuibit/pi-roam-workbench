@@ -770,7 +770,12 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
       let hostB: Awaited<ReturnType<typeof chord.createHost>> | undefined;
       try {
-        tmp.server.store.registerBot({ botId: "planner", name: "planner", workspaceId: "ws-a" });
+        tmp.server.store.registerBot({
+          botId: "planner",
+          name: "planner",
+          workspaceId: "ws-a",
+          mainModel: "acme/dev-1",
+        });
         const bot = await tmp.server.ensureBotSession("planner");
         assert.ok(bot.sessionId);
         const sessionId = bot.sessionId;
