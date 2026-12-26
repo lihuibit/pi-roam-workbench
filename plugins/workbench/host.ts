@@ -92,10 +92,28 @@ export function defineFacet(setup: Facet["setup"]): Facet {
  * plugin's structural spelling (`model` is the resolved model name,
  * or null for the session defaults).
  */
+/**
+ * A real Pi Roam model selection (PR #14 §1): the host's
+ * `ModelChoice` object exactly as the sessions contract spells it
+ * (`{ provider, model, thinking }`, Pi Roam 1.11.0
+ * `ModelChoiceOrNull`). Passed through to `makeWorkspace` verbatim —
+ * never coerced to a display-name string, which the host adapter's
+ * `provider/model` parse would drop.
+ */
+export interface SessionModelChoice {
+  readonly provider: string;
+  readonly model: string;
+  readonly thinking?: string | undefined;
+}
+
 export interface MakeWorkspaceInput {
   name: string;
-  /** The resolved model name, or null for the session defaults. */
-  model: string | null;
+  /**
+   * The resolved model: a `provider/model` name, a host model-choice
+   * object (the bound session's currently selected model), or null
+   * for the session defaults.
+   */
+  model: string | SessionModelChoice | null;
   /** The target workspace's directory (the session's folder location). */
   location: string;
   /** A Bot/execution session is never shared with rows from above. */
@@ -195,8 +213,13 @@ export type SessionControlRunState = "idle" | "busy" | "failed" | "stopped";
 export interface SessionControlAnswerResult {
   state: "idle" | "working";
   answers: SessionControlAnswerRecord[];
-  /** Adapter enrichment: summary run kind (`busy` == `working`); absent when the host only reports `state`. */
-  run?: SessionControlRunState | string | undefined;
+  /**
+   * Adapter enrichment: summary run kind (`busy` == `working`), or the
+   * real `RunState` object (`{ kind: "failed", reason, detail? }`)
+   * when the host passes the sessions contract through; absent when
+   * the host only reports `state`.
+   */
+  run?: SessionControlRunState | string | { kind?: string | undefined; reason?: string | undefined } | undefined;
   /** Failure/stop reason code when the host reports one (never detail quoting a transcript). */
   reason?: string | undefined;
 }
@@ -273,6 +296,27 @@ export interface SessionHost {
     isComplete?: (() => Promise<boolean> | boolean) | undefined,
     options?: { timeoutMs?: number | undefined; pollMs?: number | undefined } | undefined,
   ): Promise<void> | void;
+  /**
+   * The model CURRENTLY selected for a session (PR #14 §1/§4.2): the
+   * host's own selection for the session's main conversation (the
+   * chat-input picker choice, via `ConversationChoice`), returned as
+   * the raw choice object — never a display string — plus the
+   * selected model's real `contextWindow` when the host's catalog can
+   * name one. `undefined` means the host cannot tell; `choice: null`
+   * means it can tell and none is selected.
+   */
+  sessionModelInfo?(
+    sessionId: string,
+  ): Promise<{ choice: SessionModelChoice | null; contextWindow?: number | null | undefined } | undefined>;
+  /**
+   * Archive (retire) a session the host made for this plugin — the
+   * one-shot reflection/segment sessions (PR #14 §1.4): the parent
+   * workspace's `archiveWorkspace({ workspace, archived: true })` in
+   * real Pi Roam. Optional so minimal hosts still work; the server
+   * always calls it (when present) for every one-shot session it made,
+   * on success, failure, and timeout alike.
+   */
+  archiveSession?(sessionId: string): Promise<void> | void;
   /**
    * Liveness probe for hosts bound to one Served instance's `PartSelf`:
    * `false` once that instance's handles are released (chord marks them
@@ -360,6 +404,20 @@ export type Message = SystemMessage | UserMessage | AssistantMessage | ToolResul
 export interface HookApi {
   readonly conversationId: ConversationId;
   now(): number;
+  /**
+   * PR #14 §4.2 (real pi-durable `HookApi.models`): the harness's
+   * pi-ai model catalog, read at each access. Structural subset —
+   * `getModel(provider, modelId)` answers the catalog model (with its
+   * real `contextWindow`) when offered. Optional: legacy/fake hooks
+   * may not carry it.
+   */
+  readonly models?: { getModel?(provider: string, modelId: string): { contextWindow?: unknown } | undefined } | undefined;
+  /**
+   * PR #14 §4.2 (real pi-durable `HookApi.agent`): the conversation's
+   * resolved agent — its `model` is a `ModelRef`
+   * (`{ provider, modelId }`). Optional on legacy/fake hooks.
+   */
+  agent?(context: Context): Promise<{ readonly model?: { readonly provider?: unknown; readonly modelId?: unknown } | undefined } | undefined>;
 }
 
 /** What an `onRunEnd` hook may use (pi-durable `RunEndApi`, structural subset). */
@@ -502,6 +560,16 @@ export interface ToolRegistration {
     readonly required?: readonly string[] | undefined;
     readonly additionalProperties?: boolean | undefined;
   };
+  /**
+   * JSON-schema of this tool's `structuredOutput` (PR #14 §2; real
+   * pi-durable `ToolRegistration.structuredOutputSchema`). REQUIRED
+   * whenever `execute` returns `structuredOutput` on success: Pi Roam
+   * treats a structured value with no declared schema as invalid
+   * structured output and flags the call `isError`. On error results
+   * (`isError: true`) `structuredOutput` stays omitted, which the
+   * schema contract explicitly allows.
+   */
+  readonly structuredOutputSchema?: object | undefined;
   execute(
     args: Record<string, unknown>,
     api: ToolExecutionApi,

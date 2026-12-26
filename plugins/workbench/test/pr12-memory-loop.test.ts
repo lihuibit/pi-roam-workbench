@@ -426,7 +426,7 @@ describe("PR-12 manual memory loop + approval path", () => {
 });
 
 describe("PR-12 skipped reflection + idle gating", () => {
-  it("records skipped with no host/model: cursor untouched, cognition unchanged, segment kept", async () => {
+  it("records failed/no_model with no host/model (PR #14 §1.2 pre-flight): cursor untouched, cognition unchanged, segment kept", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-nohost-"));
     const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-nohost-proj-"));
     const server = new WorkbenchServer({ dataDir });
@@ -460,9 +460,12 @@ describe("PR-12 skipped reflection + idle gating", () => {
         ],
       });
       const status = await server.requestReflection("planner");
-      assert.equal(status.status, "skipped");
-      assert.match(status.reason, /No reflection model/);
-      assert.equal(status.lastEventId, 0, "cursor never advances on skip");
+      // PR #14 §1.2: with no usable model from any source the pass
+      // records `failed` with the explicit `no_model` reason (never
+      // creating a session), instead of the old `skipped`.
+      assert.equal(status.status, "failed");
+      assert.match(status.reason, /no_model/);
+      assert.equal(status.lastEventId, 0, "cursor never advances on no_model");
       const panel = await server.cognitionPanel("planner");
       assert.match(panel.current, /原始/, "cognition unchanged on skip");
       assert.ok(

@@ -102,10 +102,17 @@ describe("conventions panel: UI writes, model side cannot", () => {
       await callTool(worker, "update_bot_profile", { name: "Planner Renamed", profile: "负责方案与派活" }, sessionId);
       assert.equal(readFileSync(path, "utf8"), text, "update_bot_profile must not touch conventions.md");
 
-      // memory_query is read-only: a write statement is refused.
-      await assert.rejects(() =>
-        callTool(worker, "memory_query", { sql: "INSERT INTO events (content) VALUES ('x')" }, sessionId),
+      // memory_query is read-only: a write statement is refused as a
+      // readable `isError` tool result (PR #14 §2 error contract).
+      const queryTool = worker.extension().tools?.find((t) => t.name === "memory_query");
+      assert.ok(queryTool);
+      const refusedWrite = await queryTool.execute(
+        { sql: "INSERT INTO events (content) VALUES ('x')" },
+        { conversationId: sessionId },
+        {},
       );
+      assert.equal(refusedWrite.isError, true);
+      assert.equal(refusedWrite.structuredOutput, undefined);
       // memory_bookmark appends an event (through the server) but must
       // not touch conventions.md.
       await callTool(worker, "memory_bookmark", { note: "请记住：先看方案" }, sessionId);

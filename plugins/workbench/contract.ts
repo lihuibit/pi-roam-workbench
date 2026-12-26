@@ -325,6 +325,18 @@ export interface CompleteRolloverInput {
   endEntry?: string | null | undefined;
   /** Durable entry anchor where the new part starts (the reset handoff entry). */
   startEntry?: string | null | undefined;
+  /**
+   * Post-rollover context size measured by the worker from the reset
+   * conversation (PR #14 §4.2); recorded as the new part's occupancy
+   * base instead of the handoff-pack estimate when the worker could
+   * read the fresh context.
+   */
+  tokensAfter?: number | null | undefined;
+}
+
+/** Backfill of the current part's start anchor (PR #14 §4.5). */
+export interface RecordPartStartEntryInput {
+  startEntry: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +457,15 @@ export interface WorkbenchBridge {
     sessionId: string,
     input: ToolProhibitionInvocation,
   ): Promise<ProhibitionVerdict>;
+  /**
+   * PR #14 §4.5: backfill the current part's `start_entry` when the
+   * worker first reads durable entries (part 1 especially — its
+   * anchor does not exist at session creation). First write wins
+   * server-side. Optional in this structural interface so older
+   * in-process fakes stay valid; the real client/server always carry
+   * it and the worker treats absence as "no backfill".
+   */
+  recordPartStartEntry?(sessionId: string, input: RecordPartStartEntryInput): Promise<BotSessionRecord>;
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +603,7 @@ export const WORKBENCH_BRIDGE_METHODS = [
   "captureEvents",
   "reportContextUsage",
   "checkToolProhibition",
+  "recordPartStartEntry",
 ] as const;
 
 export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number];
@@ -589,11 +611,11 @@ export type WorkbenchBridgeMethodName = (typeof WORKBENCH_BRIDGE_METHODS)[number
 /**
  * The remote bridge contract token. Declared through the real peer
  * when present:
- * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 17 } })`
+ * `plugin("lihui.workbench").remote("bridge", { version: 1, params: { session }, hostAddress: () => Server(), methods: { …all 18 } })`
  * — registered in chord's own contract registry, so real `setUp` /
  * `contractData` accept it. Headlessly (peer absent) a structurally
  * identical fallback is declared and marked in the local declared-set:
- * `hostAddress` is a function and all 17 methods are declared, so
+ * `hostAddress` is a function and all 18 methods are declared, so
  * `FakeFacetHost` accepts it and rejects hand-built copies.
  */
 export interface WorkbenchBridgeContractShape {
@@ -604,7 +626,7 @@ export interface WorkbenchBridgeContractShape {
   readonly params: { readonly session: unknown };
   /** The contract lives on the server host (one per Pi): `() => Server()`. */
   readonly hostAddress: (params: { readonly session: string }) => unknown;
-  /** All 17 bridge methods, declared. */
+  /** All 18 bridge methods, declared. */
   readonly methods: Readonly<Record<WorkbenchBridgeMethodName, unknown>>;
 }
 
@@ -640,6 +662,7 @@ function declareBridgeContract(): WorkbenchBridgeContractShape {
       captureEvents: piRoamPeer.method(args(), piRoamPeer.unknown()),
       reportContextUsage: piRoamPeer.method(args(), piRoamPeer.unknown()),
       checkToolProhibition: piRoamPeer.method(args(), piRoamPeer.unknown()),
+      recordPartStartEntry: piRoamPeer.method(args(), piRoamPeer.unknown()),
     };
     return piRoamPeer.plugin("lihui.workbench").remote("bridge", {
       version: 1,
@@ -707,6 +730,8 @@ export function createWorkbenchBridgeClient(
       call("reportContextUsage", { sessionId, input }),
     checkToolProhibition: (sessionId, input) =>
       call("checkToolProhibition", { sessionId, input }),
+    recordPartStartEntry: (sessionId, input) =>
+      call("recordPartStartEntry", { sessionId, input }),
   };
 }
 
@@ -887,7 +912,11 @@ export interface ReflectionStatusView {
   pendingEvents: number;
   pendingBookmarks: number;
   pendingEpisodes: number;
-  /** The Bot's configured `reflectModel`, or null for the host default. */
+  /**
+   * The EFFECTIVE reflection model (PR #14 §1.6): `reflectModel`,
+   * else `mainModel`, else the bound session's currently selected
+   * model (`provider/model`); null only when no source yields one.
+   */
   reflectModel: string | null;
 }
 

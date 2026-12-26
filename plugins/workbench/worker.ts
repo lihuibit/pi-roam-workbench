@@ -101,6 +101,7 @@ import {
   type RunEndMetrics,
   type SettledTask,
   type SystemMessage,
+  type ToolExecutionResult,
   type ToolRegistration,
 } from "./host.ts";
 import { messages } from "./messages.ts";
@@ -290,6 +291,182 @@ export const PROFILE_TOOL_PARAMETER_SCHEMAS: Record<BotProfileToolName, ToolPara
     required: [],
   },
 };
+
+/**
+ * `structuredOutputSchema` of every Bot-facing tool (PR #14 §2):
+ * Pi Roam 1.11 treats a returned `structuredOutput` with NO declared
+ * schema as invalid structured output and flags the (successful)
+ * call `isError` — in code mode the script's call then throws the
+ * result JSON. These plain JSON schemas (the shape pi-schema's
+ * builders compile to, verified against the real
+ * `@earendil-works/pi-roam@1.11.0` validator) match each tool's
+ * actual success return exactly: property types and always-present
+ * fields are required; objects stay OPEN (no
+ * `additionalProperties: false`) so an additive field can never
+ * false-reject a success. Error results omit `structuredOutput`,
+ * which the schema contract explicitly allows.
+ */
+const schemaString = { type: "string" } as const;
+const schemaInteger = { type: "integer" } as const;
+const schemaBoolean = { type: "boolean" } as const;
+const schemaStringOrNull = { anyOf: [schemaString, { type: "null" }] } as const;
+const schemaIntegerOrNull = { anyOf: [schemaInteger, { type: "null" }] } as const;
+
+const searchHitSchema = {
+  type: "object",
+  properties: {
+    kind: { type: "string", enum: ["event", "episode"] },
+    id: schemaInteger,
+    eventId: schemaIntegerOrNull,
+    snippet: schemaString,
+    scope: { type: "string", enum: ["global", "workspace", "bot"] },
+  },
+  required: ["kind", "id", "eventId", "snippet", "scope"],
+} as const;
+
+const eventRecordSchema = {
+  type: "object",
+  properties: {
+    id: schemaInteger,
+    ts: schemaString,
+    scope: schemaString,
+    workspace_id: schemaStringOrNull,
+    bot_id: schemaStringOrNull,
+    session_id: schemaStringOrNull,
+    actor: schemaString,
+    kind: schemaString,
+    content: schemaString,
+    meta_json: schemaString,
+  },
+  required: ["id", "ts", "scope", "workspace_id", "bot_id", "session_id", "actor", "kind", "content", "meta_json"],
+} as const;
+
+const episodeCardSchema = {
+  type: "object",
+  properties: {
+    id: schemaInteger,
+    title: schemaString,
+    summary: schemaString,
+    start_event_id: schemaInteger,
+    end_event_id: schemaInteger,
+    kind: schemaString,
+    ts: schemaString,
+  },
+  required: ["id", "title", "summary", "start_event_id", "end_event_id", "kind", "ts"],
+} as const;
+
+const delegationViewSchema = {
+  type: "object",
+  properties: {
+    execId: schemaString,
+    botId: schemaString,
+    botSession: schemaString,
+    workspaceId: schemaString,
+    execSession: schemaStringOrNull,
+    role: { type: "string", enum: ["dev", "review", "research"] },
+    status: schemaString,
+    briefEvent: schemaInteger,
+    resultEvent: schemaIntegerOrNull,
+    briefAnchor: schemaString,
+    resultAnchor: schemaStringOrNull,
+    requestId: schemaString,
+    delivered: schemaBoolean,
+    dispatchedPart: schemaInteger,
+    createdAt: schemaInteger,
+    endedAt: schemaIntegerOrNull,
+    summary: schemaString,
+    error: schemaStringOrNull,
+  },
+  required: [
+    "execId",
+    "botId",
+    "botSession",
+    "workspaceId",
+    "execSession",
+    "role",
+    "status",
+    "briefEvent",
+    "resultEvent",
+    "briefAnchor",
+    "resultAnchor",
+    "requestId",
+    "delivered",
+    "dispatchedPart",
+    "createdAt",
+    "endedAt",
+    "summary",
+    "error",
+  ],
+} as const;
+
+/** Accurate `structuredOutput` schemas for all nine Bot-facing tools (PR #14 §2). */
+export const MEMORY_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<MemoryToolName, object> = {
+  memory_search: { type: "array", items: searchHitSchema },
+  memory_read: {
+    type: "object",
+    properties: { events: { type: "array", items: eventRecordSchema } },
+    required: ["events"],
+  },
+  memory_episodes: { type: "array", items: episodeCardSchema },
+  memory_query: {
+    type: "object",
+    properties: {
+      columns: { type: "array", items: schemaString },
+      rows: { type: "array", items: {} },
+      truncated: schemaBoolean,
+    },
+    required: ["columns", "rows", "truncated"],
+  },
+  memory_bookmark: {
+    type: "object",
+    properties: { bookmarkEventId: schemaInteger },
+    required: ["bookmarkEventId"],
+  },
+};
+
+export const DELEGATION_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<DelegationToolName, object> = {
+  delegate_to_agent: delegationViewSchema,
+  check_delegation: {
+    type: "object",
+    properties: {
+      delegation: { anyOf: [delegationViewSchema, { type: "null" }] },
+      delegations: { type: "array", items: delegationViewSchema },
+    },
+    required: ["delegation", "delegations"],
+  },
+  cancel_delegation: delegationViewSchema,
+};
+
+export const PROFILE_TOOL_STRUCTURED_OUTPUT_SCHEMAS: Record<BotProfileToolName, object> = {
+  update_bot_profile: {
+    type: "object",
+    properties: {
+      botId: schemaString,
+      name: schemaString,
+      profile: schemaString,
+      workspaceId: schemaString,
+    },
+    required: ["botId", "name", "profile", "workspaceId"],
+  },
+};
+
+/**
+ * A tool ERROR result (PR #14 §2): readable reason text for the
+ * model, `isError: true`, and NO `structuredOutput` — error results
+ * may omit the structured value under the schema contract, so an
+ * error can never violate the tool's `structuredOutputSchema`.
+ */
+function toolErrorResult(message: string): ToolExecutionResult {
+  return {
+    isError: true,
+    output: [{ type: "text", text: message }],
+  };
+}
+
+function toolBridgeErrorResult(toolName: string, error: unknown): ToolExecutionResult {
+  const detail = error instanceof Error ? error.message : String(error);
+  return toolErrorResult(`Tool ${toolName} failed: ${detail}`);
+}
 
 /**
  * Steward evaluation policy for `onRunEnd`: only a cleanly answered run
@@ -505,7 +682,13 @@ export function extractCapturableEvents(
       if (
         text.startsWith("<memory-snapshot") ||
         text.startsWith("<memory-delta>") ||
-        text.startsWith("<conventions-repaste>")
+        text.startsWith("<conventions-repaste>") ||
+        // PR #14 §4.4: a rollover handoff pack lands as a user message
+        // in the new part — it is a system record (already captured
+        // server-side as `actor=system, kind=rollover` at completion),
+        // never user speech. Skipping it here keeps memory search from
+        // treating handoff text as something the user said.
+        text.startsWith("[Handoff · part")
       ) {
         continue;
       }
@@ -745,6 +928,12 @@ export class BotWorker {
   private stewardCompactionInstructions: string | null = null;
   /** Dedupe keys this worker already sent (server dedupes again, so a restart re-send is safe). */
   private readonly sentCaptureKeys = new Set<string>();
+  /**
+   * First-entry anchors already offered for part-start backfill
+   * (PR #14 §4.5), keyed by anchor so each part backfills at most
+   * once per worker instance (the server applies first-write-wins).
+   */
+  private readonly partStartBackfillAnchors = new Set<string>();
   /** True only while this worker executes its own steward `conversation.compact(...)`. */
   private stewardCompactionInFlight = false;
   /**
@@ -896,6 +1085,31 @@ export class BotWorker {
   }
 
   /**
+   * PR #14 §4.5: backfill the current part's `start_entry` the first
+   * time this worker can read durable entries — part 1's anchor
+   * cannot exist when the server creates the session, so it is
+   * recorded here from the first visible message. Best-effort and
+   * once per anchor per instance; the server applies
+   * first-write-wins, so a rollover-recorded anchor always stands.
+   * A bridge without the method (older fakes) simply skips.
+   */
+  private async backfillPartStartEntry(messages: readonly Message[]): Promise<void> {
+    if (messages.length === 0) return;
+    const record = (this.bridge as Partial<WorkbenchBridge>).recordPartStartEntry;
+    if (typeof record !== "function") return;
+    const anchor = entryAnchorOf(messages[0]);
+    if (anchor === null || this.partStartBackfillAnchors.has(anchor)) return;
+    this.partStartBackfillAnchors.add(anchor);
+    if (this.partStartBackfillAnchors.size > 64) this.partStartBackfillAnchors.clear();
+    try {
+      await record.call(this.bridge, this.sessionId, { startEntry: anchor });
+    } catch {
+      // Retried on the next capture (anchor un-marked below).
+      this.partStartBackfillAnchors.delete(anchor);
+    }
+  }
+
+  /**
    * Send not-yet-sent capturable events from `messages` to the
    * server (PR-12), in bounded batches. Never throws into the
    * caller: capture is best-effort — a failed batch stays unsent
@@ -903,6 +1117,7 @@ export class BotWorker {
    * `captureEvents` (older fakes) simply skips capture.
    */
   async captureMessages(messages: readonly Message[]): Promise<void> {
+    await this.backfillPartStartEntry(messages);
     const capture = (this.bridge as Partial<WorkbenchBridge>).captureEvents;
     if (typeof capture !== "function") return;
     const drafts = extractCapturableEvents(messages, this.sessionId).filter(
@@ -990,23 +1205,25 @@ export class BotWorker {
         name,
         description: TOOL_DESCRIPTIONS[name],
         parameters: MEMORY_TOOL_PARAMETER_SCHEMAS[name],
-        execute: async (args, api, context) => {
+        structuredOutputSchema: MEMORY_TOOL_STRUCTURED_OUTPUT_SCHEMAS[name],
+        execute: async (args, api, context): Promise<ToolExecutionResult> => {
           this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
-            return {
-              isError: true,
-              output: [{ type: "text", text: "Memory tools are available only in the Bot's primary conversation." }],
-            };
+            return toolErrorResult("Memory tools are available only in the Bot's primary conversation.");
           }
-          const result = await this.bridge.memoryTool(
-            this.sessionId,
-            name,
-            args as unknown as MemoryToolInput,
-          );
-          return {
-            output: [{ type: "text", text: JSON.stringify(result) }],
-            structuredOutput: result,
-          };
+          try {
+            const result = await this.bridge.memoryTool(
+              this.sessionId,
+              name,
+              args as unknown as MemoryToolInput,
+            );
+            return {
+              output: [{ type: "text", text: JSON.stringify(result) }],
+              structuredOutput: result,
+            };
+          } catch (error) {
+            return toolBridgeErrorResult(name, error);
+          }
         },
       }),
     );
@@ -1024,45 +1241,44 @@ export class BotWorker {
         name,
         description: DELEGATION_TOOL_DESCRIPTIONS[name],
         parameters: DELEGATION_TOOL_PARAMETER_SCHEMAS[name],
-        execute: async (args, api, context) => {
+        structuredOutputSchema: DELEGATION_TOOL_STRUCTURED_OUTPUT_SCHEMAS[name],
+        execute: async (args, api, context): Promise<ToolExecutionResult> => {
           this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
-            return {
-              isError: true,
-              output: [{ type: "text", text: "Delegation tools are available only in the Bot's primary conversation." }],
-            };
+            return toolErrorResult("Delegation tools are available only in the Bot's primary conversation.");
           }
           // PR-13: deterministic prohibition enforcement runs before
           // the delegation is persisted or dispatched anywhere.
           if (name === "delegate_to_agent") {
             const blocked = await this.guardToolCall(name, args);
             if (blocked !== null) {
-              return {
-                isError: true,
-                output: [{ type: "text", text: blocked }],
-              };
+              return toolErrorResult(blocked);
             }
           }
-          const result =
-            name === "delegate_to_agent"
-              ? await this.bridge.delegateToAgent(this.sessionId, {
-                  workspaceId: (args.workspaceId as string | null | undefined) ?? undefined,
-                  role: args.role as "dev" | "review" | "research",
-                  brief: args.brief as string,
-                  model: (args.model as string | null | undefined) ?? undefined,
-                })
-              : name === "check_delegation"
-                ? await this.bridge.checkDelegation(this.sessionId, {
-                    execId: (args.execId as string | null | undefined) ?? undefined,
-                    limit: (args.limit as number | null | undefined) ?? undefined,
+          try {
+            const result =
+              name === "delegate_to_agent"
+                ? await this.bridge.delegateToAgent(this.sessionId, {
+                    workspaceId: (args.workspaceId as string | null | undefined) ?? undefined,
+                    role: args.role as "dev" | "review" | "research",
+                    brief: args.brief as string,
+                    model: (args.model as string | null | undefined) ?? undefined,
                   })
-                : await this.bridge.cancelDelegation(this.sessionId, {
-                    execId: args.execId as string,
-                  });
-          return {
-            output: [{ type: "text", text: JSON.stringify(result) }],
-            structuredOutput: result,
-          };
+                : name === "check_delegation"
+                  ? await this.bridge.checkDelegation(this.sessionId, {
+                      execId: (args.execId as string | null | undefined) ?? undefined,
+                      limit: (args.limit as number | null | undefined) ?? undefined,
+                    })
+                  : await this.bridge.cancelDelegation(this.sessionId, {
+                      execId: args.execId as string,
+                    });
+            return {
+              output: [{ type: "text", text: JSON.stringify(result) }],
+              structuredOutput: result,
+            };
+          } catch (error) {
+            return toolBridgeErrorResult(name, error);
+          }
         },
       }),
     );
@@ -1081,22 +1297,24 @@ export class BotWorker {
         name,
         description: PROFILE_TOOL_DESCRIPTIONS[name],
         parameters: PROFILE_TOOL_PARAMETER_SCHEMAS[name],
-        execute: async (args, api, context) => {
+        structuredOutputSchema: PROFILE_TOOL_STRUCTURED_OUTPUT_SCHEMAS[name],
+        execute: async (args, api, context): Promise<ToolExecutionResult> => {
           this.noteBridgeContext(context);
           if (!(await this.isPrimaryConversation(api.conversationId, context))) {
-            return {
-              isError: true,
-              output: [{ type: "text", text: "Profile tools are available only in the Bot's primary conversation." }],
-            };
+            return toolErrorResult("Profile tools are available only in the Bot's primary conversation.");
           }
-          const result = await this.bridge.updateBotProfile(this.sessionId, {
-            name: (args.name as string | null | undefined) ?? undefined,
-            profile: (args.profile as string | null | undefined) ?? undefined,
-          });
-          return {
-            output: [{ type: "text", text: JSON.stringify(result) }],
-            structuredOutput: result,
-          };
+          try {
+            const result = await this.bridge.updateBotProfile(this.sessionId, {
+              name: (args.name as string | null | undefined) ?? undefined,
+              profile: (args.profile as string | null | undefined) ?? undefined,
+            });
+            return {
+              output: [{ type: "text", text: JSON.stringify(result) }],
+              structuredOutput: result,
+            };
+          } catch (error) {
+            return toolBridgeErrorResult(name, error);
+          }
         },
       }),
     );
@@ -1231,7 +1449,7 @@ export class BotWorker {
     // reset cannot race the current request; failures are surfaced
     // via noteWorkerError, never silently swallowed, and never break
     // the request itself.
-    await this.noteContextAndPending(request.messages, continuesToolLoop).catch(() => undefined);
+    await this.noteContextAndPending(request.messages, continuesToolLoop, api, context).catch(() => undefined);
     return { messages: out };
   }
 
@@ -1241,13 +1459,28 @@ export class BotWorker {
    * queued work waits for `onRunEnd` or the next brand-new user turn
    * (QA Round 1 P1-2).
    */
-  private async noteContextAndPending(messages: readonly Message[], continuesToolLoop: boolean): Promise<void> {
+  private async noteContextAndPending(
+    messages: readonly Message[],
+    continuesToolLoop: boolean,
+    api?: HookApi | undefined,
+    context?: Context | undefined,
+  ): Promise<void> {
     const bridge = this.bridge as Partial<WorkbenchBridge>;
     if (typeof bridge.reportContextUsage === "function") {
       const tokens = estimateContextTokens(messages);
-      void bridge
-        .reportContextUsage(this.sessionId, { contextTokens: tokens })
-        .catch(() => undefined);
+      // Fire-and-forget (never delays the request): the report carries
+      // the selected model's REAL `contextWindow` when the hook's
+      // agent/models can name it (PR #14 §4.2), so every occupancy
+      // surface divides by the same real window the composer uses.
+      void (async () => {
+        const windowTokens = api !== undefined && context !== undefined
+          ? await this.modelWindowFromHook(api, context)
+          : undefined;
+        await bridge.reportContextUsage!(this.sessionId, {
+          contextTokens: tokens,
+          ...(windowTokens !== undefined ? { windowTokens } : {}),
+        });
+      })().catch(() => undefined);
     }
     if (continuesToolLoop) return;
     if (typeof bridge.botSession !== "function") return;
@@ -1551,6 +1784,9 @@ export class BotWorker {
     // (already executed) has no fresh anchors to give.
     let rolloverEndEntry: string | null = null;
     let rolloverStartEntry: string | null = null;
+    // Post-rollover context size measured from the fresh conversation
+    // (PR #14 §4.2), when readable — the new part's occupancy base.
+    let rolloverTokensAfter: number | null = null;
     if (!state.executed) {
       const conversation = await this.primaryConversation(context);
       if (action === "compact") {
@@ -1601,6 +1837,9 @@ export class BotWorker {
         try {
           const after = await conversation.context?.(context);
           rolloverStartEntry = entryAnchorOf(after?.messages[0]);
+          if (after !== undefined) {
+            rolloverTokensAfter = estimateContextTokens(after.messages);
+          }
         } catch {
           rolloverStartEntry = null;
         }
@@ -1625,6 +1864,7 @@ export class BotWorker {
             decision,
             ...(rolloverEndEntry !== null ? { endEntry: rolloverEndEntry } : {}),
             ...(rolloverStartEntry !== null ? { startEntry: rolloverStartEntry } : {}),
+            ...(rolloverTokensAfter !== null ? { tokensAfter: rolloverTokensAfter } : {}),
           });
     this.operationState = null;
     return session;
@@ -1704,6 +1944,13 @@ export class BotWorker {
     signalOverrides?: Partial<RunEndMetrics>,
   ): Promise<RunEndMetrics | undefined> {
     const signals: Partial<RunEndMetrics> = { ...this.stewardSignals?.() };
+    // PR #14 §4.2: steward thresholds derive from the selected
+    // model's real window whenever the hook can name it (explicit
+    // signals/overrides still win below).
+    if (signals.windowTokens == null) {
+      const windowTokens = await this.modelWindowFromHook(api as HookApi, context);
+      if (windowTokens !== undefined) signals.windowTokens = windowTokens;
+    }
     for (const key of Object.keys(signalOverrides ?? {}) as Array<keyof RunEndMetrics>) {
       const value = signalOverrides?.[key];
       if (value !== undefined) {
@@ -1734,6 +1981,38 @@ export class BotWorker {
       return pending ? { ...signals, contextTokens: 0 } : undefined;
     }
     return { ...signals, contextTokens: Math.floor(tokens) };
+  }
+
+  /**
+   * The selected model's real `contextWindow` from a hook's
+   * agent+models (PR #14 §4.2): `api.agent()` resolves the
+   * conversation's `ModelRef` (`{ provider, modelId }`) and
+   * `api.models.getModel(...)` answers the catalog model. Purely
+   * best-effort — any missing piece yields `undefined` and callers
+   * fall back (steward default only when the model declares none).
+   */
+  private async modelWindowFromHook(
+    api: { models?: HookApi["models"]; agent?: HookApi["agent"] },
+    context: Context,
+  ): Promise<number | undefined> {
+    try {
+      if (typeof api.agent !== "function" || typeof api.models?.getModel !== "function") {
+        return undefined;
+      }
+      const agent = await api.agent(context);
+      const ref = agent?.model as { provider?: unknown; modelId?: unknown; model?: unknown } | undefined;
+      const provider = typeof ref?.provider === "string" ? ref.provider : "";
+      const modelId =
+        typeof ref?.modelId === "string" ? ref.modelId : typeof ref?.model === "string" ? ref.model : "";
+      if (provider.length === 0 || modelId.length === 0) return undefined;
+      const model = api.models.getModel(provider, modelId);
+      const window = model?.contextWindow;
+      return typeof window === "number" && Number.isFinite(window) && window > 0
+        ? Math.floor(window)
+        : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async estimateFromConversation(context: Context): Promise<number | undefined> {

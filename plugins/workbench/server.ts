@@ -36,6 +36,7 @@ import {
   STEWARD_DEFAULTS,
   estimateTokens,
   openMemory,
+  stripSenderTags,
   usableTokensFromWindow,
   type BotIdentityInfo,
   type BotSessionRecord,
@@ -114,6 +115,7 @@ import {
   type MarkStewardOperationExecutedInput,
   type MemoryToolResult,
   type ReleaseStewardOperationInput,
+  type RecordPartStartEntryInput,
   type RenderedBotContext,
   type ReportContextUsageInput,
   type ResolvedBot,
@@ -131,9 +133,11 @@ import {
   type SessionControlAnswerResult,
   type SessionControlAuthor,
   type SessionHost,
+  type SessionModelChoice,
 } from "./host.ts";
 import {
   createPiRoamSessionHost,
+  normalizeSessionModelChoice,
   piRoamEnvironmentsPeer,
   piRoamServerPeer,
   piRoamSessionsPeer,
@@ -264,15 +268,102 @@ export const DEFAULT_REFLECTION_IDLE_MS = 120_000;
 export const DEFAULT_MEMORY_LOOP_INTERVAL_MS = 60_000;
 export const DEFAULT_REFLECTION_ONE_SHOT_TIMEOUT_MS = 120_000;
 const REFLECTION_ONE_SHOT_POLL_MS = 250;
+/**
+ * Idle backoff after a `no_model` reflection failure (PR #14 §1.5):
+ * idle passes do not retry (and create no sessions) until this long
+ * after the failure — but the gate re-resolves the model cheaply, so
+ * reflection resumes automatically the moment a usable model exists.
+ * Manual “Reflect now” always bypasses the backoff.
+ */
+export const REFLECTION_NO_MODEL_BACKOFF_MS = 15 * 60_000;
+
+/**
+ * Pre-flight failure (PR #14 §1.2): no usable model from any source
+ * (Bot `reflectModel`, Bot `mainModel`, or the bound session's
+ * currently selected model), so NO one-shot session was created. The
+ * reflection engine records this as `failed` with this message (the
+ * `no_model` reason verbatim) and never advances the cursor.
+ */
+export class ReflectionNoModelError extends Error {
+  readonly reason = "no_model";
+  constructor(
+    message = "no_model: no usable reflection model (reflectModel, mainModel, and the bound session's selected model are all unavailable)",
+  ) {
+    super(message);
+    this.name = "ReflectionNoModelError";
+  }
+}
+
+/**
+ * A created one-shot session reached a terminal submission/generation
+ * failure (PR #14 §1.3) — thrown as soon as the failure is observed,
+ * never at the poll timeout. `reason` is the host's failure code
+ * (`no_model`, `model_error`, …) when it named one.
+ */
+export class ReflectionOneShotFailureError extends Error {
+  readonly reason: string;
+  constructor(reason: string, sessionId?: string | undefined) {
+    super(
+      `Reflection one-shot failed (reason: ${reason})${sessionId !== undefined ? ` for session ${sessionId}` : ""}`,
+    );
+    this.name = "ReflectionOneShotFailureError";
+    this.reason = reason;
+  }
+}
+
+/** The run-kind word of a `SessionControl.answer` result (string or `RunState` object spelling). */
+export function sessionControlRunKind(
+  answer: SessionControlAnswerResult | undefined | null,
+): string {
+  const run = answer?.run;
+  if (typeof run === "string") return run.toLowerCase();
+  if (run !== null && typeof run === "object" && typeof run.kind === "string") {
+    return run.kind.toLowerCase();
+  }
+  return "";
+}
+
+/** The failure/stop reason of an answer result (top-level or nested `RunState.reason`). */
+export function sessionControlAnswerReason(
+  answer: SessionControlAnswerResult | undefined | null,
+): string {
+  if (typeof answer?.reason === "string" && answer.reason.length > 0) return answer.reason;
+  const run = answer?.run;
+  if (run !== null && typeof run === "object" && typeof run.reason === "string") return run.reason;
+  return "";
+}
+
+/**
+ * The terminal failure reason of a one-shot session's answer poll, or
+ * `null` while the run is working/has not failed (PR #14 §1.3): a
+ * `failed`/`stopped` run kind, or an explicit reason on an idle
+ * answer. Returned immediately — callers must never wait out their
+ * timeout once this names a reason.
+ */
+export function sessionControlTerminalFailure(
+  answer: SessionControlAnswerResult | undefined | null,
+): string | null {
+  if (!answer) return null;
+  const runKind = sessionControlRunKind(answer);
+  const reason = sessionControlAnswerReason(answer);
+  if (runKind === "failed" || runKind === "error" || runKind === "errored") return reason || "failed";
+  if (runKind === "stopped" || runKind === "aborted") return reason || "stopped";
+  if (reason.length > 0 && String(answer.state ?? "").toLowerCase() === "idle") return reason;
+  return null;
+}
 /** Hard cap on captured events accepted per `captureEvents` call. */
 const CAPTURE_BATCH_LIMIT = 1000;
 
 /**
  * One isolated reflection run (PR-12): the host executes `prompt` in
  * a brand-new blank session (never the Bot's primary transcript) on
- * the Bot's `reflectModel` (or the host default model when null) and
- * returns the model's text. `null` means "no model/host available"
- * and records reflection `skipped`; a throw records `failed`.
+ * the bot's EFFECTIVE reflection model (PR #14 §1.1: `reflectModel`,
+ * else `mainModel`, else the bound session's currently selected
+ * model) and returns the model's text. For injected runners `model`
+ * is the `provider/model` string of that effective model; the
+ * built-in host path passes the host's choice object directly.
+ * A throw records reflection `failed` (a `no_model` throw records
+ * the `no_model` reason, cursor untouched).
  */
 export interface ReflectionOneShotInput {
   bot: BotRecord;
@@ -290,7 +381,7 @@ function sleepMs(ms: number): Promise<void> {
 }
 
 function oneShotExcerpt(text: string, max: number): string {
-  const flat = text.replace(/\s+/g, " ").trim();
+  const flat = stripSenderTags(text).replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
@@ -634,7 +725,7 @@ export function reflectionAnswerMatches(
 /** Whether a `SessionControl.answer` result shows a run still in progress. */
 function delegationAnswerIsWorking(answer: SessionControlAnswerResult): boolean {
   const state = String(answer?.state ?? "").toLowerCase();
-  const run = String(answer?.run ?? "").toLowerCase();
+  const run = sessionControlRunKind(answer);
   return (
     state === "working" ||
     state === "busy" ||
@@ -745,6 +836,13 @@ export class WorkbenchServer implements WorkbenchBridge {
   private memoryLoopTimer: ReturnType<typeof setInterval> | null = null;
   /** In-flight memory-loop pass per Bot; concurrent triggers coalesce. */
   private readonly memoryLoopInFlight = new Map<string, Promise<ReflectionStatusView>>();
+  /**
+   * Per-Bot `no_model` reflection backoff until (epoch ms, PR #14
+   * §1.5): set when a reflection attempt fails for want of a model;
+   * idle passes skip reflection (creating no sessions) while it is in
+   * the future and no model has appeared, manual passes bypass it.
+   */
+  private readonly reflectionNoModelBackoffUntil = new Map<string, number>();
   /** Last memory-loop failure a timer/manual sweep swallowed into status. */
   lastMemoryLoopError: Error | null = null;
 
@@ -1053,6 +1151,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       const windowTokens =
         supplied?.windowTokens ??
         report?.windowTokens ??
+        (await this.hostModelContextWindow(bot)) ??
         sessionBefore?.last_context_window_tokens ??
         (await this.resolveContextWindowTokens(bot));
       const hasPending =
@@ -1132,6 +1231,25 @@ export class WorkbenchServer implements WorkbenchBridge {
     return results;
   }
 
+  /**
+   * The currently selected model's REAL `contextWindow` from the host
+   * (PR #14 §4.2): the bound session's `sessionModelInfo` window when
+   * the host catalog names one. `undefined` when the host cannot tell
+   * or the model declares no window — callers then fall back down
+   * their chain, ending at the steward default ONLY in that case.
+   */
+  private async hostModelContextWindow(bot: BotRecord): Promise<number | undefined> {
+    const host = this.resolveSessionHost();
+    if (!host?.sessionModelInfo || bot.sessionId === null) return undefined;
+    try {
+      const info = await host.sessionModelInfo(bot.sessionId);
+      const window = info?.contextWindow;
+      return window != null && Number.isFinite(window) && window > 0 ? Math.floor(window) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Model window from the configured source, when it can name one (PR-13). */
   private async resolveContextWindowTokens(bot: BotRecord): Promise<number | undefined> {
     const source = this.contextWindowTokens;
@@ -1176,8 +1294,12 @@ export class WorkbenchServer implements WorkbenchBridge {
     const events = memory.listRecentEvents(12);
     const userEvents = events.filter((event) => event.actor === "user" && event.kind === "message");
     const latestUser = userEvents[userEvents.length - 1];
-    const truncate = (text: string, max = 160): string =>
-      text.length > max ? `${text.slice(0, max)}…` : text;
+    // §4.1: handoff narratives never surface raw `<sender …/>` tags
+    // (the stored event content itself is untouched).
+    const truncate = (text: string, max = 160): string => {
+      const clean = stripSenderTags(text);
+      return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+    };
     return {
       verbatimConventions,
       ...(runningAgents.length > 0 ? { runningAgents } : {}),
@@ -1215,10 +1337,17 @@ export class WorkbenchServer implements WorkbenchBridge {
   // the whole pass runs in an isolated one-shot session that never
   // touches the Bot's primary transcript.
 
-  /** The reflection-status view for one Bot (state + cursor + pending + model). */
-  reflectionStatusViewFor(bot: BotRecord, memory: Memory): ReflectionStatusView {
+  /**
+   * The reflection-status view for one Bot (state + cursor + pending +
+   * EFFECTIVE model, PR #14 §1.6): the model that will actually run
+   * the next reflection — `reflectModel`, else `mainModel`, else the
+   * bound session's currently selected model — never a bare `(none)`
+   * while the main session has a usable model selected.
+   */
+  async reflectionStatusViewFor(bot: BotRecord, memory: Memory): Promise<ReflectionStatusView> {
     const state = memory.getReflectionState();
     const pending = memory.reflectionPendingCounts();
+    const resolved = await this.resolveOneShotModel(bot).catch(() => null);
     return {
       botId: bot.botId,
       status: state.status,
@@ -1229,14 +1358,14 @@ export class WorkbenchServer implements WorkbenchBridge {
       pendingEvents: pending.events,
       pendingBookmarks: pending.bookmarks,
       pendingEpisodes: pending.episodes,
-      reflectModel: bot.reflectModel ?? null,
+      reflectModel: resolved?.label ?? null,
     };
   }
 
   /** `reflectionStatus` (UI bridge): the status view without running anything. */
   async reflectionStatus(botId: string): Promise<ReflectionStatusView> {
     const { bot, memory } = this.memoryFor(botId);
-    return this.reflectionStatusViewFor(bot, memory);
+    return await this.reflectionStatusViewFor(bot, memory);
   }
 
   /** `requestReflection` (UI bridge): manual “立即整理” — segment now, then reflect now. */
@@ -1292,7 +1421,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       } catch {
         // Status recording is best-effort against a broken store.
       }
-      return this.reflectionStatusViewFor(bot, memory);
+      return await this.reflectionStatusViewFor(bot, memory);
     }
 
     const pending = memory.reflectionPendingCounts();
@@ -1308,21 +1437,35 @@ export class WorkbenchServer implements WorkbenchBridge {
       ? pending.events > 0 || pending.episodes > 0
       : pending.episodes > 0 || pending.bookmarks > 0;
     if (!hasReflectTrigger) {
-      return this.reflectionStatusViewFor(bot, memory);
+      return await this.reflectionStatusViewFor(bot, memory);
     }
     if (!manual) {
       const lastActivity = memory.lastEventTimestampMs();
       if (lastActivity !== null && nowMs - lastActivity < this.reflectionIdleMs) {
-        return this.reflectionStatusViewFor(bot, memory);
+        return await this.reflectionStatusViewFor(bot, memory);
+      }
+      // PR #14 §1.5 idle `no_model` backoff: while backed off, an idle
+      // pass re-resolves the model cheaply (a host read, never a
+      // session) and skips reflection entirely while no model exists —
+      // the recorded `failed`/`no_model` status stands. The moment a
+      // model resolves, the backoff clears and this same idle pass
+      // proceeds. Manual passes never reach this gate.
+      const backoffUntil = this.reflectionNoModelBackoffUntil.get(botId);
+      if (backoffUntil !== undefined && nowMs < backoffUntil) {
+        const resolved = await this.resolveOneShotModel(bot).catch(() => null);
+        if (!resolved) {
+          return await this.reflectionStatusViewFor(bot, memory);
+        }
+        this.reflectionNoModelBackoffUntil.delete(botId);
       }
     }
     try {
-      await memory.reflect(this.reflectionCallerFor(bot));
+      await memory.reflect(this.reflectionCallerFor(bot, nowMs));
     } catch (error) {
       // The engine already recorded `failed` + reason; keep it for the timer path.
       this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
     }
-    return this.reflectionStatusViewFor(bot, memory);
+    return await this.reflectionStatusViewFor(bot, memory);
   }
 
   /**
@@ -1370,6 +1513,61 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
   }
 
+  /**
+   * Effective one-shot model for a Bot (PR #14 §1.1), in order:
+   * 1. the Bot's `reflectModel` (configured and host-usable, i.e.
+   *    `provider/model`-shaped);
+   * 2. else the Bot's `mainModel` (same usability rule);
+   * 3. else the bound main session's ACTUALLY selected model — read
+   *    from the host (`ConversationChoice`), the chat-input picker
+   *    choice, whether or not any registry column recorded it — as
+   *    the raw choice object the host accepts verbatim.
+   * `null` when no source yields a usable model: callers pre-flight
+   * on this and create NO session.
+   */
+  private async resolveOneShotModel(
+    bot: BotRecord,
+  ): Promise<{ hostModel: string | SessionModelChoice; runnerModel: string; label: string } | null> {
+    const usableName = (value: string | null | undefined): string | null => {
+      if (typeof value !== "string") return null;
+      const trimmed = value.trim();
+      const slash = trimmed.indexOf("/");
+      return slash > 0 && slash < trimmed.length - 1 ? trimmed : null;
+    };
+    const fromName = usableName(bot.reflectModel) ?? usableName(bot.mainModel);
+    if (fromName !== null) {
+      return { hostModel: fromName, runnerModel: fromName, label: fromName };
+    }
+    const host = this.resolveSessionHost();
+    if (host?.sessionModelInfo && bot.sessionId !== null) {
+      try {
+        const info = await host.sessionModelInfo(bot.sessionId);
+        const choice = normalizeSessionModelChoice(info?.choice);
+        if (choice !== null) {
+          const runnerModel = `${choice.provider}/${choice.model}`;
+          return { hostModel: choice, runnerModel, label: runnerModel };
+        }
+      } catch {
+        // An unreadable host selection is "no model from this source",
+        // never a fabricated one: fall through to the pre-flight null.
+      }
+    }
+    return null;
+  }
+
+  /** Arm the idle `no_model` backoff for one Bot (PR #14 §1.5). */
+  private noteReflectionNoModel(botId: string, nowMs: number): void {
+    this.reflectionNoModelBackoffUntil.set(botId, nowMs + REFLECTION_NO_MODEL_BACKOFF_MS);
+  }
+
+  /** Whether an error is a `no_model` failure (arming idle backoff). */
+  private static isNoModelError(error: unknown): boolean {
+    if (error instanceof ReflectionNoModelError) return true;
+    const reason = (error as { reason?: unknown } | null)?.reason;
+    if (typeof reason === "string" && reason.trim().toLowerCase() === "no_model") return true;
+    return errorMessage(error).includes("no_model");
+  }
+
   /** The segment summarizer for one Bot: explicit caller, else the one-shot path. */
   private segmentCallerFor(bot: BotRecord): ChatSegmentModelCaller {
     const direct = this.segmentModelCallerOption;
@@ -1379,40 +1577,81 @@ export class WorkbenchServer implements WorkbenchBridge {
     return async (input) => {
       const runner = this.runReflectionOneShotOption;
       if (!runner && !this.resolveSessionHost()?.makeWorkspace) return null;
+      // Pre-flight (PR #14 §1.2): no usable model — create NO session;
+      // the deterministic fallback summary still segments the chat.
+      const resolved = await this.resolveOneShotModel(bot).catch(() => null);
+      if (resolved === null) {
+        this.noteReflectionNoModel(bot.botId, this.clockFn());
+        return null;
+      }
       const requestId = `segment:${bot.botId}:${randomUUID()}`;
       const prompt = buildChatSegmentPrompt(input);
-      const text = runner
-        ? await runner({ bot, model: bot.reflectModel ?? null, prompt, requestId })
-        : await this.runHostOneShot(bot, { model: bot.reflectModel ?? null, prompt, requestId });
-      if (text === null || text.trim().length === 0) return null;
-      return parseChatSegmentOneShotOutput(text);
+      try {
+        const text = runner
+          ? await runner({ bot, model: resolved.runnerModel, prompt, requestId })
+          : await this.runHostOneShot(bot, { model: resolved.hostModel, prompt, requestId });
+        if (text === null || text.trim().length === 0) return null;
+        return parseChatSegmentOneShotOutput(text);
+      } catch (error) {
+        if (WorkbenchServer.isNoModelError(error)) {
+          this.noteReflectionNoModel(bot.botId, this.clockFn());
+        }
+        throw error;
+      }
     };
   }
 
   /** The reflection model caller for one Bot: explicit caller, else the one-shot path. */
-  private reflectionCallerFor(bot: BotRecord): ReflectionModelCaller {
+  private reflectionCallerFor(
+    bot: BotRecord,
+    nowMs?: number | undefined,
+  ): ReflectionModelCaller {
     const direct = this.reflectionModelCallerOption;
     if (direct) {
       return (input) => direct(input);
     }
-    return async (input) => this.runReflectionViaOneShot(bot, input);
+    return async (input) => {
+      const at = nowMs ?? this.clockFn();
+      // Every pass (manual included) resolves fresh here; the
+      // `no_model` backoff only ever gates IDLE passes, enforced in
+      // `runMemoryLoopOnce` before this caller is built.
+      const resolved = await this.resolveOneShotModel(bot).catch(() => null);
+      if (resolved === null) {
+        // Headless with neither host nor runner AND no model anywhere:
+        // still the explicit `no_model` failure with NO session made
+        // (PR #14 §1.2), cursor untouched by the engine's failed path.
+        this.noteReflectionNoModel(bot.botId, at);
+        throw new ReflectionNoModelError();
+      }
+      this.reflectionNoModelBackoffUntil.delete(bot.botId);
+      try {
+        return await this.runReflectionViaOneShot(bot, input, resolved);
+      } catch (error) {
+        if (WorkbenchServer.isNoModelError(error)) {
+          this.noteReflectionNoModel(bot.botId, at);
+        }
+        throw error;
+      }
+    };
   }
 
   private async runReflectionViaOneShot(
     bot: BotRecord,
     input: ReflectionModelInput,
+    resolved: { hostModel: string | SessionModelChoice; runnerModel: string; label: string },
   ): Promise<ReflectionModelOutput | null> {
     const runner = this.runReflectionOneShotOption;
     if (!runner && !this.resolveSessionHost()?.makeWorkspace) {
-      // No host (headless) and no injected runner: the engine records
-      // `skipped` from this null, with the cursor untouched.
+      // A model resolved but no host/runner can execute it headlessly:
+      // the engine records `skipped` from this null, cursor untouched.
+      // (With a host present this branch is unreachable.)
       return null;
     }
     const prompt = buildReflectionPrompt(input);
     const requestId = `reflect:${bot.botId}:${randomUUID()}`;
     const text = runner
-      ? await runner({ bot, model: bot.reflectModel ?? null, prompt, requestId })
-      : await this.runHostOneShot(bot, { model: bot.reflectModel ?? null, prompt, requestId });
+      ? await runner({ bot, model: resolved.runnerModel, prompt, requestId })
+      : await this.runHostOneShot(bot, { model: resolved.hostModel, prompt, requestId });
     if (text === null || text.trim().length === 0) return null;
     return parseReflectionOneShotOutput(text);
   }
@@ -1422,13 +1661,18 @@ export class WorkbenchServer implements WorkbenchBridge {
    * fresh blank session (named per attempt, never the Bot's bound
    * session, so its transcript is fully isolated from the primary
    * chat), one `SessionControl.send` with a unique request id, then
-   * a poll of `answer()` for the plugin-authored reply. Returns
-   * `null` when no host is resolvable; throws on timeout/protocol
-   * failure so reflection records `failed` and keeps its cursor.
+   * a poll of `answer()` for the plugin-authored reply. PR #14 §1:
+   * a terminal submission/generation failure (`reason: "no_model"`
+   * or any failed/stopped run) exits the poll IMMEDIATELY with the
+   * real reason — never the 120s timeout — and the made session is
+   * ALWAYS archived in `finally` (success, failure, and timeout
+   * alike), so no orphan one-shot sessions remain. Returns `null`
+   * when no host is resolvable; throws on timeout/protocol failure
+   * so reflection records `failed` and keeps its cursor.
    */
   private async runHostOneShot(
     bot: BotRecord,
-    input: { model: string | null; prompt: string; requestId: string },
+    input: { model: string | SessionModelChoice | null; prompt: string; requestId: string },
   ): Promise<string | null> {
     const host = this.resolveSessionHost();
     if (!host?.makeWorkspace) return null;
@@ -1444,28 +1688,52 @@ export class WorkbenchServer implements WorkbenchBridge {
       location: workspace.dir,
       shared: false,
     });
-    const control = host.sessionControl(made.sessionId);
-    if (!control) {
-      throw new Error(`Reflection one-shot unavailable: no session control for ${made.sessionId}`);
-    }
-    await control.send({
-      text: input.prompt,
-      author: workbenchSessionAuthor(),
-      requestId: input.requestId,
-    });
-    const deadline = startedAt + this.reflectionOneShotTimeoutMs;
-    for (;;) {
-      const answer = await control.answer({ entries: 20 });
-      const match = [...(answer.answers ?? [])]
-        .reverse()
-        .find((record) => reflectionAnswerMatches(record, startedAt));
-      if (match && answer.state === "idle") return match.text;
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Reflection one-shot timed out after ${this.reflectionOneShotTimeoutMs}ms waiting for session ${made.sessionId}`,
-        );
+    try {
+      const control = host.sessionControl(made.sessionId);
+      if (!control) {
+        throw new Error(`Reflection one-shot unavailable: no session control for ${made.sessionId}`);
       }
-      await sleepMs(REFLECTION_ONE_SHOT_POLL_MS);
+      await control.send({
+        text: input.prompt,
+        author: workbenchSessionAuthor(),
+        requestId: input.requestId,
+      });
+      const deadline = startedAt + this.reflectionOneShotTimeoutMs;
+      for (;;) {
+        const answer = await control.answer({ entries: 20 });
+        const failure = sessionControlTerminalFailure(answer);
+        if (failure !== null) {
+          throw new ReflectionOneShotFailureError(failure, made.sessionId);
+        }
+        const match = [...(answer.answers ?? [])]
+          .reverse()
+          .find((record) => reflectionAnswerMatches(record, startedAt));
+        if (match && answer.state === "idle") return match.text;
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Reflection one-shot timed out after ${this.reflectionOneShotTimeoutMs}ms waiting for session ${made.sessionId}`,
+          );
+        }
+        await sleepMs(REFLECTION_ONE_SHOT_POLL_MS);
+      }
+    } finally {
+      await this.archiveOneShotSession(host, made.sessionId);
+    }
+  }
+
+  /**
+   * Archive one made one-shot session (PR #14 §1.4). Best-effort by
+   * design: an archive failure is recorded on `lastMemoryLoopError`
+   * (loud, never silent) but never masks the one-shot's own result,
+   * success or failure. Hosts without `archiveSession` cannot retire
+   * sessions through this port.
+   */
+  private async archiveOneShotSession(host: SessionHost, sessionId: string): Promise<void> {
+    if (typeof host.archiveSession !== "function") return;
+    try {
+      await host.archiveSession(sessionId);
+    } catch (error) {
+      this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
     }
   }
 
@@ -1659,6 +1927,25 @@ export class WorkbenchServer implements WorkbenchBridge {
       botId: bot.botId,
       sessionId,
     });
+  }
+
+  /**
+   * PR #14 §4.5: backfill the current part's `start_entry` from the
+   * worker's first readable durable entries (part 1's anchor cannot
+   * exist when the session is created). First write wins.
+   */
+  async recordPartStartEntry(
+    sessionId: string,
+    input: RecordPartStartEntryInput,
+  ): Promise<BotSessionRecord> {
+    const { memory } = this.memoryForSession(sessionId);
+    this.requireBotSession(memory, sessionId);
+    const startEntry = typeof input?.startEntry === "string" ? input.startEntry : "";
+    if (startEntry.trim().length === 0) {
+      throw new TypeError("recordPartStartEntry requires a non-empty startEntry");
+    }
+    memory.recordPartStartEntry(startEntry);
+    return this.requireBotSession(memory, sessionId);
   }
 
   /** PR-13: persist the worker's latest context-occupancy estimate for the header snapshot. */
@@ -1864,7 +2151,12 @@ export class WorkbenchServer implements WorkbenchBridge {
     // from the executing worker (QA Round 1 P2-5).
     this.stewardFor(bot.botId).applyDecision(input.decision, {
       episodeId: episode.id,
-      tokensAfter: estimateTokens(handoff),
+      // PR #14 §4.2: the worker's post-rollover measurement wins over
+      // the handoff-pack estimate when it could read the fresh context.
+      tokensAfter:
+        input.tokensAfter != null && Number.isFinite(input.tokensAfter) && input.tokensAfter >= 0
+          ? Math.floor(input.tokensAfter)
+          : estimateTokens(handoff),
       ...(input.endEntry != null ? { endEntry: input.endEntry } : {}),
       ...(input.startEntry != null ? { startEntry: input.startEntry } : {}),
     });
@@ -2083,6 +2375,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       session.last_context_tokens ??
       (session.base_tokens > 0 ? session.base_tokens : null);
     const windowTokens: number | null =
+      (await this.hostModelContextWindow(bot)) ??
       report?.windowTokens ??
       session.last_context_window_tokens ??
       (await this.resolveContextWindowTokens(bot)) ??
@@ -2273,7 +2566,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       history: names.map((name) => ({ name, content: memory.readCognitionHistoryEntry(name) })),
       pendingChecks: memory.readPendingChecks(),
       episodes: memory.episodeTimeline({ limit: 50 }).map((episode) => this.episodeTimelineEntry(episode)),
-      reflectionStatus: this.reflectionStatusViewFor(bot, memory),
+      reflectionStatus: await this.reflectionStatusViewFor(bot, memory),
     };
   }
 
@@ -2987,8 +3280,8 @@ export class WorkbenchServer implements WorkbenchBridge {
     idleNoAnswer: "wait" | "failed" | "startup-timeout",
   ): { status: DelegationTerminalStatus; content: string } | null {
     const state = String(answer?.state ?? "").toLowerCase();
-    const run = String(answer?.run ?? "").toLowerCase();
-    const reason = String(answer?.reason ?? "").toLowerCase();
+    const run = sessionControlRunKind(answer);
+    const reason = sessionControlAnswerReason(answer).toLowerCase();
     if (delegationAnswerIsWorking(answer)) {
       return null;
     }
@@ -3651,6 +3944,10 @@ export function workbenchBridgeImplementation(
       withHost(() => bridge.reportContextUsage(args.sessionId, (args.input ?? {}) as ReportContextUsageInput)),
     checkToolProhibition: async (args) =>
       withHost(() => bridge.checkToolProhibition(args.sessionId, (args.input ?? {}) as ToolProhibitionInvocation)),
+    recordPartStartEntry: async (args) =>
+      withHost(() =>
+        bridge.recordPartStartEntry?.(args.sessionId, (args.input ?? {}) as RecordPartStartEntryInput),
+      ),
   };
 }
 
