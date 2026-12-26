@@ -134,6 +134,16 @@ export interface HeldUiPlain {
   [method: string]: (args: Record<string, unknown>, ctx: object) => Promise<unknown>;
 }
 
+/**
+ * Default background live-refresh cadence for the standalone
+ * Workbench App's Bot header + cognition panel (PR #17 §1): while a
+ * Bot is active the app re-fetches both on this interval so a
+ * finished reflection (整理状态 / 立即整理） and header changes appear
+ * without a manual reload. Tests may inject a shorter cadence (or
+ * stub the global timers) through `WebWrapperDeps`.
+ */
+export const WORKBENCH_LIVE_REFRESH_INTERVAL_MS = 5000;
+
 /** Hook overrides for tests; production components use the host-resolved hooks. */
 export interface WebWrapperDeps {
   useHeld?: ((contract: unknown, params: unknown, read: readonly string[]) => unknown) | undefined;
@@ -163,6 +173,13 @@ export interface WebWrapperDeps {
   mainConversationOf?: unknown;
   /** Home href override (tests); production uses the peer `homePath`. */
   homeHref?: string | undefined;
+  /**
+   * Standalone-app live-refresh interval in ms (PR #17 §1); defaults
+   * to `WORKBENCH_LIVE_REFRESH_INTERVAL_MS` (5000). `0` or negative
+   * disables the background refresh. Tests inject a short cadence or
+   * stub the global `setInterval`/`clearInterval`.
+   */
+  liveRefreshIntervalMs?: number | undefined;
 }
 
 type UseStateHook = <T>(initial: T) => [T, (next: T) => void];
@@ -1253,6 +1270,14 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [cognitionDraft, setCognitionDraft] = useStateHook<string | null>(null);
   // PR #16: cognition view/edit toggle (view mode by default).
   const [editingCognition, setEditingCognition] = useStateHook(false);
+  // PR #17 §1: latest editing/draft snapshot for the background live
+  // refresh, which must never clobber an in-progress cognitionDraft.
+  // Mutated during render (like `draftOwner` below); never setState'd.
+  const [liveRefreshGuard] = useStateHook<{
+    editingCognition: boolean;
+    cognitionDraft: string | null;
+    cognitionCurrent: string;
+  }>({ editingCognition: false, cognitionDraft: null, cognitionCurrent: "" });
   const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
   const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
   const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
@@ -1301,6 +1326,9 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   // Agent Sessions never enter this effect (no Bot memory attached).
   const memoryBotId = botView?.bot.botId ?? null;
   const memorySessionId = botView?.bot.sessionId ?? null;
+  liveRefreshGuard.editingCognition = editingCognition;
+  liveRefreshGuard.cognitionDraft = cognitionDraft;
+  liveRefreshGuard.cognitionCurrent = cognition?.current ?? "";
   useEffectHook(() => {
     // Clear the conventions/profile drafts ONLY when the selected Bot
     // changes (or a save succeeds): a background `refreshTick` re-runs
@@ -1350,6 +1378,67 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       live = false;
     };
   }, [plain, memoryBotId, memorySessionId, refreshTick]);
+
+  // PR #17 §1: lightweight background live refresh while a Bot is
+  // active, so `botHeader` (part/epoch/usage/model) and
+  // `cognitionPanel` (reflection status, episodes) stay current
+  // without a manual reload. Ticks are skipped while the document is
+  // hidden and while a previous tick is still in flight; transient
+  // failures are swallowed without clearing existing state. The
+  // interval is torn down on unmount and whenever the active Bot (or
+  // its session) changes. Crucially, a tick NEVER overwrites an
+  // in-progress `cognitionDraft` while `editingCognition` is true:
+  // when the user has typed, the draft already wins over the refreshed
+  // panel; when they have only opened the editor (draft still null,
+  // textarea falling back to `cognition.current`), the draft is first
+  // pinned to the text on screen so the refresh cannot change it.
+  useEffectHook(() => {
+    const intervalMs = deps.liveRefreshIntervalMs ?? WORKBENCH_LIVE_REFRESH_INTERVAL_MS;
+    if (plain === null || memoryBotId === null || !(intervalMs > 0)) return undefined;
+    let live = true;
+    let inFlight = false;
+    const tick = async (): Promise<void> => {
+      if (!live || inFlight) return;
+      const document = (globalThis as unknown as { document?: { hidden?: unknown } }).document;
+      if (typeof document !== "undefined" && document.hidden) return;
+      inFlight = true;
+      try {
+        const jobs: Promise<void>[] = [
+          callUi<CognitionPanelView>(plain, "cognitionPanel", { botId: memoryBotId }).then(
+            (nextCognition) => {
+              if (!live) return;
+              if (liveRefreshGuard.editingCognition && liveRefreshGuard.cognitionDraft === null) {
+                setCognitionDraft(liveRefreshGuard.cognitionCurrent);
+              }
+              setCognition(nextCognition);
+            },
+          ),
+        ];
+        if (memorySessionId !== null) {
+          jobs.push(
+            callUi<BotHeaderView>(plain, "botHeader", { sessionId: memorySessionId }).then(
+              (nextHeader) => {
+                if (live) setHeader(nextHeader ?? null);
+              },
+            ),
+          );
+        }
+        await Promise.allSettled(jobs);
+      } finally {
+        inFlight = false;
+      }
+    };
+    const handle = globalThis.setInterval(() => {
+      void tick();
+    }, intervalMs);
+    // Node timers can be unref'd so a leaked/headless interval never
+    // keeps a process alive on its own; browser handles are numbers.
+    (handle as unknown as { unref?: () => void }).unref?.();
+    return () => {
+      live = false;
+      globalThis.clearInterval(handle);
+    };
+  }, [plain, memoryBotId, memorySessionId]);
 
   const refresh = (): void => {
     setRefreshTick(refreshTick + 1);

@@ -417,6 +417,7 @@ export function buildReflectionPrompt(input: ReflectionModelInput): string {
     "3. Never edit conventions. For hard-rule / workflow / prohibition bookmarks, add a proposal: {\"type\":\"proposal\",\"suggestedLayer\":\"global|workspace|bot\",\"suggestedText\":\"<the original hard-rule wording>\",\"suspicion\":\"<why it is a hard rule>\",\"evidenceEventIds\":[<bookmark/event ids>]}. Preference/background bookmarks go into cognition, not proposals.",
     "4. If an existing convention looks outdated or conflicts with newer evidence, add a conflict: {\"type\":\"conflict\",\"conventionEventId\":<id or null>,\"conventionExcerpt\":\"<existing convention wording>\",\"suspicion\":\"<why it may be outdated>\",\"evidenceEventIds\":[...]}.",
     "5. episodes is normally [] (chat is already segmented). Add one only for a distinct titled segment: {\"kind\":\"chat_segment\",\"title\":\"...\",\"summary\":\"...\",\"startEventId\":N,\"endEventId\":M}.",
+    "6. Do NOT copy or repeat the read-only `## Conventions` reference block below into `cognition` (the `cognitionMarkdown` value): `cognitionMarkdown` holds only `# Cognition` facts/observations, never conventions. Omit the `## Conventions (read-only reference — never modify)` section entirely from your reply.",
     "",
     "## Current cognition.md",
     input.currentCognition.length > 0 ? input.currentCognition : "(none)",
@@ -453,11 +454,58 @@ function extractJsonObject(text: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+/**
+ * PR #17 §4: strip an echoed read-only Conventions reference section
+ * from reflection-model cognition markdown. Despite rule 6 in
+ * `buildReflectionPrompt`, a model may still append the prompt's
+ * `## Conventions (read-only reference — never modify)` block to its
+ * `cognitionMarkdown`; that echoed section (its heading plus body, up
+ * to the next heading of the same or a higher level, or end of input)
+ * is removed here, before the markdown is ever written to
+ * `cognition.md`. Genuine `# Cognition` content above (and after) the
+ * echoed section is preserved, and unrelated user headings — including
+ * a plain `## Conventions` heading without the read-only reference
+ * marker — are left untouched. Pure: no I/O, input returned verbatim
+ * when no echoed section is present.
+ */
+export function stripEchoedConventionsSection(md: string): string {
+  const lines = md.split("\n");
+  const kept: string[] = [];
+  let stripped = false;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const echo = line
+      .trim()
+      .match(/^(#{1,6})\s+Conventions\s*(?:\(\s*read-only\b|—\s*read-only\b|--\s*read-only\b)/i);
+    if (echo === null) {
+      kept.push(line);
+      i += 1;
+      continue;
+    }
+    stripped = true;
+    const level = echo[1]!.length;
+    i += 1;
+    while (i < lines.length) {
+      const heading = lines[i]!.match(/^(#{1,6})\s/);
+      if (heading !== null && heading[1]!.length <= level) break;
+      i += 1;
+    }
+  }
+  if (!stripped) return md;
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
 /** Parse a one-shot reflection reply into the engine's model output (validating loosely). */
 export function parseReflectionOneShotOutput(text: string): ReflectionModelOutput {
   const parsed = extractJsonObject(text);
-  const cognition = parsed.cognition;
-  if (typeof cognition !== "string" || cognition.trim().length === 0) {
+  const rawCognition = parsed.cognition;
+  if (typeof rawCognition !== "string" || rawCognition.trim().length === 0) {
+    throw new Error("Reflection one-shot reply is missing a non-empty cognition");
+  }
+  // PR #17 §4: never persist an echoed read-only Conventions section.
+  const cognition = stripEchoedConventionsSection(rawCognition);
+  if (cognition.trim().length === 0) {
     throw new Error("Reflection one-shot reply is missing a non-empty cognition");
   }
   const rawChecks = Array.isArray(parsed.pendingChecks) ? parsed.pendingChecks : [];
@@ -1616,7 +1664,16 @@ export class WorkbenchServer implements WorkbenchBridge {
   ): ReflectionModelCaller {
     const direct = this.reflectionModelCallerOption;
     if (direct) {
-      return (input) => direct(input);
+      // PR #17 §4: an injected caller can echo the read-only
+      // Conventions section just like the one-shot model can; strip
+      // it here too so it is never written to cognition.md.
+      return async (input) => {
+        const output = await direct(input);
+        if (typeof output === "string") return stripEchoedConventionsSection(output);
+        if (output === null || output === undefined) return output;
+        const cognition = stripEchoedConventionsSection(output.cognition);
+        return cognition === output.cognition ? output : { ...output, cognition };
+      };
     }
     return async (input) => {
       const at = nowMs ?? this.clockFn();

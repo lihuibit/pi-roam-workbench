@@ -223,6 +223,7 @@ const en = {
   saveCognition: "Save cognition",
   episodeKindChatSegment: "Chat segment",
   episodeKindAgentRun: "Agent run",
+  eventsLabel: "events",
   reflectionReasonNoModel: "No model available",
   reflectionReasonNoNewEvents: "Up to date",
   episodeTimelineTitle: "Episode timeline",
@@ -451,6 +452,7 @@ const zh: Record<keyof typeof en, string> = {
   saveCognition: "保存认知",
   episodeKindChatSegment: "对话片段",
   episodeKindAgentRun: "执行记录",
+  eventsLabel: "事件",
   reflectionReasonNoModel: "未配置可用模型",
   reflectionReasonNoNewEvents: "暂无新事件",
   episodeTimelineTitle: "阶段时间线",
@@ -579,6 +581,11 @@ export function formatReflectionReason(
   if (typeof reason !== "string" || reason.trim().length === 0) return null;
   const lower = reason.trim().toLowerCase();
   if (status === "running" && lower === "reflection in progress") return null;
+  // PR #17 §3: a succeeded reflection's built-in reason merely restates
+  // the status label （整理成功 / Succeeded) — omit the redundant suffix
+  // in both locales. ("ok" is the spec's alias; the engine records
+  // "succeeded".)
+  if ((status === "ok" || status === "succeeded") && lower === "reflection succeeded") return null;
   if (lower === "no_model" || lower === "no model configured") return m.reflectionReasonNoModel;
   if (lower === "no new events" || lower === "up to date") return m.reflectionReasonNoNewEvents;
   return reason;

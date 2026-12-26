@@ -1246,7 +1246,10 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
           h(
             "div",
             { "data-reflection-state": "", style: { fontSize: 12 } },
-            `${reflectionStatusLabel(rs.status, m)}${rs.reason.length > 0 ? ` — ${rs.reason}` : ""}`,
+            (() => {
+              const reasonText = formatReflectionReason(rs.status, rs.reason, m);
+              return `${reflectionStatusLabel(rs.status, m)}${reasonText !== null ? ` — ${reasonText}` : ""}`;
+            })(),
           ),
           h(
             "div",
@@ -1402,7 +1405,7 @@ export function CognitionPanel(props: CognitionPanelProps, env: UiEnv): unknown 
       h(
         "div",
         { style: smallLabelStyle },
-        `${episode.kind} · ${episode.ts} · events ${episode.startEventId}-${episode.endEventId}`,
+        `${episode.kind} · ${episode.ts} · ${m.eventsLabel} ${episode.startEventId}-${episode.endEventId}`,
       ),
       h("div", { style: { fontSize: 12, whiteSpace: "pre-wrap" } }, episode.summary),
       h(
