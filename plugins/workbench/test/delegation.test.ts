@@ -35,6 +35,9 @@ async function setupBot(
   });
   const bot = await tmp.server.ensureBotSession(botId);
   assert.ok(bot.sessionId);
+  // PR #19 §4.1: the reconciler defers completion notices while the Bot
+  // session reads `working`; these flows expect an idle Bot.
+  tmp.fakeHost.controlFor(bot.sessionId).setAnswerResult({ state: "idle", answers: [] });
   return { botSession: bot.sessionId };
 }
 
@@ -98,10 +101,11 @@ describe("bot-to-agent delegation (PR-5)", () => {
       const botControl = tmp.fakeHost.controlFor(botSession);
       const deliveries = botControl.inputsWithRequestId(`result:${view.execId}`);
       assert.equal(deliveries.length, 1);
-      assert.match(deliveries[0]?.text ?? "", new RegExp(`Delegation ${view.execId} done`));
+      assert.match(deliveries[0]?.text ?? "", new RegExp(`Sub-agent ${view.execId} dev done`));
+      assert.match(deliveries[0]?.text ?? "", /model acme\/dev/);
       assert.match(deliveries[0]?.text ?? "", /\[#e\d+\]/);
       assert.match(deliveries[0]?.text ?? "", /Exec session: sess-2/);
-      assert.match(deliveries[0]?.text ?? "", /Done: counter fixed, tests pass/);
+      assert.doesNotMatch(deliveries[0]?.text ?? "", /Done: counter fixed, tests pass/, "no raw result excerpt in the notice");
 
       const episodes = agentRunEpisodes(tmp);
       assert.equal(episodes.length, 1);
@@ -268,7 +272,11 @@ describe("bot-to-agent delegation (PR-5)", () => {
       const first = await tmp.server.reconcileDelegations();
       assert.equal(first.outcomes[0]?.status, "done");
       assert.equal(first.outcomes[0]?.delivered, false);
-      const pending = (await tmp.server.checkDelegation(botSession, { execId: view.execId })).delegation;
+      // PR #19 §4.1: LIST mode must not mark delivered (only an
+      // execId-scoped check or a memory_read of the result event does).
+      const pending = (await tmp.server.checkDelegation(botSession, {})).delegations.find(
+        (entry) => entry.execId === view.execId,
+      );
       assert.equal(pending?.status, "done");
       assert.equal(pending?.delivered, false);
       assert.equal(agentRunEpisodes(tmp).length, 1, "result + episode exist before delivery");

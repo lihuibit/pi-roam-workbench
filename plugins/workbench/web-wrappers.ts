@@ -1309,6 +1309,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
   const [handoffBotId, setHandoffBotId] = useStateHook("");
   const [confirmingArchiveFor, setConfirmingArchiveFor] = useStateHook<string | null>(null);
+  // PR #19: armed sub-agent archive confirmation (one card at a time)
+  // and the tasks panel's archived-section expansion (wrapper-owned so
+  // 5s live-refresh ticks never reset either).
+  const [confirmingArchiveExecId, setConfirmingArchiveExecId] = useStateHook<string | null>(null);
+  const [archivedTasksExpanded, setArchivedTasksExpanded] = useStateHook(false);
   const [paletteOpen, setPaletteOpen] = useStateHook(false);
   const [paletteQuery, setPaletteQuery] = useStateHook("");
   const [paletteHighlight, setPaletteHighlight] = useStateHook(0);
@@ -1513,6 +1518,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const selectBot = (botId: string): void => {
     setEditingCognition(false);
     setConfirmingArchiveFor(null);
+    setConfirmingArchiveExecId(null);
     const view = findBotView(botId);
     if (view === null) return;
     if (view.bot.sessionId === null) {
@@ -1784,6 +1790,26 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     });
   };
 
+  /** PR #19: first tap on a terminal task card's Archive button arms the inline confirmation (no RPC yet). */
+  const requestArchiveDelegation = (botId: string, execId: string): void => {
+    void botId;
+    setConfirmingArchiveExecId(execId);
+  };
+
+  const cancelArchiveDelegation = (): void => {
+    setConfirmingArchiveExecId(null);
+  };
+
+  /** PR #19: confirmed sub-agent archive — refresh the snapshot, keep the view. */
+  const confirmArchiveDelegation = (botId: string, execId: string): void => {
+    void runGuarded(async () => {
+      await callUi(plain, "archiveDelegation", { botId, execId });
+      setNotice(m.delegationArchived);
+      setConfirmingArchiveExecId(null);
+      refresh();
+    });
+  };
+
   /** First tap on 归档会话 only arms the in-app confirmation (no RPC yet). */
   const requestArchiveAgent = (sessionRecordId: string): void => {
     setConfirmingArchiveFor(sessionRecordId);
@@ -1827,6 +1853,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const selectWorkspace = (workspaceId: string): void => {
     setEditingCognition(false);
     setConfirmingArchiveFor(null);
+    setConfirmingArchiveExecId(null);
     setSelection({ kind: "workspace", workspaceId });
     setWsFilter(workspaceId);
   };
@@ -2026,6 +2053,8 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       episodeEventsById,
       handoffBotId,
       confirmingArchiveRecordId: confirmingArchiveFor,
+      confirmingArchiveExecId,
+      archivedTasksExpanded,
       paletteOpen,
       paletteQuery,
       paletteHighlight,
@@ -2062,6 +2091,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onSelectBot: selectBot,
       onSelectWorker: (botId, execId) => {
         setEditingCognition(false);
+        setConfirmingArchiveExecId(null);
         setSelection({ kind: "worker", botId, execId });
       },
       onSelectAgentSession: selectAgentByRecord,
@@ -2132,6 +2162,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onRequestReflection: requestReflectionNow,
       onRollover: requestRollover,
       onCancelDelegation: cancelDelegation,
+      onArchiveDelegation: requestArchiveDelegation,
+      onConfirmArchiveDelegation: confirmArchiveDelegation,
+      onCancelArchiveDelegation: cancelArchiveDelegation,
+      onToggleArchivedTasks: () => setArchivedTasksExpanded(!archivedTasksExpanded),
       onTogglePendingCheck: (checkId) =>
         setPendingChecksDone(
           pendingChecksDone.includes(checkId)

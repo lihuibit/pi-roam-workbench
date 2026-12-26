@@ -114,6 +114,7 @@ describe("v0.1 end-to-end chain", () => {
       assert.ok(delegated.execSession);
       const execControl = tmp.fakeHost.controlFor(delegated.execSession!);
       execControl.setAnswerText("完成：端口镜像计数已按端口聚合，测试通过");
+      tmp.fakeHost.controlFor(sessionId).setAnswerResult({ state: "idle", answers: [] });
       const sweep = await tmp.server.reconcileDelegations();
       assert.equal(sweep.outcomes[0]?.status, "done");
       assert.equal(sweep.outcomes[0]?.delivered, true);

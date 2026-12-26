@@ -113,6 +113,7 @@ function stubBridge(): WorkbenchBridge {
     delegateToAgent: reject,
     checkDelegation: reject,
     cancelDelegation: reject,
+    archiveDelegation: reject,
     updateBotProfile: reject,
     captureEvents: reject,
     reportContextUsage: reject,
@@ -187,6 +188,7 @@ describe("pi-durable contract alignment", () => {
       "delegateToAgent",
       "checkDelegation",
       "cancelDelegation",
+      "archiveDelegation",
       "updateBotProfile",
       "captureEvents",
       "reportContextUsage",
@@ -201,7 +203,7 @@ describe("pi-durable contract alignment", () => {
     assert.deepEqual(input, { conversation: SESSION, compaction: { enabled: false } });
   });
 
-  it("worker extension registers generation + compaction + tool hooks, the identity section, and the five memory + three delegation + one profile tools", () => {
+  it("worker extension registers generation + compaction + tool hooks, the identity section, and the five memory + four delegation + one profile tools", () => {
     const worker = new BotWorker({
       sessionId: SESSION,
       bridge: stubBridge(),
@@ -230,6 +232,7 @@ describe("pi-durable contract alignment", () => {
         "delegate_to_agent",
         "check_delegation",
         "cancel_delegation",
+        "archive_delegation",
         "update_bot_profile",
       ],
     );
@@ -320,10 +323,10 @@ describe("pi-durable contract alignment", () => {
 });
 
 describe("declared contracts (real chord declaration, fallback when peer absent)", () => {
-  it("bridge contract declares a function hostAddress and all 17 remote methods", () => {
+  it("bridge contract declares a function hostAddress and all 19 remote methods", () => {
     if (piRoamPeer === null) {
       // Fallback declaration carries the shape locally: function
-      // hostAddress + all 17 methods declared.
+      // hostAddress + all 19 methods declared.
       assert.equal(typeof WorkbenchBridgeContract.hostAddress, "function");
       assert.ok(WorkbenchBridgeContract.methods, "fallback declaration must declare methods locally");
       assert.deepEqual(
@@ -724,7 +727,7 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
   );
 
   it(
-    "two real chord hosts linked: delegate_to_agent, check_delegation and cancel_delegation cross the link",
+    "two real chord hosts linked: delegate_to_agent, check_delegation, cancel_delegation and archive_delegation cross the link",
     { skip: realChord === null || piRoamPeer === null, timeout: 30_000 },
     async () => {
       const chord = (await import(realChord!.indexUrl)) as {
@@ -757,6 +760,8 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
       interface DelegationToolView {
         status: string;
         execId: string;
+        name: string | null;
+        archivedAt: number | null;
         execSession: string | null;
         delivered: boolean;
         resultAnchor: string | null;
@@ -834,13 +839,15 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
 
         // delegate_to_agent across the link: durable row, exec session, dispatched brief.
         const delegatedResult = await toolOf("delegate_to_agent").execute(
-          { role: "dev", brief: "Fix the counter across the link" },
+          { role: "dev", brief: "Fix the counter across the link", name: "link fix" },
           api,
           BG,
         );
         assert.equal(delegatedResult.isError, undefined, "delegate_to_agent must not throw across the link");
         const delegated = delegatedResult.structuredOutput as DelegationToolView;
         assert.equal(delegated.status, "running");
+        assert.equal(delegated.name, "link fix", "PR #19: name forwarded across the link");
+        assert.equal(delegated.archivedAt, null);
         assert.ok(delegated.execSession);
         assert.equal(tmp.fakeHost.controlFor(delegated.execSession).inputsWithRequestId(delegated.execId).length, 1);
 
@@ -867,6 +874,52 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         const cancelled = cancelledResult.structuredOutput as DelegationToolView;
         assert.equal(cancelled.status, "cancelled");
         assert.equal(tmp.fakeHost.controlFor(second.execSession ?? "").stopCalls.length, 1);
+
+        // PR #19: archive_delegation across the link (the first delegation
+        // is done), then list-mode includeArchived filtering across it.
+        const archivedResult = await toolOf("archive_delegation").execute({ execId: delegated.execId }, api, BG);
+        assert.equal(archivedResult.isError, undefined, "archive_delegation must not throw across the link");
+        const archived = archivedResult.structuredOutput as DelegationToolView;
+        assert.equal(archived.status, "done");
+        assert.equal(archived.name, "link fix");
+        assert.equal(typeof archived.archivedAt, "number");
+
+        const listedDefault = await toolOf("check_delegation").execute({}, api, BG);
+        const listedDefaultIds = (
+          listedDefault.structuredOutput as { delegations: DelegationToolView[] }
+        ).delegations.map((entry) => entry.execId);
+        assert.ok(!listedDefaultIds.includes(delegated.execId), "archived excluded from the default list");
+        assert.ok(listedDefaultIds.includes(second.execId), "unarchived still listed");
+
+        const listedAll = await toolOf("check_delegation").execute({ includeArchived: true }, api, BG);
+        const listedAllIds = (
+          listedAll.structuredOutput as { delegations: DelegationToolView[] }
+        ).delegations.map((entry) => entry.execId);
+        assert.ok(listedAllIds.includes(delegated.execId), "includeArchived brings the archived row back");
+
+        // PR #19: the UI bridge archiveDelegation across the real link.
+        const thirdResult = await toolOf("delegate_to_agent").execute(
+          { role: "dev", brief: "Third brief for UI archive", name: "ui archive" },
+          api,
+          BG,
+        );
+        const third = thirdResult.structuredOutput as DelegationToolView;
+        assert.equal(third.status, "running");
+        assert.ok(third.execSession);
+        tmp.fakeHost.controlFor(third.execSession).setAnswerText("Third done");
+        await tmp.server.reconcileDelegations();
+        const uiRef = (await hostB.get(WorkbenchUiContract, {}, BG)) as Record<
+          string,
+          (args: Record<string, unknown>, ctx: object) => Promise<unknown>
+        >;
+        assert.equal(typeof uiRef["archiveDelegation"], "function", "UI reference carries archiveDelegation");
+        const uiArchived = (await uiRef["archiveDelegation"]!(
+          { botId: "planner", execId: third.execId },
+          BG,
+        )) as DelegationToolView;
+        assert.equal(uiArchived.status, "done");
+        assert.equal(uiArchived.name, "ui archive");
+        assert.equal(typeof uiArchived.archivedAt, "number", "UI archiveDelegation crossed the link");
 
         assert.deepEqual(hostErrors, []);
       } finally {
@@ -1195,6 +1248,10 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         // The facet's own reconciler timer (25ms) finishes + delivers —
         // the test never calls reconcileDelegations (it cannot: the
         // server is facet-internal), proving MF1 + MF2 together.
+        // PR #19: the notice defers while the Bot session reads
+        // `working` (and an execId check would then account for it
+        // instead of the push) — idle Bot, as when the Bot is waiting.
+        controlFor(BOT_SESSION).setAnswerResult({ state: "idle", answers: [] });
         execControl.setAnswerText("Finished via the default facet");
         const deadline = Date.now() + 10_000;
         let checked: DelegationToolView | null = null;

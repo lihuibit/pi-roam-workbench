@@ -26,6 +26,7 @@ import { messages } from "../messages.ts";
 import { piRoamPeer, type BotHeaderView, type CognitionPanelView, type WorkbenchSnapshot } from "../contract.ts";
 import {
   WorkbenchApp,
+  delegationDisplayName,
   filterWorkbenchPaletteItems,
   formatLocalTimestamp,
   workbenchBotCountLabel,
@@ -168,6 +169,9 @@ const SNAPSHOT: WorkbenchSnapshot = {
               status: "running",
               delivered: false,
               createdAt: 1_700_000_000_000,
+              name: null,
+              model: null,
+              archivedAt: null,
             },
           ],
         },
@@ -1663,5 +1667,376 @@ describe("PR #11: standalone app profile + layered conventions editor", () => {
     assert.equal(profile.props["value"], "负责派活");
     (profile.props["onChange"] as (e: unknown) => void)({ target: { value: "改后的简介" } });
     assert.deepEqual(fields, [["botProfile", "改后的简介"]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #19: sub-agent names, archiving UI (sidebar, breadcrumb, header,
+// task cards, inline confirmation, archived section)
+// ---------------------------------------------------------------------------
+
+function findByClass(node: unknown, className: string): Descriptor | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findByClass(child, className);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (!isDescriptor(node)) return null;
+  if (node.props["className"] === className) return node;
+  for (const child of node.children) {
+    const found = findByClass(child, className);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function findSpanByText(node: unknown, text: string): Descriptor | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findSpanByText(child, text);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (!isDescriptor(node)) return null;
+  if (node.type === "span" && textOf(node) === text) return node;
+  for (const child of node.children) {
+    const found = findSpanByText(child, text);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+const PR19_NAMED_ID = "exec-a030c704deadbeef";
+const PR19_RUNNING_ID = "exec-bbbbbbbbbbbbbbb";
+const PR19_ARCHIVED_ID = "exec-ccccccccccccccc";
+
+function pr19Snapshot(executions: WorkbenchSnapshot["workspaces"][number]["bots"][number]["executions"]): WorkbenchSnapshot {
+  const base = SNAPSHOT.workspaces[0]!;
+  return {
+    workspaces: [
+      {
+        workspace: base.workspace,
+        bots: [{ bot: base.bots[0]!.bot, session: null, executions }],
+        agentSessions: [],
+      },
+    ],
+  };
+}
+
+function pr19Executions(): WorkbenchSnapshot["workspaces"][number]["bots"][number]["executions"] {
+  return [
+    {
+      execId: PR19_NAMED_ID,
+      execSession: "sess-w-named",
+      role: "dev",
+      status: "done",
+      delivered: true,
+      createdAt: 1_700_000_200_000,
+      name: "月度预算开发",
+      model: "e699d1ae-2b95-52c9-b40d-5dc12ecea75e/workbuddy/hy4.1-flash",
+      archivedAt: null,
+    },
+    {
+      execId: PR19_RUNNING_ID,
+      execSession: "sess-w-run",
+      role: "research",
+      status: "running",
+      delivered: false,
+      createdAt: 1_700_000_100_000,
+      name: null,
+      model: null,
+      archivedAt: null,
+    },
+    {
+      execId: PR19_ARCHIVED_ID,
+      execSession: "sess-w-old",
+      role: "review",
+      status: "done",
+      delivered: true,
+      createdAt: 1_700_000_000_000,
+      name: "旧子 Agent",
+      model: "acme/old-model",
+      archivedAt: 1_700_000_300_000,
+    },
+  ];
+}
+
+describe("PR #19 UI: sub-agent names + archiving", () => {
+  it("delegationDisplayName: trimmed name wins, else execId", () => {
+    assert.equal(delegationDisplayName({ name: "  Named  ", execId: "exec-1" }), "Named");
+    assert.equal(delegationDisplayName({ name: null, execId: "exec-1" }), "exec-1");
+    assert.equal(delegationDisplayName({ name: "   ", execId: "exec-1" }), "exec-1");
+    assert.equal(delegationDisplayName({ execId: "exec-1" }), "exec-1");
+  });
+
+  it("sidebar under Bot: display names, execId in title, named rows drop mono, archived hidden", () => {
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        expandedBots: ["pm"],
+      }),
+      baseEnv(),
+    );
+    const namedRow = findByData(tree, "data-worker-row", PR19_NAMED_ID);
+    assert.ok(namedRow, "named worker row rendered");
+    assert.equal(namedRow.props["title"], `月度预算开发 · ${PR19_NAMED_ID}`);
+    assert.ok(textOf(namedRow).includes("月度预算开发"));
+    const namedSpan = findSpanByText(namedRow, "月度预算开发");
+    assert.ok(namedSpan);
+    assert.ok(!(namedSpan.props["className"] as string).includes("mono"), "named rows drop the mono look");
+
+    const runningRow = findByData(tree, "data-worker-row", PR19_RUNNING_ID);
+    assert.ok(runningRow);
+    assert.equal(runningRow.props["title"], PR19_RUNNING_ID);
+    assert.ok(textOf(runningRow).includes(PR19_RUNNING_ID));
+
+    assert.equal(findByData(tree, "data-worker-row", PR19_ARCHIVED_ID), null, "archived hidden under Bot");
+    assert.ok(findByData(tree, "data-toggle-workers", "pm"), "chevron shown with unarchived executions");
+  });
+
+  it("sidebar under Workspace: display name + source-Bot tag; archived hidden; chevron absent when only archived", () => {
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        showBotSessions: true,
+      }),
+      baseEnv(),
+    );
+    const row = findByData(tree, "data-worker-session-row", PR19_NAMED_ID);
+    assert.ok(row, "worker session row rendered");
+    assert.ok(textOf(row).includes("月度预算开发"));
+    assert.equal(row.props["title"], `月度预算开发 · ${PR19_NAMED_ID}`);
+    assert.ok(findByClass(row, "wb-src-tag"), "source-Bot tag kept");
+    assert.equal(findByData(tree, "data-worker-session-row", PR19_ARCHIVED_ID), null);
+
+    const onlyArchived = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions().filter((e) => e.archivedAt != null)),
+        selection: { kind: "bot", botId: "pm" },
+        expandedBots: ["pm"],
+      }),
+      baseEnv(),
+    );
+    assert.equal(findByData(onlyArchived, "data-toggle-workers", "pm"), null, "no chevron without unarchived executions");
+    assert.equal(findByData(onlyArchived, "data-worker-row"), null);
+  });
+
+  it("breadcrumb + center header show the display name; header title carries execId", () => {
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "worker", botId: "pm", execId: PR19_NAMED_ID },
+      }),
+      baseEnv(),
+    );
+    const crumb = findByData(tree, "data-workbench-crumb");
+    assert.ok(crumb);
+    assert.ok(textOf(crumb).includes("月度预算开发"), "breadcrumb uses display name");
+    const title = findByClass(tree, "wb-ctx-title");
+    assert.ok(title);
+    assert.equal(textOf(title), "月度预算开发");
+    assert.equal(title.props["title"], `月度预算开发 · ${PR19_NAMED_ID}`);
+  });
+
+  it("task cards: title, role·status·model line (UUID-stripped), short id in meta when named, archive button only on terminal", () => {
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+      }),
+      baseEnv(),
+    );
+    const namedCard = findByData(tree, "data-task", PR19_NAMED_ID);
+    assert.ok(namedCard);
+    const namedText = textOf(namedCard);
+    assert.ok(namedText.includes("月度预算开发"), "card title is the display name");
+    assert.ok(namedText.includes("dev · 已完成 · workbuddy/hy4.1-flash"), "second line role·status·formatted model");
+    assert.ok(namedText.includes(PR19_NAMED_ID.slice(0, 13)), "short exec id shown in meta when named");
+    assert.ok(findByData(namedCard, "data-act-archive-worker", PR19_NAMED_ID), "archive button on terminal card");
+    assert.ok(findByData(namedCard, "data-act-open-worker", PR19_NAMED_ID));
+
+    const runningCard = findByData(tree, "data-task", PR19_RUNNING_ID);
+    assert.ok(runningCard);
+    const runningText = textOf(runningCard);
+    assert.ok(runningText.includes("research · 运行中"));
+    assert.doesNotMatch(runningText, /· null/, "absent model never renders null");
+    assert.equal(findByData(runningCard, "data-act-archive-worker", PR19_RUNNING_ID), null, "no archive button while active");
+    assert.ok(findByData(runningCard, "data-act-cancel-worker", PR19_RUNNING_ID), "active cards keep cancel");
+
+    assert.equal(findByData(tree, "data-task", PR19_ARCHIVED_ID), null, "archived excluded from active groups when collapsed");
+  });
+
+  it("tasks badge counts unarchived only; archived section collapsed by default, expands with 查看 / 接管 (zh + en)", () => {
+    const collapsed = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+      }),
+      baseEnv(),
+    );
+    const tab = findByData(collapsed, "data-insp-tab", "tasks");
+    assert.ok(tab);
+    assert.equal(textOf(findByClass(tab, "wb-n")), "2", "badge counts unarchived executions only");
+    const toggle = findByData(collapsed, "data-archived-tasks-toggle");
+    assert.ok(toggle, "archived section header rendered");
+    assert.equal(toggle.props["aria-expanded"], false, "collapsed by default");
+    assert.ok(textOf(toggle).includes(`已归档 (1)`));
+
+    const expanded = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+        archivedTasksExpanded: true,
+        locale: "en",
+      }),
+      baseEnv({ locale: "en" }),
+    );
+    const enToggle = findByData(expanded, "data-archived-tasks-toggle");
+    assert.ok(enToggle);
+    assert.equal(enToggle.props["aria-expanded"], true);
+    assert.ok(textOf(enToggle).includes("Archived (1)"));
+    const archivedCard = findByData(expanded, "data-task", PR19_ARCHIVED_ID);
+    assert.ok(archivedCard, "archived card rendered when expanded");
+    assert.ok((archivedCard.props["className"] as string).includes("archived"));
+    const archivedText = textOf(archivedCard);
+    assert.ok(archivedText.includes("旧子 Agent"));
+    assert.ok(archivedText.includes("acme/old-model"));
+    assert.ok(findByData(archivedCard, "data-act-open-worker", PR19_ARCHIVED_ID), "查看 / 接管 present (en: View / Take over)");
+    assert.equal(findByData(archivedCard, "data-act-archive-worker", PR19_ARCHIVED_ID), null, "no archive button on archived cards");
+  });
+
+  it("inline two-step confirmation: arm -> question + confirm/cancel (zh + en), handlers fire", () => {
+    const armed: Array<[string, string]> = [];
+    const confirmed: Array<[string, string]> = [];
+    let cancels = 0;
+    const env = baseEnv({
+      onArchiveDelegation: (botId, execId) => armed.push([botId, execId]),
+      onConfirmArchiveDelegation: (botId, execId) => confirmed.push([botId, execId]),
+      onCancelArchiveDelegation: () => {
+        cancels += 1;
+      },
+    });
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+        confirmingArchiveExecId: PR19_NAMED_ID,
+      }),
+      env,
+    );
+    const card = findByData(tree, "data-task", PR19_NAMED_ID);
+    assert.ok(card);
+    const confirmBox = findByData(card, "data-archive-confirm");
+    assert.ok(confirmBox, "inline confirmation armed on the card");
+    assert.equal(confirmBox.props["role"], "alert");
+    assert.ok(textOf(confirmBox).includes("归档这个子 Agent？"));
+    click(findByData(card, "data-act-archive-worker-confirm", PR19_NAMED_ID));
+    assert.deepEqual(confirmed, [["pm", PR19_NAMED_ID]]);
+    click(findByData(card, "data-act-archive-worker-cancel", PR19_NAMED_ID));
+    assert.equal(cancels, 1);
+    click(findByData(card, "data-act-archive-worker", PR19_NAMED_ID));
+    assert.deepEqual(armed, [["pm", PR19_NAMED_ID]]);
+
+    const enTree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+        confirmingArchiveExecId: PR19_NAMED_ID,
+        locale: "en",
+      }),
+      baseEnv({ locale: "en" }),
+    );
+    const enCard = findByData(enTree, "data-task", PR19_NAMED_ID);
+    assert.ok(enCard);
+    const enConfirm = findByData(enCard, "data-archive-confirm");
+    assert.ok(enConfirm);
+    assert.ok(textOf(enConfirm).includes("Archive this sub-agent?"));
+    assert.ok(textOf(findByData(enCard, "data-act-archive-worker-confirm", PR19_NAMED_ID) as Descriptor).includes("Archive"));
+  });
+
+  it("sidebar search matches name (and execId) but ignores archived rows", () => {
+    const byName = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        expandedBots: ["pm"],
+        search: "月度",
+      }),
+      baseEnv(),
+    );
+    assert.ok(findByData(byName, "data-worker-row", PR19_NAMED_ID), "name search surfaces the named row");
+
+    const byArchivedName = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(pr19Executions()),
+        selection: { kind: "bot", botId: "pm" },
+        expandedBots: ["pm"],
+        search: "旧子",
+      }),
+      baseEnv(),
+    );
+    assert.equal(findByData(byArchivedName, "data-worker-row", PR19_ARCHIVED_ID), null, "archived rows ignored by search");
+    assert.equal(findByData(byArchivedName, "data-worker-row"), null, "no worker rows match an archived-only name");
+  });
+
+  it("wrapper: archived-section expansion survives a refresh tick; archive confirm calls the UI bridge + notice", async () => {
+    const hooks = new FakeHooks();
+    const archiveCalls: Array<Record<string, unknown>> = [];
+    const plain: Plain = {
+      workbenchSnapshot: async () => pr19Snapshot(pr19Executions()),
+      readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "" }),
+      cognitionPanel: async () => COGNITION,
+      botHeader: async () => HEADER,
+      archiveDelegation: async (args) => {
+        archiveCalls.push(args);
+        return { execId: args["execId"] };
+      },
+    };
+    const deps = fakeDeps(hooks, plain, { locale: "zh", useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    render();
+    hooks.runEffects();
+    await flush();
+    let tree = render();
+    const toggle = findByData(tree, "data-archived-tasks-toggle");
+    assert.ok(toggle, "archived toggle rendered by wrapper");
+    assert.equal(toggle.props["aria-expanded"], false, "collapsed by default");
+    click(toggle);
+    tree = render();
+    assert.equal(findByData(tree, "data-archived-tasks-toggle")?.props["aria-expanded"], true, "expanded after tap");
+    assert.ok(findByData(tree, "data-task", PR19_ARCHIVED_ID), "archived card visible");
+
+    notifyWorkbenchRefresh();
+    hooks.runEffects();
+    await flush();
+    tree = render();
+    assert.equal(
+      findByData(tree, "data-archived-tasks-toggle")?.props["aria-expanded"],
+      true,
+      "expanded state survives the live-refresh tick",
+    );
+
+    // Archive flow: arm on the named card, confirm, bridge called, notice shown.
+    click(findByData(tree, "data-act-archive-worker", PR19_NAMED_ID));
+    tree = render();
+    assert.ok(findByData(tree, "data-act-archive-worker-confirm", PR19_NAMED_ID), "confirmation armed");
+    click(findByData(tree, "data-act-archive-worker-confirm", PR19_NAMED_ID));
+    await flush();
+    assert.deepEqual(archiveCalls, [{ botId: "pm", execId: PR19_NAMED_ID }]);
+    tree = render();
+    assert.ok(textOf(tree).includes("已归档子 Agent"), "zh archived notice shown");
   });
 });

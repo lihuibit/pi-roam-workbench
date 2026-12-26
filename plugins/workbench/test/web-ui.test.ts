@@ -340,8 +340,9 @@ function snapshotFixture(): WorkbenchSnapshot {
               updated_at: 1,
             } as never,
             executions: [
-              { execId: "exec-1", execSession: "sess-exec-1", role: "dev", status: "running", delivered: false, createdAt: 10 },
-              { execId: "exec-2", execSession: "sess-exec-2", role: "review", status: "done", delivered: true, createdAt: 5 },
+              { execId: "exec-1", execSession: "sess-exec-1", role: "dev", status: "running", delivered: false, createdAt: 10, name: null, model: null, archivedAt: null },
+              { execId: "exec-3", execSession: "sess-exec-3", role: "research", status: "done", delivered: true, createdAt: 1, name: "已归档子 Agent", model: null, archivedAt: 9999 },
+              { execId: "exec-2", execSession: "sess-exec-2", role: "review", status: "done", delivered: true, createdAt: 5, name: "复核专家", model: "acme/rev", archivedAt: null },
             ],
           },
         ],
@@ -372,6 +373,20 @@ describe("sidebar grouping", () => {
     const execs = findByProp(tree, "data-exec-status");
     assert.deepEqual(execs.map((entry) => entry.props["data-exec-status"]), ["running", "done"]);
     assert.ok(textOf(tree).includes("Zeta"), "session-less Bot still listed");
+  });
+
+  it("PR #19: legacy rail shows <display name> · <role> · <status>, hides archived, title carries execId", () => {
+    const tree = WorkbenchRailSection({ snapshot: snapshotFixture() }, env());
+    const text = textOf(tree);
+    assert.match(text, /复核专家 · review · done/);
+    assert.match(text, /exec-1 · dev · running/);
+    assert.doesNotMatch(text, /已归档子 Agent/, "archived executions hidden in the legacy rail");
+    const byExec = new Map(
+      findByProp(tree, "data-workbench-exec").map((entry) => [entry.props["data-workbench-exec"], entry]),
+    );
+    assert.equal(byExec.get("exec-2")?.props["title"], "复核专家 · exec-2");
+    assert.equal(byExec.get("exec-1")?.props["title"], "exec-1");
+    assert.equal(byExec.has("exec-3"), false, "archived exec not rendered");
   });
 
   it("renders nothing without a snapshot", () => {
