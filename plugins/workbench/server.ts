@@ -1579,25 +1579,19 @@ export class WorkbenchServer implements WorkbenchBridge {
       if (!runner && !this.resolveSessionHost()?.makeWorkspace) return null;
       // Pre-flight (PR #14 §1.2): no usable model — create NO session;
       // the deterministic fallback summary still segments the chat.
+      // (Segment fallbacks never arm the REFLECTION backoff — that is
+      // owned by the reflection caller/gate, §1.5.)
       const resolved = await this.resolveOneShotModel(bot).catch(() => null);
       if (resolved === null) {
-        this.noteReflectionNoModel(bot.botId, this.clockFn());
         return null;
       }
       const requestId = `segment:${bot.botId}:${randomUUID()}`;
       const prompt = buildChatSegmentPrompt(input);
-      try {
-        const text = runner
-          ? await runner({ bot, model: resolved.runnerModel, prompt, requestId })
-          : await this.runHostOneShot(bot, { model: resolved.hostModel, prompt, requestId });
-        if (text === null || text.trim().length === 0) return null;
-        return parseChatSegmentOneShotOutput(text);
-      } catch (error) {
-        if (WorkbenchServer.isNoModelError(error)) {
-          this.noteReflectionNoModel(bot.botId, this.clockFn());
-        }
-        throw error;
-      }
+      const text = runner
+        ? await runner({ bot, model: resolved.runnerModel, prompt, requestId })
+        : await this.runHostOneShot(bot, { model: resolved.hostModel, prompt, requestId });
+      if (text === null || text.trim().length === 0) return null;
+      return parseChatSegmentOneShotOutput(text);
     };
   }
 

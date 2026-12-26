@@ -155,6 +155,14 @@ export interface FakeSessionHost {
   makeWorkspaceCalls: MakeWorkspaceInput[];
   /** Session ids passed to `wakeSession` (QA Round 2 wake path). */
   wakeCalls: string[];
+  /**
+   * Scripted `sessionModelInfo` answers by session id (PR #14 §1):
+   * the session's currently selected model choice + optional real
+   * `contextWindow`. Absent entry = host cannot tell (`undefined`).
+   */
+  modelInfoBySession: Map<string, { choice: import("../host.ts").SessionModelChoice | null; contextWindow?: number | null | undefined } | undefined>;
+  /** Session ids passed to `archiveSession` (PR #14 §1.4 one-shot cleanup). */
+  archivedSessions: string[];
   /** Sessions created by `makeWorkspace`, by their exact workspace name. */
   sessionsByName: Map<string, string>;
   /** When set, `makeWorkspace` records the call then throws it (crash-before-create simulation). */
@@ -187,11 +195,15 @@ export function createFakeSessionHost(
   };
   const sessionsByName = new Map<string, string>();
   const wakeCalls: string[] = [];
+  const modelInfoBySession: FakeSessionHost["modelInfoBySession"] = new Map();
+  const archivedSessions: string[] = [];
   const fake: FakeSessionHost = {
     agents,
     controls,
     makeWorkspaceCalls,
     wakeCalls,
+    modelInfoBySession,
+    archivedSessions,
     sessionsByName,
     makeWorkspaceError: null,
     agentFor,
@@ -218,6 +230,12 @@ export function createFakeSessionHost(
       },
       wakeSession(sessionId: string): void {
         wakeCalls.push(sessionId);
+      },
+      async sessionModelInfo(sessionId: string) {
+        return modelInfoBySession.get(sessionId);
+      },
+      async archiveSession(sessionId: string): Promise<void> {
+        archivedSessions.push(sessionId);
       },
     },
   };
