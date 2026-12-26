@@ -353,7 +353,9 @@ describe("PR #15 Session panel Model row", () => {
     );
     const row = findByData(tree, "data-session-model");
     assert.ok(row, "session model value rendered");
-    assert.equal(textOf(row), selected);
+    // PR #16 §4: provider-UUID prefix stripped for display; full raw in title.
+    assert.equal(textOf(row), "workbuddy/hy4.1-flash");
+    assert.equal(row.props["title"], selected);
   });
 
   it("falls back to bot.mainModel for headers without effectiveModel, then (none)", () => {

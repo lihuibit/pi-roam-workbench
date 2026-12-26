@@ -423,7 +423,7 @@ export function formatHandoffPack(pack: Omit<HandoffPack, "text">): string {
   if (pack.epoch != null) headerParts.push(`epoch ${pack.epoch}`);
   const lines = (items: string[]): string[] => (items.length > 0 ? items : ["- （无）"]);
   const whereLines: string[] = [];
-  if (pack.part != null && pack.part > 1) whereLines.push(`- 上一段原文：memory_read part=${pack.part - 1}`);
+  if (pack.part != null && pack.part >= 1) whereLines.push(`- 上一段原文：memory_read part=${pack.part}`);
   if (pack.evidenceAnchors.length > 0) {
     whereLines.push(`- 证据事件：${pack.evidenceAnchors.map((id) => `[#e${id}]`).join(" ")}`);
   }

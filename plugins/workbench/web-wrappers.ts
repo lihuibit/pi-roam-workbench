@@ -1251,6 +1251,8 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const [pendingChecksDone, setPendingChecksDone] = useStateHook<readonly string[]>([]);
   // PR-12: cognition draft, pending-check drafts, timeline expansion cache.
   const [cognitionDraft, setCognitionDraft] = useStateHook<string | null>(null);
+  // PR #16: cognition view/edit toggle (view mode by default).
+  const [editingCognition, setEditingCognition] = useStateHook(false);
   const [pendingDrafts, setPendingDrafts] = useStateHook<Record<string, PendingCheckDraft>>({});
   const [expandedEpisodeIds, setExpandedEpisodeIds] = useStateHook<readonly number[]>([]);
   const [episodeEventsById, setEpisodeEventsById] = useStateHook<Record<number, EventRecord[]>>({});
@@ -1311,6 +1313,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       setProfileDraft(null);
       setConventionLayer("bot");
       setCognitionDraft(null);
+      setEditingCognition(false);
       setPendingDrafts({});
       setExpandedEpisodeIds([]);
       setEpisodeEventsById({});
@@ -1370,6 +1373,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   };
 
   const selectBot = (botId: string): void => {
+    setEditingCognition(false);
     setConfirmingArchiveFor(null);
     const view = findBotView(botId);
     if (view === null) return;
@@ -1386,6 +1390,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   };
 
   const selectAgentByRecord = (sessionRecordId: string): void => {
+    setEditingCognition(false);
     setSelection({ kind: "agent", workspaceId: agentRecord?.workspaceId ?? "", sessionRecordId });
     // Resolve the owning workspace from the snapshot (selection carries it
     // for breadcrumb/context; `selectedAgentSession` matches by record id).
@@ -1549,6 +1554,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   const saveCognitionManual = (botId: string, content: string): void => {
     void runGuarded(async () => {
       await callUi(plain, "saveCognition", { botId, content });
+      setEditingCognition(false);
       setCognitionDraft(null);
       setNotice(m.cognitionSavedMsg);
       refresh();
@@ -1666,6 +1672,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
   };
 
   const selectWorkspace = (workspaceId: string): void => {
+    setEditingCognition(false);
     setConfirmingArchiveFor(null);
     setSelection({ kind: "workspace", workspaceId });
     setWsFilter(workspaceId);
@@ -1712,6 +1719,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
     } else if (id === "edit-conventions") {
       setInspectorOpen(true);
       setInspTab("memory");
+      setEditingCognition(false);
       setMemTab("conv");
     } else if (id === "open-tasks" || id === "open-memory" || id === "open-session") {
       setInspectorOpen(true);
@@ -1858,6 +1866,7 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       selectedHistoryName,
       pendingChecksDone,
       cognitionDraft,
+      editingCognition,
       pendingDrafts,
       expandedEpisodeIds,
       episodeEventsById,
@@ -1897,7 +1906,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         setModalValues(initialWorkbenchAppModalValues);
       },
       onSelectBot: selectBot,
-      onSelectWorker: (botId, execId) => setSelection({ kind: "worker", botId, execId }),
+      onSelectWorker: (botId, execId) => {
+        setEditingCognition(false);
+        setSelection({ kind: "worker", botId, execId });
+      },
       onSelectAgentSession: selectAgentByRecord,
       onArchiveAgentSession: requestArchiveAgent,
       onConfirmArchive: confirmArchiveAgent,
@@ -1914,7 +1926,10 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
         ),
       onMode: openMode,
       onInspTab: setInspTab,
-      onMemTab: setMemTab,
+      onMemTab: (tab) => {
+        setEditingCognition(false);
+        setMemTab(tab);
+      },
       onToggleInspector: () => setInspectorOpen(!inspectorOpen),
       onToggleTheme: () => setTheme(theme === "dark" ? "light" : "dark"),
       onSetLocale: setLocaleAndPersist,
@@ -1943,6 +1958,11 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
       onRollbackCognition: rollbackCognition,
       onCognitionDraft: (content) => setCognitionDraft(content),
       onSaveCognition: saveCognitionManual,
+      onStartEditCognition: () => setEditingCognition(true),
+      onCancelEditCognition: () => {
+        setEditingCognition(false);
+        setCognitionDraft(null);
+      },
       onPendingDraft: (checkId, patch) => {
         const next: PendingCheckDraft = {
           ...pendingDrafts[checkId],

@@ -218,8 +218,13 @@ const en = {
   proposedConvention: "Proposed convention",
   conflictSuspect: "Possible conflict",
   evidenceLabel: "Evidence",
+  edit: "Edit",
   editCognition: "Edit cognition",
   saveCognition: "Save cognition",
+  episodeKindChatSegment: "Chat segment",
+  episodeKindAgentRun: "Agent run",
+  reflectionReasonNoModel: "No model available",
+  reflectionReasonNoNewEvents: "Up to date",
   episodeTimelineTitle: "Episode timeline",
   reflectionStatusTitle: "Reflection status",
   reflectNow: "Reflect now",
@@ -441,8 +446,13 @@ const zh: Record<keyof typeof en, string> = {
   proposedConvention: "约定提案",
   conflictSuspect: "疑似冲突",
   evidenceLabel: "证据来源",
+  edit: "编辑",
   editCognition: "编辑认知",
   saveCognition: "保存认知",
+  episodeKindChatSegment: "对话片段",
+  episodeKindAgentRun: "执行记录",
+  reflectionReasonNoModel: "未配置可用模型",
+  reflectionReasonNoNewEvents: "暂无新事件",
   episodeTimelineTitle: "阶段时间线",
   reflectionStatusTitle: "整理状态",
   reflectNow: "立即整理",
@@ -552,5 +562,36 @@ export function rolloverReasonLabel(
       return m.rolloverReasonModelSwitch;
     default:
       return "";
+  }
+}
+
+/**
+ * Localized suffix for a reflection status reason, or `null` when the
+ * suffix would be redundant/empty and should be omitted (so a running
+ * reflection cleanly shows just `运行中` / `Running`). Known built-in
+ * reasons are localized; unknown error strings pass through verbatim.
+ */
+export function formatReflectionReason(
+  status: string,
+  reason: string | null | undefined,
+  m: (typeof messages)[MessageLocale],
+): string | null {
+  if (typeof reason !== "string" || reason.trim().length === 0) return null;
+  const lower = reason.trim().toLowerCase();
+  if (status === "running" && lower === "reflection in progress") return null;
+  if (lower === "no_model" || lower === "no model configured") return m.reflectionReasonNoModel;
+  if (lower === "no new events" || lower === "up to date") return m.reflectionReasonNoNewEvents;
+  return reason;
+}
+
+/** Localized label for an episode kind; unknown kinds pass through unchanged. */
+export function episodeKindLabel(kind: string, m: (typeof messages)[MessageLocale]): string {
+  switch (kind) {
+    case "chat_segment":
+      return m.episodeKindChatSegment;
+    case "agent_run":
+      return m.episodeKindAgentRun;
+    default:
+      return kind;
   }
 }

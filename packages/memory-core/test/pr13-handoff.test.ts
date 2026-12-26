@@ -36,7 +36,7 @@ describe("PR-13 handoff pack structure", () => {
     }
     assert.match(pack.text, /\[#e1180\]/);
     assert.match(pack.text, /exec-3f2a/);
-    assert.match(pack.text, /memory_read part=2/);
+    assert.match(pack.text, /memory_read part=3/);
     assert.match(pack.text, /memory_search/);
     // Verbatim: each layer's exact file text appears byte-for-byte.
     for (const layer of [LAYERS.global, LAYERS.workspace, LAYERS.bot]) {
