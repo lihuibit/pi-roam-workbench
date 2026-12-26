@@ -30,6 +30,7 @@ import {
   filterWorkbenchPaletteItems,
   formatLocalTimestamp,
   workbenchBotCountLabel,
+  workbenchTimeLabel,
   initialWorkbenchAppModalValues,
   workbenchPaletteItems,
   type WorkbenchAppEnv,
@@ -1735,6 +1736,7 @@ function pr19Executions(): WorkbenchSnapshot["workspaces"][number]["bots"][numbe
       status: "done",
       delivered: true,
       createdAt: 1_700_000_200_000,
+      endedAt: 1_700_000_250_000,
       name: "月度预算开发",
       model: "e699d1ae-2b95-52c9-b40d-5dc12ecea75e/workbuddy/hy4.1-flash",
       archivedAt: null,
@@ -1746,6 +1748,7 @@ function pr19Executions(): WorkbenchSnapshot["workspaces"][number]["bots"][numbe
       status: "running",
       delivered: false,
       createdAt: 1_700_000_100_000,
+      endedAt: null,
       name: null,
       model: null,
       archivedAt: null,
@@ -1757,6 +1760,7 @@ function pr19Executions(): WorkbenchSnapshot["workspaces"][number]["bots"][numbe
       status: "done",
       delivered: true,
       createdAt: 1_700_000_000_000,
+      endedAt: 1_700_000_150_000,
       name: "旧子 Agent",
       model: "acme/old-model",
       archivedAt: 1_700_000_300_000,
@@ -1909,6 +1913,15 @@ describe("PR #19 UI: sub-agent names + archiving", () => {
     const archivedText = textOf(archivedCard);
     assert.ok(archivedText.includes("旧子 Agent"));
     assert.ok(archivedText.includes("acme/old-model"));
+    // PR #20: archived cards show completion (endedAt), not archive time.
+    assert.ok(
+      archivedText.includes(workbenchTimeLabel(1_700_000_150_000)),
+      "archived card renders endedAt (completion time)",
+    );
+    assert.ok(
+      !archivedText.includes(workbenchTimeLabel(1_700_000_300_000)),
+      "archived card must not render archivedAt",
+    );
     assert.ok(findByData(archivedCard, "data-act-open-worker", PR19_ARCHIVED_ID), "查看 / 接管 present (en: View / Take over)");
     assert.equal(findByData(archivedCard, "data-act-archive-worker", PR19_ARCHIVED_ID), null, "no archive button on archived cards");
   });
@@ -2038,5 +2051,100 @@ describe("PR #19 UI: sub-agent names + archiving", () => {
     assert.deepEqual(archiveCalls, [{ botId: "pm", execId: PR19_NAMED_ID }]);
     tree = render();
     assert.ok(textOf(tree).includes("已归档子 Agent"), "zh archived notice shown");
+  });
+
+  it("archived card without endedAt falls back to createdAt (never archivedAt)", () => {
+    const executions = pr19Executions()
+      .filter((e) => e.archivedAt != null)
+      .map((e) => ({ ...e, endedAt: null }));
+    const tree = WorkbenchApp(
+      baseProps({
+        snapshot: pr19Snapshot(executions),
+        selection: { kind: "bot", botId: "pm" },
+        inspTab: "tasks",
+        archivedTasksExpanded: true,
+      }),
+      baseEnv(),
+    );
+    const archivedCard = findByData(tree, "data-task", PR19_ARCHIVED_ID);
+    assert.ok(archivedCard, "archived card rendered");
+    const text = textOf(archivedCard);
+    assert.ok(text.includes(workbenchTimeLabel(1_700_000_000_000)), "falls back to createdAt label");
+    assert.ok(
+      !text.includes(workbenchTimeLabel(1_700_000_300_000)),
+      "archivedAt label never rendered",
+    );
+  });
+
+  it("wrapper: switching to a Workspace Agent session clears the armed sub-agent archive confirmation", async () => {
+    const hooks = new FakeHooks();
+    let agentPresent = true;
+    const withAgent = (): WorkbenchSnapshot => {
+      const snapshot = pr19Snapshot(pr19Executions());
+      snapshot.workspaces[0]!.agentSessions = [
+        {
+          sessionRecordId: "as-1",
+          workspaceId: "ws-a",
+          sessionId: "sess-as1",
+          title: "Agent One",
+          status: "active",
+          createdAt: 1_700_000_100_000,
+          handedOffToBotId: null,
+        },
+      ];
+      return snapshot;
+    };
+    const plain: Plain = {
+      workbenchSnapshot: async () => (agentPresent ? withAgent() : pr19Snapshot(pr19Executions())),
+      readLayeredConventions: async () => ({ botId: "pm", workspaceId: "ws-a", global: "", workspace: "", bot: "" }),
+      cognitionPanel: async () => COGNITION,
+      botHeader: async () => HEADER,
+    };
+    const deps = fakeDeps(hooks, plain, { locale: "zh", useRegistry: () => [] });
+    const render = (): unknown => {
+      hooks.beginRender();
+      return WorkbenchAppWrapper({}, deps);
+    };
+    const settle = async (): Promise<void> => {
+      hooks.runEffects();
+      await flush();
+    };
+
+    render();
+    await settle();
+    let tree = render();
+    // Arm the sub-agent archive confirmation on the named task card.
+    click(findByData(tree, "data-act-archive-worker", PR19_NAMED_ID));
+    tree = render();
+    assert.ok(
+      findByData(tree, "data-act-archive-worker-confirm", PR19_NAMED_ID),
+      "confirmation armed on the Bot task card",
+    );
+
+    // Switch to the Workspace Agent session: selectAgentByRecord must
+    // clear the armed confirmation.
+    click(findByData(tree, "data-agent-session-row", "as-1"));
+    tree = render();
+    await settle();
+    tree = render();
+    assert.equal(
+      findByData(tree, "data-act-archive-worker-confirm"),
+      null,
+      "no confirmation shown while the Agent session is selected",
+    );
+
+    // The Agent session disappears from the snapshot, so effective
+    // selection falls back to the Bot WITHOUT any select handler
+    // running — the formerly armed confirmation must stay cleared.
+    agentPresent = false;
+    notifyWorkbenchRefresh();
+    await settle();
+    tree = render();
+    assert.ok(findByData(tree, "data-task", PR19_NAMED_ID), "Bot task card visible again after fallback");
+    assert.equal(
+      findByData(tree, "data-act-archive-worker-confirm"),
+      null,
+      "stale archive confirmation was cleared by selectAgentByRecord",
+    );
   });
 });

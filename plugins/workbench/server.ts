@@ -141,6 +141,7 @@ import {
 } from "./host.ts";
 import {
   createPiRoamSessionHost,
+  isReleasedHandleError,
   normalizeSessionModelChoice,
   piRoamEnvironmentsPeer,
   piRoamServerPeer,
@@ -148,6 +149,8 @@ import {
   ServerRuntimeToken,
   type PiRoamServerRuntimeValue,
 } from "./piroam-host.ts";
+
+export { isReleasedHandleError } from "./piroam-host.ts";
 import { rolloverReasonCode } from "./messages.ts";
 import { workbenchPlugin } from "./plugin.ts";
 import { WorkbenchStore } from "./store.ts";
@@ -322,6 +325,31 @@ export class ReflectionNoModelError extends Error {
   ) {
     super(message);
     this.name = "ReflectionNoModelError";
+  }
+}
+
+/**
+ * PR #20: every registered session host is gone (released) — a
+ * DIFFERENT failure from "no model": no alive host remains to even
+ * ask for a model or make a session. Idle reflection records this
+ * reason verbatim as `failed` (cursor untouched, NO `no_model`
+ * backoff armed) and retries on the next tick, so a later-registered
+ * alive host succeeds then. `code: "released"` keeps
+ * `isReleasedHandleError` true for this error wherever it surfaces.
+ */
+export const SESSION_HOST_UNAVAILABLE_REASON = "session host unavailable (released); will retry";
+
+export class SessionHostUnavailableError extends Error {
+  readonly reason = SESSION_HOST_UNAVAILABLE_REASON;
+  readonly code = "released";
+  constructor(cause?: unknown) {
+    // The message IS the recorded reflection reason — keep it exact;
+    // the underlying released error rides along as `cause` instead.
+    super(SESSION_HOST_UNAVAILABLE_REASON);
+    this.name = "SessionHostUnavailableError";
+    if (cause !== undefined) {
+      (this as { cause?: unknown }).cause = cause;
+    }
   }
 }
 
@@ -934,6 +962,20 @@ export class WorkbenchServer implements WorkbenchBridge {
    * that instance in a cache — dead entries are pruned on resolution.
    */
   private readonly activeSessionHosts = new Set<SessionHost>();
+  /**
+   * PR #20 "known dead" marks: hosts that failed with a
+   * released-handle error (or were pruned as not alive). A poisoned
+   * host is NEVER handed out again — WeakSet so dead instances do
+   * not leak. Liveness (`isAlive()` observing the released `Things`
+   * reference state) is only an optimisation: this mark is the
+   * correctness backstop when detection misses a release and the
+   * first real call on the host rejects with `released`.
+   */
+  private readonly poisonedHosts = new WeakSet<SessionHost>();
+  /** Whether any session host is known released (pruned or poisoned) this process. */
+  private sawReleasedSessionHost = false;
+  /** Released-host rotation diagnostic recorded during the current reconciliation sweep. */
+  private reconcileReleasedDiagnostic: Error | null = null;
   private readonly stewardModelCallback: StewardModelCallback | undefined;
   private readonly contextUsage: BotContextUsageSource | undefined;
   private readonly contextWindowTokens: WorkbenchServerOptions["contextWindowTokens"];
@@ -1082,8 +1124,146 @@ export class WorkbenchServer implements WorkbenchBridge {
   /** Drop registered hosts whose `PartSelf` liveness probe reports released. */
   private pruneDeadSessionHosts(): void {
     for (const host of this.activeSessionHosts) {
-      if (!sessionHostIsAlive(host)) this.activeSessionHosts.delete(host);
+      if (this.poisonedHosts.has(host) || !sessionHostIsAlive(host)) {
+        this.activeSessionHosts.delete(host);
+        this.sawReleasedSessionHost = true;
+      }
     }
+  }
+
+  /**
+   * PR #20: mark `host` known-dead after it failed with a
+   * released-handle error. The host is pruned from the registered
+   * set and, via the poison mark, is never handed out again by any
+   * resolution path (per-call pin included) on this server.
+   */
+  private poisonSessionHost(host: SessionHost): void {
+    this.poisonedHosts.add(host);
+    this.activeSessionHosts.delete(host);
+    this.sawReleasedSessionHost = true;
+  }
+
+  /** Whether a host is usable right now: not poisoned and its liveness probe (if any) agrees. */
+  private hostIsUsable(host: SessionHost): boolean {
+    return !this.poisonedHosts.has(host) && sessionHostIsAlive(host);
+  }
+
+  /** Whether any session host is known to have been released (pruned dead or poisoned). */
+  private hasKnownDeadSessionHost(): boolean {
+    return this.sawReleasedSessionHost;
+  }
+
+  /**
+   * Every currently usable host for BACKGROUND work, newest first
+   * and de-duplicated: registered per-instance hosts, then the
+   * configured supplier/fixed host when it is a different host.
+   * Dead/poisoned registered hosts are pruned as a side effect (and
+   * remembered, so "all hosts dead" stays distinguishable from
+   * "no host was ever configured"). The per-call host is NOT
+   * included here — background enumeration is only for callers
+   * outside any RPC context; `withAliveSessionHost` handles the
+   * pinned case separately.
+   */
+  private aliveSessionHostCandidates(): SessionHost[] {
+    const candidates: SessionHost[] = [];
+    const seen = new Set<SessionHost>();
+    const offer = (host: SessionHost | undefined): void => {
+      if (host === undefined || seen.has(host)) return;
+      seen.add(host);
+      candidates.push(host);
+    };
+    const registered = [...this.activeSessionHosts].reverse();
+    for (const host of registered) {
+      if (this.poisonedHosts.has(host) || !sessionHostIsAlive(host)) {
+        this.activeSessionHosts.delete(host);
+        this.sawReleasedSessionHost = true;
+        continue;
+      }
+      offer(host);
+    }
+    const option = this.sessionHostOption;
+    if (typeof option === "function") {
+      let supplied: SessionHost | undefined;
+      try {
+        supplied = (option as () => SessionHost | undefined)();
+      } catch (error) {
+        // A throwing supplier (released instance) yields no candidate;
+        // a released throw is remembered as a known-dead host.
+        if (isReleasedHandleError(error)) this.sawReleasedSessionHost = true;
+        supplied = undefined;
+      }
+      if (supplied !== undefined) {
+        if (this.hostIsUsable(supplied)) offer(supplied);
+        else this.sawReleasedSessionHost = true;
+      }
+    } else if (option !== undefined) {
+      if (this.hostIsUsable(option)) offer(option);
+      else this.sawReleasedSessionHost = true;
+    }
+    return candidates;
+  }
+
+  /**
+   * Run `operation` against an alive session host, rotating past
+   * released hosts (PR #20). This is the ONLY host-selection path
+   * background work (timers, sweeps, startup recovery — anything
+   * outside an RPC context) should use:
+   * - Inside `runWithSessionHost(...)` (a manual RPC) the calling
+   *   instance's host is used UNCHANGED, exactly once; a released
+   *   failure there still poisons the host for future calls but is
+   *   never retried on another host.
+   * - Outside any RPC, hosts are tried newest-first, once per
+   *   distinct host: a released-handle failure poisons that host
+   *   and the operation retries on the next alive host. A
+   *   non-released error is NEVER retried.
+   * - When no host succeeds: `SessionHostUnavailableError` if
+   *   hosts are known released/dead, otherwise a plain
+   *   "No session host configured" error (headless servers that
+   *   never had a host keep their historical behaviour).
+   * `options.onReleased` fires per released failure (diagnostics).
+   */
+  private async withAliveSessionHost<T>(
+    operation: (host: SessionHost) => Promise<T>,
+    options?: { onReleased?: (error: unknown, host: SessionHost) => void },
+  ): Promise<T> {
+    const perCall = sessionHostContext.getStore();
+    if (perCall) {
+      try {
+        return await operation(perCall);
+      } catch (error) {
+        if (isReleasedHandleError(error)) {
+          this.poisonSessionHost(perCall);
+          options?.onReleased?.(error, perCall);
+        }
+        throw error;
+      }
+    }
+    const tried = new Set<SessionHost>();
+    let lastReleased: unknown;
+    let sawReleased = false;
+    for (;;) {
+      const candidates = this.aliveSessionHostCandidates().filter((host) => !tried.has(host));
+      if (candidates.length === 0) break;
+      const host = candidates[0] as SessionHost;
+      tried.add(host);
+      try {
+        return await this.runWithSessionHost(host, () => operation(host));
+      } catch (error) {
+        if (!isReleasedHandleError(error)) throw error;
+        sawReleased = true;
+        lastReleased = error;
+        this.poisonSessionHost(host);
+        options?.onReleased?.(error, host);
+        // Defensive bound: distinct hosts are finite in every real
+        // registry, but a fabricating supplier must not spin forever.
+        if (tried.size >= 100) break;
+        continue;
+      }
+    }
+    if (sawReleased || this.hasKnownDeadSessionHost()) {
+      throw new SessionHostUnavailableError(lastReleased);
+    }
+    throw new Error("No session host configured");
   }
 
   /**
@@ -1092,27 +1272,19 @@ export class WorkbenchServer implements WorkbenchBridge {
    * alive registered per-instance host (background timers), then the
    * configured supplier/fixed host. A released instance's host is
    * never returned when any alive alternative exists.
+   *
+   * PR #20: the per-call host is PINNED — a manual RPC uses its
+   * calling instance's host unchanged even when that host's liveness
+   * probe already reads dead (its own calls then surface the
+   * released error, and the failure poisons it). Poisoned hosts are
+   * the one exception: a known-dead host is never handed out again.
+   * Background callers that need rotation use
+   * `withAliveSessionHost`, not this resolver.
    */
   resolveSessionHost(): SessionHost | undefined {
     const perCall = sessionHostContext.getStore();
-    if (perCall && sessionHostIsAlive(perCall)) return perCall;
-    const registered = [...this.activeSessionHosts].reverse();
-    for (const host of registered) {
-      if (sessionHostIsAlive(host)) return host;
-      this.activeSessionHosts.delete(host);
-    }
-    const option = this.sessionHostOption;
-    if (typeof option === "function") {
-      try {
-        const supplied = (option as () => SessionHost | undefined)();
-        if (supplied && sessionHostIsAlive(supplied)) return supplied;
-      } catch {
-        // A throwing supplier (released instance) falls through to none.
-      }
-      return undefined;
-    }
-    if (option && sessionHostIsAlive(option)) return option;
-    return undefined;
+    if (perCall && !this.poisonedHosts.has(perCall)) return perCall;
+    return this.aliveSessionHostCandidates()[0];
   }
 
   /** The currently resolvable session host (diagnostics/tests); same rules as call-time resolution. */
@@ -1200,17 +1372,35 @@ export class WorkbenchServer implements WorkbenchBridge {
     const result: StartupRecoveryResult = { disabled: [], failed: [], missing: [] };
     for (const bot of this.store.listBots()) {
       if (bot.sessionId === null) continue;
+      // PR #20: startup recovery is background work (a constructor
+      // microtask, outside any RPC) — rotate past a released newest
+      // host to the next alive one instead of failing this Bot.
       try {
         this.memoryFor(bot.botId);
-        const sessionHost = this.resolveSessionHost();
-        const agent = sessionHost?.sessionAgent?.(bot.sessionId);
-        const conversation = sessionHost?.primaryConversationKey?.(bot.sessionId);
-        if (!agent || conversation === undefined) {
-          result.missing.push(bot.botId);
-          continue;
+        const sessionId = bot.sessionId;
+        let outcome: "disabled" | "missing";
+        try {
+          outcome = await this.withAliveSessionHost(async (sessionHost) => {
+            const agent = sessionHost.sessionAgent?.(sessionId);
+            const conversation = sessionHost.primaryConversationKey?.(sessionId);
+            if (!agent || conversation === undefined) return "missing" as const;
+            await agent.setCompaction({ conversation, compaction: { enabled: false } });
+            return "disabled" as const;
+          });
+        } catch (error) {
+          if (
+            !(error instanceof SessionHostUnavailableError) &&
+            errorMessage(error) === "No session host configured"
+          ) {
+            // Headless server that never had a host: historical
+            // `missing` outcome, not a failure.
+            outcome = "missing";
+          } else {
+            throw error;
+          }
         }
-        await agent.setCompaction({ conversation, compaction: { enabled: false } });
-        result.disabled.push(bot.sessionId);
+        if (outcome === "disabled") result.disabled.push(sessionId);
+        else result.missing.push(bot.botId);
       } catch (error) {
         result.failed.push({
           botId: bot.botId,
@@ -1376,25 +1566,59 @@ export class WorkbenchServer implements WorkbenchBridge {
   /**
    * The bound session's `sessionModelInfo` read once, safely (PR #15):
    * `undefined` when the host cannot tell, has no bound session, or the
-   * read throws — callers fall back down their own chains and never
-   * fabricate a model/window from an unreadable host.
+   * read throws a non-released error — callers fall back down their own
+   * chains and never fabricate a model/window from an unreadable host.
+   *
+   * PR #20: the read goes through `withAliveSessionHost`, so a
+   * released newest host is poisoned and the read rotates to the
+   * next alive host. If every host is released it throws
+   * `SessionHostUnavailableError` (and a pinned per-call host's
+   * released error rethrows as-is) — callers for which "no host" is
+   * a legitimate fallback (window reads, headers) catch that and
+   * degrade to `undefined`; callers where conflating it with "no
+   * model" would be wrong (one-shot/delegation model resolution)
+   * let it propagate.
    */
   private async sessionModelInfoFor(
     bot: BotRecord,
+    options?: { onReleased?: (error: unknown, host: SessionHost) => void },
   ): Promise<
     { choice: SessionModelChoice | null; contextWindow?: number | null | undefined } | undefined
   > {
-    const host = this.resolveSessionHost();
-    if (!host?.sessionModelInfo || bot.sessionId === null) return undefined;
+    if (bot.sessionId === null) return undefined;
+    const sessionId = bot.sessionId;
     try {
-      return await host.sessionModelInfo(bot.sessionId);
-    } catch {
+      return await this.withAliveSessionHost(
+        async (host) => {
+          if (!host.sessionModelInfo) return undefined;
+          return await host.sessionModelInfo(sessionId);
+        },
+        options,
+      );
+    } catch (error) {
+      if (error instanceof SessionHostUnavailableError || isReleasedHandleError(error)) {
+        throw error;
+      }
+      // No host at all, or a non-released read failure: "cannot tell".
       return undefined;
     }
   }
 
   private async hostModelContextWindow(bot: BotRecord): Promise<number | undefined> {
-    const info = await this.sessionModelInfoFor(bot);
+    let info: Awaited<ReturnType<WorkbenchServer["sessionModelInfoFor"]>>;
+    try {
+      info = await this.sessionModelInfoFor(bot, {
+        onReleased: (error) => {
+          this.lastIdleSweepError = new Error(
+            `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+          );
+        },
+      });
+    } catch {
+      // All hosts released: the window falls back down the caller's
+      // chain exactly as an unreadable host-selection read did.
+      return undefined;
+    }
     const window = info?.contextWindow;
     return window != null && Number.isFinite(window) && window > 0 ? Math.floor(window) : undefined;
   }
@@ -1655,7 +1879,28 @@ export class WorkbenchServer implements WorkbenchBridge {
       // proceeds. Manual passes never reach this gate.
       const backoffUntil = this.reflectionNoModelBackoffUntil.get(botId);
       if (backoffUntil !== undefined && nowMs < backoffUntil) {
-        const resolved = await this.resolveOneShotModel(bot).catch(() => null);
+        let resolved: Awaited<ReturnType<WorkbenchServer["resolveOneShotModel"]>>;
+        try {
+          resolved = await this.resolveOneShotModel(bot);
+        } catch (error) {
+          if (error instanceof SessionHostUnavailableError) {
+            // PR #20: all hosts released behind the backoff — record
+            // the unavailable failure (cursor untouched) instead of
+            // leaving the stale no_model status standing. The old
+            // backoff is neither armed anew nor cleared by this.
+            this.lastMemoryLoopError = error;
+            try {
+              memory.recordReflectionStatus({
+                status: "failed",
+                reason: SESSION_HOST_UNAVAILABLE_REASON,
+              });
+            } catch {
+              // Best-effort status write; the view below reports truth.
+            }
+            return await this.reflectionStatusViewFor(bot, memory);
+          }
+          resolved = null;
+        }
         if (!resolved) {
           return await this.reflectionStatusViewFor(bot, memory);
         }
@@ -1747,18 +1992,40 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (fromName !== null) {
       return { hostModel: fromName, runnerModel: fromName, label: fromName };
     }
-    const host = this.resolveSessionHost();
-    if (host?.sessionModelInfo && bot.sessionId !== null) {
-      try {
-        const info = await host.sessionModelInfo(bot.sessionId);
-        const choice = normalizeSessionModelChoice(info?.choice);
-        if (choice !== null) {
-          const runnerModel = `${choice.provider}/${choice.model}`;
-          return { hostModel: choice, runnerModel, label: runnerModel };
-        }
-      } catch {
-        // An unreadable host selection is "no model from this source",
-        // never a fabricated one: fall through to the pre-flight null.
+    let info: Awaited<ReturnType<WorkbenchServer["sessionModelInfoFor"]>>;
+    try {
+      info = await this.sessionModelInfoFor(bot, {
+        onReleased: (error) => {
+          this.lastMemoryLoopError = new Error(
+            `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+          );
+        },
+      });
+    } catch (error) {
+      // PR #20: "no alive host" is NOT "no model" — every host is
+      // released, so there is nobody to ask for the session's
+      // selected model. Surface the unavailable failure (callers
+      // record `failed` with the unavailable reason and arm NO
+      // `no_model` backoff) instead of swallowing it into `null`.
+      if (error instanceof SessionHostUnavailableError || isReleasedHandleError(error)) {
+        throw new SessionHostUnavailableError(error);
+      }
+      info = undefined;
+    }
+    const choice = normalizeSessionModelChoice(info?.choice);
+    if (choice !== null) {
+      const runnerModel = `${choice.provider}/${choice.model}`;
+      return { hostModel: choice, runnerModel, label: runnerModel };
+    }
+    // No usable choice from an ALIVE host (or no host was ever
+    // configured): the historical pre-flight `null` ("no model").
+    // But when no alive host remains and released hosts are known,
+    // the honest answer is unavailable, not no_model — including
+    // the pinned per-call case where the calling host itself was
+    // just poisoned by its released read above.
+    if (!sessionHostContext.getStore()) {
+      if (this.aliveSessionHostCandidates().length === 0 && this.hasKnownDeadSessionHost()) {
+        throw new SessionHostUnavailableError();
       }
     }
     return null;
@@ -1827,7 +2094,17 @@ export class WorkbenchServer implements WorkbenchBridge {
       // Every pass (manual included) resolves fresh here; the
       // `no_model` backoff only ever gates IDLE passes, enforced in
       // `runMemoryLoopOnce` before this caller is built.
-      const resolved = await this.resolveOneShotModel(bot).catch(() => null);
+      let resolved: Awaited<ReturnType<WorkbenchServer["resolveOneShotModel"]>>;
+      try {
+        resolved = await this.resolveOneShotModel(bot);
+      } catch (error) {
+        // PR #20: no alive host (all released) is NOT no_model — the
+        // engine records this exact reason as `failed`, the cursor
+        // stays put, and NO backoff is armed, so the next tick (with
+        // a newly registered alive host) retries immediately.
+        if (error instanceof SessionHostUnavailableError) throw error;
+        resolved = null;
+      }
       if (resolved === null) {
         // Headless with neither host nor runner AND no model anywhere:
         // still the explicit `no_model` failure with NO session made
@@ -1854,6 +2131,15 @@ export class WorkbenchServer implements WorkbenchBridge {
   ): Promise<ReflectionModelOutput | null> {
     const runner = this.runReflectionOneShotOption;
     if (!runner && !this.resolveSessionHost()?.makeWorkspace) {
+      // PR #20: a model resolved but every host is released — that
+      // is "session host unavailable", not a headless skip: fail
+      // with the unavailable reason (no backoff, cursor untouched)
+      // so the next tick retries once an alive host registers.
+      // (A server that never had a host keeps the historical
+      // headless `skipped`-from-null behaviour below.)
+      if (!sessionHostContext.getStore() && this.hasKnownDeadSessionHost()) {
+        throw new SessionHostUnavailableError();
+      }
       // A model resolved but no host/runner can execute it headlessly:
       // the engine records `skipped` from this null, cursor untouched.
       // (With a host present this branch is unreachable.)
@@ -1886,8 +2172,40 @@ export class WorkbenchServer implements WorkbenchBridge {
     bot: BotRecord,
     input: { model: string | SessionModelChoice | null; prompt: string; requestId: string },
   ): Promise<string | null> {
-    const host = this.resolveSessionHost();
-    if (!host?.makeWorkspace) return null;
+    // PR #20: run against an alive host with released-host rotation
+    // (background) — a manual per-call host stays pinned inside
+    // `withAliveSessionHost`. No-host-ever keeps the historical
+    // `null` (headless skip); known-dead hosts surface as
+    // `SessionHostUnavailableError` from the helper instead.
+    try {
+      return await this.withAliveSessionHost(
+        (host) => this.runHostOneShotWithHost(bot, input, host),
+        {
+          onReleased: (error) => {
+            this.lastMemoryLoopError = new Error(
+              `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+            );
+          },
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "No session host configured"
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** One one-shot attempt pinned to `host` (rotation lives in `runHostOneShot`). */
+  private async runHostOneShotWithHost(
+    bot: BotRecord,
+    input: { model: string | SessionModelChoice | null; prompt: string; requestId: string },
+    host: SessionHost,
+  ): Promise<string | null> {
+    if (!host.makeWorkspace) return null;
     if (typeof host.sessionControl !== "function") {
       throw new Error("Reflection one-shot unavailable: session host has no session control");
     }
@@ -2653,6 +2971,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       status: row.status,
       delivered: row.delivered !== 0,
       createdAt: row.created_at,
+      endedAt: row.ended_at ?? null,
       name: row.name ?? null,
       model: this.delegationModelLabel(memory, row),
       archivedAt: row.archived_at ?? null,
@@ -2702,7 +3021,10 @@ export class WorkbenchServer implements WorkbenchBridge {
     // bound session's composer-selected model — never `(none)` while
     // the session has a usable selection, mirroring the Memory tab's
     // effective reflection model.
-    const modelInfo = await this.sessionModelInfoFor(bot);
+    // PR #20: an all-hosts-released read degrades to "cannot tell"
+    // here (the header still renders from stored figures) instead
+    // of failing the RPC; the released hosts stay poisoned.
+    const modelInfo = await this.sessionModelInfoFor(bot).catch(() => undefined);
     const hostWindow = modelInfo?.contextWindow;
     const sessionChoice = normalizeSessionModelChoice(modelInfo?.choice);
     const effectiveModel: string | null =
@@ -2796,8 +3118,6 @@ export class WorkbenchServer implements WorkbenchBridge {
   async wakeBotWorker(bot: BotRecord): Promise<void> {
     const sessionId = bot.sessionId;
     if (sessionId === null) return;
-    const host = this.resolveSessionHost();
-    if (!host?.wakeSession) return;
     const { memory } = this.memoryFor(bot.botId);
     const isComplete = (): boolean => {
       const session = memory.getBotSession();
@@ -2805,13 +3125,36 @@ export class WorkbenchServer implements WorkbenchBridge {
     };
     let run!: Promise<void>;
     run = (async (): Promise<void> => {
+      // PR #20: wake through the alive-host rotation — a released
+      // newest host is poisoned and the wake retries on the next
+      // alive host (a manual per-call wake stays pinned). A host
+      // that cannot wake is a no-op success, as before.
+      let releasedDiagnostic: Error | null = null;
       try {
-        await host.wakeSession!(sessionId, isComplete, {
-          timeoutMs: DEFAULT_WAKE_TIMEOUT_MS,
-          pollMs: DEFAULT_WAKE_POLL_MS,
-        });
-        this.lastWakeError = null;
+        await this.withAliveSessionHost(
+          async (host) => {
+            if (typeof host.wakeSession !== "function") return;
+            await host.wakeSession(sessionId, isComplete, {
+              timeoutMs: DEFAULT_WAKE_TIMEOUT_MS,
+              pollMs: DEFAULT_WAKE_POLL_MS,
+            });
+          },
+          {
+            onReleased: (error) => {
+              releasedDiagnostic = new Error(
+                `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+              );
+              this.lastIdleSweepError = releasedDiagnostic;
+            },
+          },
+        );
+        this.lastWakeError = releasedDiagnostic;
       } catch (error) {
+        if (error instanceof Error && error.message === "No session host configured") {
+          // Headless: no host can wake — historical no-op.
+          this.lastWakeError = releasedDiagnostic;
+          return;
+        }
         this.lastWakeError = error instanceof Error ? error : new Error(String(error));
       } finally {
         if (this.wakeInFlight === run) this.wakeInFlight = null;
@@ -3464,6 +3807,9 @@ export class WorkbenchServer implements WorkbenchBridge {
   }
 
   private async reconcileDelegationsNow(): Promise<ReconcileDelegationsResult> {
+    // PR #20: released-host rotations during this sweep leave a
+    // diagnostic on `lastReconcileError` even when they succeed.
+    this.reconcileReleasedDiagnostic = null;
     const outcomes: ReconcileDelegationOutcome[] = [];
     let bots: BotRecord[] = [];
     try {
@@ -3497,7 +3843,9 @@ export class WorkbenchServer implements WorkbenchBridge {
       }
     }
     const firstError = outcomes.find((outcome) => outcome.error !== null);
-    this.lastReconcileError = firstError ? new Error(firstError.error ?? "reconciliation error") : null;
+    this.lastReconcileError = firstError
+      ? new Error(firstError.error ?? "reconciliation error")
+      : this.reconcileReleasedDiagnostic;
     return { scanned: outcomes.length, outcomes };
   }
 
@@ -3538,19 +3886,38 @@ export class WorkbenchServer implements WorkbenchBridge {
 
       if (current.status === "running") {
         if (current.exec_session === null) return outcome("unchanged", "running delegation has no execution session");
-        const control = this.resolveSessionHost()?.sessionControl?.(current.exec_session);
-        if (!control) {
-          const error = `No session control for execution session: ${current.exec_session}`;
-          this.delegationErrors.set(current.exec_id, error);
-          return outcome("unchanged", error);
-        }
+        const execSession = current.exec_session;
         let answer: SessionControlAnswerResult;
         try {
-          answer = await control.answer({ entries: 100 });
+          // PR #20: the status read rotates past a released host
+          // (poison + retry once on the next alive host); a
+          // non-released answer() failure keeps the historical
+          // transient-failure outcome below.
+          answer = await this.withAliveSessionHost(
+            async (host) => {
+              const control = host.sessionControl?.(execSession);
+              if (!control) {
+                throw new Error(`No session control for execution session: ${execSession}`);
+              }
+              return control.answer({ entries: 100 });
+            },
+            {
+              onReleased: (error) => {
+                const diagnostic = new Error(
+                  `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+                );
+                this.reconcileReleasedDiagnostic = diagnostic;
+                this.lastReconcileError = diagnostic;
+              },
+            },
+          );
         } catch (error) {
           // A thrown answer() is a transient host failure, not a run
           // outcome: leave the row `running` for the next sweep.
-          const message = errorMessage(error);
+          const message =
+            error instanceof Error && error.message === "No session host configured"
+              ? `No session control for execution session: ${execSession}`
+              : errorMessage(error);
           this.delegationErrors.set(current.exec_id, message);
           return outcome("unchanged", message);
         }
@@ -3723,7 +4090,43 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
   }
 
+  /**
+   * PR #20: dispatch through the alive-host rotation. The body
+   * rethrows released-handle failures (instead of returning them as
+   * a failure string) so the wrapper can poison the failing host
+   * and retry the whole dispatch — same deterministic exec-session
+   * name and `requestId = exec_id`, so no duplicate session/send —
+   * on the next alive host, once per distinct host. When no host
+   * remains, the row stays `creating` with the unavailable reason
+   * recorded (never a terminal `no_model` for want of a host).
+   */
   private async runDispatchDelegation(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
+    try {
+      return await this.withAliveSessionHost(
+        async () => this.runDispatchDelegationOnce(memory, delegation),
+        {
+          onReleased: (error) => {
+            const diagnostic = new Error(
+              `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+            );
+            this.reconcileReleasedDiagnostic = diagnostic;
+            this.lastReconcileError = diagnostic;
+          },
+        },
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message === "No session host configured"
+          ? delegation.exec_session === null
+            ? "No session host configured; cannot create an execution session"
+            : `No session control for execution session: ${delegation.exec_session}`
+          : errorMessage(error);
+      this.delegationErrors.set(delegation.exec_id, message);
+      return message;
+    }
+  }
+
+  private async runDispatchDelegationOnce(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
     let current = delegation;
     try {
       if (current.status === "cancelled" || current.status === "done" || current.status === "failed" || current.status === "stopped") {
@@ -3830,6 +4233,10 @@ export class WorkbenchServer implements WorkbenchBridge {
       this.delegationErrors.delete(current.exec_id);
       return null;
     } catch (error) {
+      // Released-handle failures rethrow to the rotation wrapper
+      // (poison + retry on the next alive host); everything else
+      // keeps the historical failure-string contract.
+      if (isReleasedHandleError(error)) throw error;
       const message = errorMessage(error);
       this.delegationErrors.set(delegation.exec_id, message);
       return message;
@@ -3879,7 +4286,39 @@ export class WorkbenchServer implements WorkbenchBridge {
     ].join("\n");
   }
 
+  /**
+   * PR #20: delivery through the alive-host rotation — a released
+   * failure (busy-check `answer()` or the notice `send()`) poisons
+   * the host and retries the delivery on the next alive host. The
+   * notice keeps `requestId = "result:" + exec_id`, so a retry can
+   * never place a duplicate notice; `delivered` flips only after a
+   * send succeeds, on whichever host that was.
+   */
   private async deliverDelegationSummary(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
+    try {
+      return await this.withAliveSessionHost(
+        async () => this.deliverDelegationSummaryOnce(memory, delegation),
+        {
+          onReleased: (error) => {
+            const diagnostic = new Error(
+              `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+            );
+            this.reconcileReleasedDiagnostic = diagnostic;
+            this.lastReconcileError = diagnostic;
+          },
+        },
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message === "No session host configured"
+          ? `No session control for bot session: ${delegation.bot_session}`
+          : errorMessage(error);
+      this.delegationErrors.set(delegation.exec_id, message);
+      return message;
+    }
+  }
+
+  private async deliverDelegationSummaryOnce(memory: Memory, delegation: DelegationRecord): Promise<string | null> {
     try {
       if (delegation.status === "cancelled" || delegation.delivered === 1) return null;
       this.ensureDelegationEpisode(memory, delegation);
@@ -3897,6 +4336,9 @@ export class WorkbenchServer implements WorkbenchBridge {
         try {
           answer = await control.answer({ entries: 1 });
         } catch (error) {
+          // Released: rethrow to the rotation wrapper (the whole
+          // delivery retries on the next alive host).
+          if (isReleasedHandleError(error)) throw error;
           const message = errorMessage(error);
           this.delegationErrors.set(delegation.exec_id, message);
           return message;
@@ -3921,6 +4363,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       this.delegationErrors.delete(delegation.exec_id);
       return null;
     } catch (error) {
+      if (isReleasedHandleError(error)) throw error;
       const message = errorMessage(error);
       this.delegationErrors.set(delegation.exec_id, message);
       return message;
@@ -3993,7 +4436,25 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (explicit !== null) return { hostModel: explicit, label: explicit };
     const fallback = usableProviderModelName(this.defaultDelegationModel(bot, workspace, role));
     if (fallback !== null) return { hostModel: fallback, label: fallback };
-    const info = await this.sessionModelInfoFor(bot).catch(() => undefined);
+    // PR #20: a released-host failure here must NOT collapse into a
+    // terminal `no_model` — it propagates (the dispatch wrapper
+    // poisons/rotates, or the row stays `creating` for the next
+    // sweep when no host remains). Non-released read failures keep
+    // the historical "cannot tell" fallback to `null` below.
+    const info = await this.sessionModelInfoFor(bot, {
+      onReleased: (error) => {
+        const diagnostic = new Error(
+          `session host released (${errorMessage(error)}); poisoned and rotating to next alive host`,
+        );
+        this.reconcileReleasedDiagnostic = diagnostic;
+        this.lastReconcileError = diagnostic;
+      },
+    }).catch((error: unknown) => {
+      if (error instanceof SessionHostUnavailableError || isReleasedHandleError(error)) {
+        throw error;
+      }
+      return undefined;
+    });
     const choice = normalizeSessionModelChoice(info?.choice);
     if (choice !== null) {
       return { hostModel: choice, label: `${choice.provider}/${choice.model}` };
@@ -4099,12 +4560,20 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
     const workspace = this.store.getWorkspace(bot.workspaceId);
     if (!workspace) throw new Error(`Unknown workspace: ${bot.workspaceId}`);
-    const made = await sessionHost.makeWorkspace({
-      name: bot.name,
-      model: bot.mainModel,
-      location: workspace.dir,
-      shared: false,
-    });
+    let made: Awaited<ReturnType<SessionHost["makeWorkspace"]>>;
+    try {
+      made = await sessionHost.makeWorkspace({
+        name: bot.name,
+        model: bot.mainModel,
+        location: workspace.dir,
+        shared: false,
+      });
+    } catch (error) {
+      // PR #20: a released failure poisons the host for every future
+      // (background) caller; this manual creation itself fails.
+      if (isReleasedHandleError(error)) this.poisonSessionHost(sessionHost);
+      throw error;
+    }
     const sessionId: unknown = made?.sessionId;
     if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
       throw new Error(`Session host returned an invalid (empty) session id for bot: ${bot.botId}`);
@@ -4127,7 +4596,12 @@ export class WorkbenchServer implements WorkbenchBridge {
     if (!agent) return false;
     const conversation = sessionHost?.primaryConversationKey?.(sessionId);
     if (conversation === undefined) return false;
-    await agent.setCompaction({ conversation, compaction: { enabled: false } });
+    try {
+      await agent.setCompaction({ conversation, compaction: { enabled: false } });
+    } catch (error) {
+      if (sessionHost && isReleasedHandleError(error)) this.poisonSessionHost(sessionHost);
+      throw error;
+    }
     return true;
   }
 
@@ -4602,7 +5076,11 @@ export interface DefaultServerFacetOptions {
    * `PartSelf`, return the session host bound to THAT instance's
    * handles. Production uses `sessionHostForPartSelf`; a host built
    * for one instance must never be reused for another (released
-   * handles throw "pi.things.things: released").
+   * handles throw "pi.things.things: released"). The `ServerRuntime`
+   * registry value does NOT signal that release on real Chord (it
+   * keeps returning the current runtime) — the captured `Things`
+   * reference state (`ref.state.value`) and released-handle errors
+   * do; see `createDefaultServerFacet`.
    */
   sessionHostForSelf?: ((self: PartSelf | undefined) => SessionHost | undefined) | undefined;
 }
@@ -4722,6 +5200,18 @@ export function buildProductionWorkbenchServer(
  * "pi.things.things: released". Background work (the reconciler
  * timer, outside any RPC) resolves the newest still-alive
  * registered host, pruning released ones.
+ *
+ * PR #20 release signalling: the `ServerRuntime` registry value
+ * does NOT signal release on real Chord — `self.registry(
+ * ServerRuntime)` keeps returning the last/current host-wide
+ * runtime after a Served instance ends (verified on the real
+ * peer). What signals release is the captured `Things` (and
+ * `ThisDevice`) reference state (`ref.state.value` flipping to
+ * `ended`/`failed`-released) and released-handle errors from calls
+ * on those references. `SessionHost.isAlive()` therefore probes
+ * the reference states, and background work additionally rotates
+ * past a host whose first real call rejects with a released error
+ * (poisoning it for good) — see `withAliveSessionHost`.
  */
 export function createDefaultServerFacet(options: DefaultServerFacetOptions = {}): Facet {
   return defineFacet((host, _self) => {

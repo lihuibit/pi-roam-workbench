@@ -1224,7 +1224,7 @@ function taskCard(
       h(
         "span",
         { className: "wb-mono" },
-        workbenchTimeLabel(archived ? (exec.archivedAt ?? exec.createdAt) : exec.createdAt),
+        workbenchTimeLabel(archived ? (exec.endedAt ?? exec.createdAt) : exec.createdAt),
       ),
     ),
     h("div", { className: "wb-task-actions" }, ...actions),
