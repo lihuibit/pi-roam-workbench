@@ -5,6 +5,7 @@ import {
   mapEpisode,
   mapEvent,
   redactSecrets,
+  stripSenderTags,
   type EpisodeRecord,
   type EventRecord,
 } from "./events.ts";
@@ -81,7 +82,7 @@ function collapse(text: string): string {
 }
 
 function excerpt(text: string, max: number): string {
-  const flat = collapse(text);
+  const flat = collapse(stripSenderTags(text));
   return flat.length <= max ? flat : `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 

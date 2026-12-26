@@ -549,6 +549,12 @@ export function ensureBotSession(db: DatabaseSync, input: EnsureBotSessionInput)
           `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
            VALUES (?, ?, ?, ?, ?)`,
         ).run(botId, existing.part, sessionId, input.startEntry ?? null, now);
+      } else if (input.startEntry != null && input.startEntry.length > 0) {
+        // §4.5 backfill: a start entry learned after part creation
+        // fills a still-empty anchor; first write still wins.
+        db.prepare(
+          `UPDATE parts SET start_entry = ? WHERE bot_id = ? AND part = ? AND start_entry IS NULL`,
+        ).run(input.startEntry, botId, existing.part);
       }
       return requireBotSession(db, botId);
     }
@@ -685,11 +691,13 @@ export function recordCompaction(
      SET compactions = compactions + 1,
          epoch = epoch + 1,
          base_tokens = COALESCE(?, base_tokens),
+         last_context_tokens = COALESCE(?, last_context_tokens),
          pending_compaction = NULL,
          state = 'normal',
          updated_at = ?
      WHERE bot_id = ?`,
   ).run(
+    input.baseTokens == null ? null : Math.floor(input.baseTokens),
     input.baseTokens == null ? null : Math.floor(input.baseTokens),
     resolveNow(input.now),
     botId,
@@ -701,7 +709,11 @@ export function recordCompaction(
  * Roll over to the next part in one transaction: close the current parts row
  * with the rollover reason / handoff / episode anchor, increment part and
  * epoch, reset per-part counters, clear any pending rollover, and open the
- * new parts row. The bot session row itself is never deleted.
+ * new parts row. The bot session row itself is never deleted. The new
+ * part's occupancy starts at its `baseTokens` (handoff estimate or the
+ * worker's post-rollover measurement, PR #14 §4.2): the previous part's
+ * `last_context_tokens` is reset in the same transaction so no surface
+ * can keep showing the closed part's token count.
  */
 export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartInput = {}): AdvancePartResult {
   requireNonEmpty(botId, "botId");
@@ -734,10 +746,11 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     db.prepare(
       `UPDATE bot_sessions
        SET session_id = ?, part = ?, epoch = epoch + 1, compactions = 0,
-           base_tokens = ?, state = 'normal', pending_rollover = NULL,
+           base_tokens = ?, last_context_tokens = ?,
+           state = 'normal', pending_rollover = NULL,
            pending_compaction = NULL, updated_at = ?
        WHERE bot_id = ?`,
-    ).run(sessionId, nextPart, Math.floor(baseTokens), now, botId);
+    ).run(sessionId, nextPart, Math.floor(baseTokens), Math.floor(baseTokens), now, botId);
     db.prepare(
       `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
        VALUES (?, ?, ?, ?, ?)`,
@@ -746,6 +759,42 @@ export function advancePart(db: DatabaseSync, botId: string, input: AdvancePartI
     if (!newPart) throw new Error(`Failed to open part ${nextPart} for bot: ${botId}`);
     return { session: requireBotSession(db, botId), closedPart, newPart };
   });
+}
+
+/**
+ * Backfill a part's `start_entry` when it was not knowable at part
+ * creation (PR #14 §4.5 — notably part 1, whose first durable entry
+ * exists only once the session worker has run). First write wins: an
+ * existing anchor is never overwritten, and a missing part row is
+ * created for the CURRENT part only. Returns the (possibly unchanged)
+ * part row, or `undefined` when no session/part exists yet.
+ */
+export function recordPartStartEntry(
+  db: DatabaseSync,
+  botId: string,
+  startEntry: string,
+  now?: number,
+): PartRecord | undefined {
+  requireNonEmpty(botId, "botId");
+  if (typeof startEntry !== "string" || startEntry.trim().length === 0) {
+    throw new TypeError("startEntry must be a non-empty string");
+  }
+  const session = getBotSession(db, botId);
+  if (!session) return undefined;
+  const existing = getPart(db, botId, session.part);
+  if (!existing) {
+    db.prepare(
+      `INSERT INTO parts (bot_id, part, session_id, start_entry, started_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).run(botId, session.part, session.session_id, startEntry, resolveNow(now));
+    return getPart(db, botId, session.part);
+  }
+  if (existing.start_entry === null) {
+    db.prepare(
+      `UPDATE parts SET start_entry = ? WHERE bot_id = ? AND part = ? AND start_entry IS NULL`,
+    ).run(startEntry, botId, session.part);
+  }
+  return getPart(db, botId, session.part);
 }
 
 // ---------------------------------------------------------------------------

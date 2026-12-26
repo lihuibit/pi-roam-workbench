@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { stripSenderTags } from "./events.ts";
 import { estimateTokens, truncateToBudget } from "./files.ts";
 import {
   advancePart,
@@ -338,8 +339,9 @@ function resolveNowMs(value: number | undefined): number {
 function collectItemTexts(items: HandoffItemInput[] | undefined): string[] {
   const out: string[] = [];
   for (const item of items ?? []) {
-    const text = typeof item === "string" ? item : (item.text ?? item.title ?? item.summary ?? "");
-    if (text.trim().length > 0) out.push(text.trim());
+    const raw = typeof item === "string" ? item : (item.text ?? item.title ?? item.summary ?? "");
+    const text = stripSenderTags(raw).trim();
+    if (text.length > 0) out.push(text);
   }
   return out;
 }
@@ -355,10 +357,11 @@ function normalizeDecisions(items: HandoffDecisionInput[] | undefined): HandoffD
   const out: HandoffDecision[] = [];
   for (const item of items ?? []) {
     if (typeof item === "string") {
-      if (item.trim().length > 0) out.push({ text: item.trim(), eventId: null });
+      const text = stripSenderTags(item).trim();
+      if (text.length > 0) out.push({ text, eventId: null });
       continue;
     }
-    const text = (item.text ?? item.title ?? item.summary ?? "").trim();
+    const text = stripSenderTags(item.text ?? item.title ?? item.summary ?? "").trim();
     if (text.length === 0) continue;
     const eventId = item.eventId ?? item.anchor ?? null;
     out.push({
@@ -477,8 +480,8 @@ export function buildHandoffPack(
   const constraints = collectItemTexts(input.constraints);
   const openItems = collectItemTexts(input.openItems);
   const runningAgents = normalizeRunningAgents(input.runningAgents);
-  const currentGoal = (input.currentGoal ?? "").trim();
-  const nextStep = (input.nextStep ?? "").trim();
+  const currentGoal = stripSenderTags(input.currentGoal ?? "").trim();
+  const nextStep = stripSenderTags(input.nextStep ?? "").trim();
 
   const anchors = new Set<number>();
   for (const id of input.evidenceAnchors ?? []) {
@@ -554,11 +557,11 @@ export function buildCheckpointGuidance(input: HandoffInput = {}): string {
     "Preserve the current goal, key decisions with [#e<id>] anchors, open items, and the next step.",
     "Keep the most recent turns verbatim (host compaction keeps recent tokens); do not invent identifiers, quotes, or numbers.",
   ];
-  const goal = (input.currentGoal ?? "").trim();
+  const goal = stripSenderTags(input.currentGoal ?? "").trim();
   if (goal.length > 0) lines.push(`Current goal: ${goal}`);
   const openItems = collectItemTexts(input.openItems);
   if (openItems.length > 0) lines.push(`Open items: ${openItems.join("; ")}`);
-  const nextStep = (input.nextStep ?? "").trim();
+  const nextStep = stripSenderTags(input.nextStep ?? "").trim();
   if (nextStep.length > 0) lines.push(`Next step: ${nextStep}`);
   if (input.verbatimConventions) {
     // User conventions ride the checkpoint byte-for-byte from disk —
@@ -760,9 +763,22 @@ export class SessionSteward {
       return makeDecision("switch", "User explicitly requested a new part", "manual", true, false);
     }
     if (persistedPending && !turnInProgress) {
+      // PR #14 §4.3: only a rollover persisted as `"1"` (a manual switch
+      // requested while a turn was actually in progress — see the
+      // mid-turn branch above, and the in-memory flag when no DB tracks
+      // it) is a mid-turn rollover. An idle manual rollover persisted
+      // with its plain reason (`manual`) and trigger deferrals
+      // (`idle_boundary`/`model_switch`) execute at the idle boundary
+      // and must say so, never "mid-turn".
+      const pendingReason = persisted?.pending_rollover ?? null;
+      const fromMidTurn = pendingReason === "1" || (pendingReason === null && this.pendingRolloverFlag);
       return makeDecision(
         "switch",
-        "Pending rollover from a mid-turn manual switch; executing at the turn boundary",
+        fromMidTurn
+          ? "Pending rollover from a mid-turn manual switch; executing at the turn boundary"
+          : pendingReason === "manual"
+            ? "Pending manual rollover; executing at the turn boundary"
+            : `Pending rollover (${pendingReason}); executing at the turn boundary`,
         "pending-rollover",
         true,
         false,
