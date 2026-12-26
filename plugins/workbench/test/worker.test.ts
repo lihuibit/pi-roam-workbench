@@ -417,10 +417,15 @@ describe("memory tool registration and scoping", () => {
       )) as Array<{ snippet: string }>;
       assert.ok(!reviewerHits.some((hit) => hit.snippet.includes("zzbookmarkuniq")), "bookmark must stay bot-private");
 
-      await assert.rejects(
-        () => callTool(worker, "memory_bookmark", { note: "  " }, sessionId),
-        /non-empty note/,
-      );
+      // PR #14 §2: a real failure is a readable `isError` result with
+      // no structuredOutput (never a schema violation, never a throw
+      // through the tool boundary).
+      const bookmarkTool = worker.extension().tools?.find((t) => t.name === "memory_bookmark");
+      assert.ok(bookmarkTool);
+      const emptyBookmark = await bookmarkTool.execute({ note: "  " }, { conversationId: sessionId }, {});
+      assert.equal(emptyBookmark.isError, true);
+      assert.equal(emptyBookmark.structuredOutput, undefined);
+      assert.match(JSON.stringify(emptyBookmark.output ?? []), /non-empty note/);
     } finally {
       tmp.cleanup();
     }

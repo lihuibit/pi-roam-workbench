@@ -50,6 +50,7 @@ import {
   type PartSelf,
   type SessionControl,
   type SessionHost,
+  type SessionModelChoice,
 } from "./host.ts";
 import { workbenchPlugin } from "./plugin.ts";
 
@@ -74,6 +75,13 @@ export interface PiRoamSessionsPeerModules {
   ROOT_MAIN?: unknown;
   /** `SessionStart` (sessions plugin): holding it starts the session's worker. */
   SessionStart?: unknown;
+  /**
+   * `ConversationChoice` (sessions plugin, PR #14 §1): one
+   * conversation's composer model choice read server-side by key —
+   * the model the user picked in the chat input box, whether or not
+   * any plugin registry recorded it.
+   */
+  ConversationChoice?: unknown;
 }
 
 function loadPeerModule(
@@ -187,19 +195,81 @@ export interface PiRoamSessionHostDeps {
   agentContract?: unknown;
   agentKindName?: string | undefined;
   rootMainConversationKey?: string | undefined;
-  /** Model name → real `ModelChoice`; defaults to `piRoamModelChoice`. */
-  modelChoice?: ((model: string | null) => unknown) | undefined;
+  /** Model name/choice → real `ModelChoice`; defaults to `piRoamModelChoice`. */
+  modelChoice?: ((model: string | SessionModelChoice | null) => unknown) | undefined;
+  /**
+   * `ConversationChoice` contract override (tests); defaults to the
+   * peer sessions module's. Absent → `sessionModelInfo` unavailable.
+   */
+  conversationChoiceContract?: unknown;
+  /**
+   * Session-model read override (tests/other hosts); wins over the
+   * `ConversationChoice` read. Answers the raw host choice object.
+   */
+  sessionModelInfoFn?:
+    | ((
+        sessionId: string,
+      ) => Promise<{ choice: SessionModelChoice | null; contextWindow?: number | null | undefined } | undefined>)
+    | undefined;
+  /**
+   * Real context window for a model choice (tokens), when the host's
+   * catalog can name one (PR #14 §4.2); overrides/extends the
+   * best-effort catalog read. `undefined`/`null` = no window declared.
+   */
+  modelContextWindowFn?: ((choice: SessionModelChoice) => Promise<number | null | undefined> | number | null | undefined) | undefined;
+  /**
+   * Session archive override (tests/other hosts); wins over the
+   * parent-`Workspace.archiveWorkspace` call.
+   */
+  archiveSessionFn?: ((sessionId: string) => Promise<void> | void) | undefined;
+  /**
+   * Run-summary read override for `SessionControl.answer` enrichment
+   * (tests); defaults to the session workspace's `activity` summary
+   * (`{ run, reason }` — the real `SessionSummary` the worker
+   * reports), read through the Workspace contract.
+   */
+  sessionActivitySummaryFn?:
+    | ((sessionId: string) => Promise<{ run?: unknown; reason?: unknown } | undefined>)
+    | undefined;
   /** Session lookup override (tests/other hosts); otherwise Pi-children listing. */
   findSessionByNameFn?: ((name: string) => Promise<string | undefined> | string | undefined) | undefined;
 }
 
 /**
- * Default model-name mapping: a `provider/model` name becomes the
- * real `ModelChoice` `{ provider, model, thinking: "medium" }`;
- * anything else (or null) falls back to the session defaults (`null`).
+ * Validate an unknown value as a host model-choice object (PR #14
+ * §1): a non-empty `provider` and `model` string pair, with an
+ * optional non-empty `thinking` string. Anything else is `null`.
  */
-export function piRoamModelChoice(model: string | null): unknown {
-  if (!model) return null;
+export function normalizeSessionModelChoice(value: unknown): SessionModelChoice | null {
+  if (value === null || typeof value !== "object") return null;
+  const record = value as { provider?: unknown; model?: unknown; thinking?: unknown };
+  if (typeof record.provider !== "string" || record.provider.trim().length === 0) return null;
+  if (typeof record.model !== "string" || record.model.trim().length === 0) return null;
+  return {
+    provider: record.provider,
+    model: record.model,
+    ...(typeof record.thinking === "string" && record.thinking.trim().length > 0
+      ? { thinking: record.thinking }
+      : {}),
+  };
+}
+
+/**
+ * Default model mapping: a `provider/model` name becomes the real
+ * `ModelChoice` `{ provider, model, thinking: "medium" }`; a host
+ * model-choice OBJECT (the bound session's currently selected model,
+ * PR #14 §1) passes through validated — never coerced to a display
+ * string that this parse would drop. Anything else (or null) falls
+ * back to the session defaults (`null`).
+ */
+export function piRoamModelChoice(model: string | SessionModelChoice | null): unknown {
+  if (model === null || model === undefined) return null;
+  if (typeof model === "object") {
+    const choice = normalizeSessionModelChoice(model);
+    if (choice === null) return null;
+    return { provider: choice.provider, model: choice.model, thinking: choice.thinking ?? "medium" };
+  }
+  if (typeof model !== "string" || model.trim().length === 0) return null;
   const slash = model.indexOf("/");
   if (slash <= 0 || slash === model.length - 1) return null;
   return { provider: model.slice(0, slash), model: model.slice(slash + 1), thinking: "medium" };
@@ -209,6 +279,26 @@ function contractName(contract: unknown): string | undefined {
   return typeof (contract as { name?: unknown })?.name === "string"
     ? ((contract as { name: string }).name as string)
     : undefined;
+}
+
+/**
+ * Read one watched member's current value defensively (PR #14 §1):
+ * a chord watchable (`watch(ctx)` → `{ value }`, stopped after the
+ * read), a plain `.value` holder, or the value itself — the shapes
+ * vary by contract/version, so every host read funnels through here.
+ */
+async function readWatchedValue(holder: any, context: unknown): Promise<unknown> {
+  if (holder === null || holder === undefined) return undefined;
+  if (typeof holder.watch === "function") {
+    const watched = await holder.watch(context);
+    try {
+      return watched?.value;
+    } finally {
+      watched?.stop?.();
+    }
+  }
+  if (typeof holder === "object" && "value" in holder) return holder.value;
+  return holder;
 }
 
 function watchRows(value: unknown): Array<Record<string, unknown>> {
@@ -528,7 +618,49 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
             const args: Record<string, unknown> = {};
             if (input?.conversation !== undefined) args.conversation = input.conversation;
             if (input?.entries !== undefined) args.entries = input.entries;
-            return ref.answer(args, root);
+            const answer = await ref.answer(args, root);
+            // PR #14 §1.3: real `SessionControl.answer` (Pi Roam 1.11)
+            // reports only idle/working — a run that failed with
+            // `no_model` reads as plain idle and the caller would poll
+            // to its timeout. Enrich best-effort with the session
+            // workspace's activity summary (`SessionSummary.run` /
+            // `.reason`, which the worker reports from Durable's run
+            // failure) so terminal failures surface immediately.
+            // Enrichment failures never break the answer itself.
+            if (
+              answer !== null &&
+              typeof answer === "object" &&
+              (answer as { run?: unknown }).run === undefined &&
+              (answer as { reason?: unknown }).reason === undefined &&
+              workspaceContract !== undefined
+            ) {
+              try {
+                const summary = deps.sessionActivitySummaryFn
+                  ? await deps.sessionActivitySummaryFn(sessionId)
+                  : await (async () => {
+                      const workspaceRef = await root.get(workspaceContract, {
+                        workspace: sessionId,
+                      });
+                      const activity = await readWatchedValue(workspaceRef?.activity, root);
+                      const record = activity as { summary?: unknown } | null;
+                      return (record?.summary ?? undefined) as
+                        | { run?: unknown; reason?: unknown }
+                        | undefined;
+                    })();
+                if (summary !== undefined) {
+                  if (typeof summary.run === "string" && summary.run.length > 0) {
+                    (answer as { run?: unknown }).run = summary.run;
+                  }
+                  if (typeof summary.reason === "string" && summary.reason.length > 0) {
+                    (answer as { reason?: unknown }).reason = summary.reason;
+                  }
+                }
+              } catch {
+                // The plain answer stands; failure detection falls
+                // back to the caller's idle-without-answer handling.
+              }
+            }
+            return answer;
           }),
         stop: (input) =>
           control(async (ref, root) => {
@@ -574,6 +706,75 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
           });
         },
       };
+    },
+
+    /**
+     * The session's currently selected model (PR #14 §1 + §4.2): the
+     * main conversation's `ConversationChoice.model` read server-side
+     * by key — the composer's picker choice, exactly as the host
+     * holds it — plus the model's real `contextWindow` when a window
+     * override/catalog read can name one. The choice object passes
+     * through verbatim (validated only); never a display string.
+     */
+    async sessionModelInfo(sessionId) {
+      if (deps.sessionModelInfoFn) return deps.sessionModelInfoFn(sessionId);
+      const contract =
+        deps.conversationChoiceContract ?? piRoamSessionsPeer?.ConversationChoice;
+      if (contract === undefined || contract === null) return undefined;
+      const conversation = deps.rootMainConversationKey ?? rootMain ?? "1";
+      const choice = await rootFn(async (root) => {
+        const ref = await root.get(contract, { session: sessionId, conversation });
+        // `state: { model, name, archived }` is the contract's state
+        // member; fall back to a lone `model` member / the ref itself
+        // across host spellings.
+        const state = await readWatchedValue(ref?.state, root);
+        const raw =
+          state !== null && typeof state === "object" && "model" in (state as Record<string, unknown>)
+            ? (state as { model?: unknown }).model
+            : state !== undefined
+              ? state
+              : await readWatchedValue(ref?.model, root);
+        return normalizeSessionModelChoice(raw);
+      });
+      let contextWindow: number | undefined;
+      if (choice !== null && deps.modelContextWindowFn) {
+        try {
+          const window = await deps.modelContextWindowFn(choice);
+          if (window != null && Number.isFinite(window) && window > 0) {
+            contextWindow = Math.floor(window);
+          }
+        } catch {
+          contextWindow = undefined;
+        }
+      }
+      return { choice, ...(contextWindow !== undefined ? { contextWindow } : {}) };
+    },
+
+    /**
+     * Archive a session this plugin made (PR #14 §1.4): the session
+     * workspace sits right below Pi, so the parent (Pi) workspace's
+     * `archiveWorkspace({ workspace: sessionId, archived: true })`
+     * retires it with everything in it — the real server-side way
+     * (target §8/§9). Throws when no parent workspace contract or
+     * method is reachable; the server's cleanup records that loudly
+     * instead of leaving the failure silent.
+     */
+    async archiveSession(sessionId) {
+      if (deps.archiveSessionFn) {
+        await deps.archiveSessionFn(sessionId);
+        return;
+      }
+      if (workspaceContract === undefined) {
+        throw new Error(`Cannot archive session ${sessionId}: no Workspace contract available`);
+      }
+      const pi = await piWorkspace();
+      await rootFn(async (root) => {
+        const ref = await root.get(workspaceContract, { workspace: pi });
+        if (typeof ref?.archiveWorkspace !== "function") {
+          throw new Error("Cannot archive session: Pi workspace has no archiveWorkspace method");
+        }
+        await ref.archiveWorkspace({ workspace: sessionId, archived: true }, root);
+      });
     },
 
     primaryConversationKey() {

@@ -69,6 +69,7 @@ import {
   markDelegationDelivered,
   markStewardOperationExecuted,
   openDatabase,
+  recordPartStartEntry,
   releaseStewardOperation,
   setDelegationExecSession,
   setPendingCompaction,
@@ -126,7 +127,7 @@ export type {
   EventActor,
   EpisodeKind,
 } from "./events.ts";
-export { redactSecrets } from "./events.ts";
+export { redactSecrets, stripSenderTags } from "./events.ts";
 export {
   defaultBotDataDir,
   defaultWorkbenchRoot,
@@ -166,6 +167,7 @@ export {
   CONVENTION_REPASTE_MAX_TOKENS,
   CONVENTION_REPASTE_TOOL_STEPS,
   MEMORY_CAPABILITY_NOTES,
+  BOT_BUILTIN_TOOLS_NOTES,
 } from "./render.ts";
 export {
   assertReadOnlySql,
@@ -286,6 +288,7 @@ export {
   STEWARD_OPERATION_LEASE_MS,
   updateBotSessionBaseTokens,
   updateBotSessionContextUsage,
+  recordPartStartEntry,
   createDelegation,
   getDelegation,
   listDelegations,
@@ -705,6 +708,16 @@ export class Memory {
 
   advanceBotSessionPart(input: AdvancePartInput = {}): AdvancePartResult {
     return advancePart(this.db, this.botId, input);
+  }
+
+  /**
+   * Backfill the current part's `start_entry` when it only became
+   * readable after the part started (PR #14 §4.5; part 1 in
+   * particular). First write wins — never overwrites an anchor
+   * recorded at rollover/creation.
+   */
+  recordPartStartEntry(startEntry: string, now?: number): PartRecord | undefined {
+    return recordPartStartEntry(this.db, this.botId, startEntry, now);
   }
 
   /** Record the latest worker-reported context occupancy (PR-13). */

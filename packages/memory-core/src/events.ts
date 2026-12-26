@@ -157,6 +157,25 @@ export function mapEpisode(row: Record<string, unknown>): EpisodeRecord {
   };
 }
 
+/**
+ * Strip leading Pi Roam `<sender .../>` tags from human-facing text
+ * (PR #14 §4.1): real user messages are captured verbatim with the
+ * host's sender block, but segment titles, summary excerpts, and
+ * handoff narratives must never surface the raw tag. Display-only —
+ * the stored event `content` is never rewritten. Repeated tags and
+ * surrounding whitespace are removed; a sender tag elsewhere in the
+ * text (user-quoted) is left alone.
+ */
+export function stripSenderTags(text: string): string {
+  let out = text;
+  for (;;) {
+    const trimmed = out.replace(/^\s+/, "");
+    const match = /^<sender\b[^>]*\/?>/.exec(trimmed);
+    if (!match) return trimmed === out ? out : trimmed;
+    out = trimmed.slice(match[0].length);
+  }
+}
+
 /** The idempotency key carried by an append input (explicit field wins over meta spellings). */
 export function appendDedupeKey(input: AppendEventInput): string | null {
   const candidates: unknown[] = [input.dedupeKey, input.meta?.dedupeKey, input.meta?.dedupe_key];

@@ -191,6 +191,7 @@ describe("pi-durable contract alignment", () => {
       "captureEvents",
       "reportContextUsage",
       "checkToolProhibition",
+      "recordPartStartEntry",
     ]);
   });
 

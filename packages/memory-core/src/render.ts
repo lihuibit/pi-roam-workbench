@@ -81,6 +81,20 @@ export const MEMORY_CAPABILITY_NOTES = [
   "- Cognition above is the snapshot from the start of this segment; a later delta tail (tagged memory-delta), when present, lists cognition changes made since.",
 ].join("\n");
 
+/**
+ * The Bot's built-in tools, named in the identity block (PR #14 §3):
+ * stable guidance so the model reaches for these tools instead of
+ * searching the filesystem for Bot configuration. There is
+ * deliberately NO tool here (or anywhere) that edits `conventions.md`.
+ */
+export const BOT_BUILTIN_TOOLS_NOTES = [
+  "- `update_bot_profile`: use when the user asks to change this Bot's name or profile/bio (who it is / what it is responsible for). It updates the profile only — never conventions.",
+  "- `memory_bookmark`: use only when the user explicitly asks you to remember something; it appends a bookmark for later organization and does not modify `conventions.md`.",
+  "- `memory_search` / `memory_read` / `memory_episodes` / `memory_query`: recall history (search events and segment summaries, read the events around a hit or a session, list recent segments, or run one read-only SELECT over the visible views).",
+  "- `delegate_to_agent` / `check_delegation` / `cancel_delegation`: hand work to an execution agent in a workspace, poll its status, or stop it.",
+  "- For profile or memory changes, use these built-in tools. Do NOT search the filesystem for Bot configuration (no grep/find over home or system directories for profile or memory files), and never edit `conventions.md` — conventions are user-authored and read-only for you; surface conflicts to the user instead.",
+].join("\n");
+
 /** Identity first: name, profile, bound workspace name and directory. */
 export function buildIdentityBlock(identity: BotIdentityInfo): string {
   const lines = ["## Identity", "", `- Name: ${identity.name}`];
@@ -95,9 +109,15 @@ export function buildIdentityBlock(identity: BotIdentityInfo): string {
   if (workspace.length > 0) {
     lines.push(`- Workspace: ${workspace}`);
   }
+  if (identity.workspaceName && identity.workspaceDir) {
+    lines.push(
+      `- Bound workspace: your workbench-bound workspace is "${identity.workspaceName}" at ${identity.workspaceDir}. That is where this Bot's project files live; it is not the host session's "Global" location — do not confuse the two.`,
+    );
+  }
   if (identity.botId) {
     lines.push(`- Bot ID: ${identity.botId}`);
   }
+  lines.push("", "### Built-in tools", "", BOT_BUILTIN_TOOLS_NOTES);
   return `${lines.join("\n")}\n`;
 }
 

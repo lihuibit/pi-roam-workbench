@@ -196,8 +196,15 @@ describe("PR #11 update_bot_profile tool", () => {
       assert.match(text ?? "", /Planner Prime/);
       assert.match(text ?? "", /改后简介：负责验收/);
 
-      // Empty patch refused; unknown session refused by the bridge.
-      await assert.rejects(() => callTool(worker, "update_bot_profile", {}, sessionId), /requires a name/);
+      // Empty patch refused as a readable `isError` tool result with
+      // NO structuredOutput (PR #14 §2 error-path contract); unknown
+      // session refused by the bridge.
+      const profileTool = worker.extension().tools?.find((t) => t.name === "update_bot_profile");
+      assert.ok(profileTool);
+      const emptyPatch = await profileTool.execute({}, { conversationId: sessionId }, {});
+      assert.equal(emptyPatch.isError, true);
+      assert.equal(emptyPatch.structuredOutput, undefined);
+      assert.match(JSON.stringify(emptyPatch.output ?? []), /requires a name/);
       await assert.rejects(() => tmp.server.updateBotProfile("sess-nope", { profile: "x" }), /Unknown bot session/);
     } finally {
       tmp.cleanup();
