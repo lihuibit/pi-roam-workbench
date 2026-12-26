@@ -348,7 +348,7 @@ describe("PR #10: UI bridge wire dispatch for the new methods", () => {
       )) as { workspaceId: string };
       assert.equal(ws.workspaceId, "ws-ui");
       const botView = (await ui["createBot"]!(
-        { input: { bot: { botId: "ui-bot", name: "UI Bot", workspaceId: "ws-ui" } } },
+        { input: { bot: { botId: "ui-bot", name: "UI Bot", workspaceId: "ws-ui", mainModel: "acme/main" } } },
         {},
       )) as { bot: { botId: string; sessionId: string | null } };
       assert.ok(botView.bot.sessionId);

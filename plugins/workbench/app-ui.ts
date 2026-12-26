@@ -180,6 +180,8 @@ export interface WorkbenchAppProps {
   readonly cognitionDraft?: string | null | undefined;
   /** PR #16: cognition view/edit toggle (default false = view `wb-md-view` only). */
   readonly editingCognition?: boolean | undefined;
+  /** PR #18 §3: Bot whose manual reflection was just clicked locally (shows 运行中 regardless of polled status). */
+  readonly reflectionPendingBotId?: string | null | undefined;
   readonly pendingDrafts?: Readonly<Record<string, PendingCheckDraft>> | undefined;
   readonly expandedEpisodeIds?: readonly number[] | undefined;
   readonly episodeEventsById?: Readonly<Record<number, readonly EventRecord[]>> | undefined;
@@ -1303,6 +1305,7 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
     const cognitionDraft = props.cognitionDraft ?? props.cognition?.current ?? "";
     const editingCognition = props.editingCognition ?? false;
     const rs = props.cognition?.reflectionStatus;
+    const reflectionPending = props.reflectionPendingBotId === botId;
     const episodes = props.cognition?.episodes ?? [];
     const expandedIds = props.expandedEpisodeIds ?? [];
     return h(
@@ -1370,9 +1373,16 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
         "div",
         { className: "wb-card", "data-reflection-status": "" },
         h("h4", null, wbIcon(env, "HistoryIcon", "wb-ic xs"), m.reflectionStatusTitle),
-        rs === undefined
+        rs === undefined && !reflectionPending
           ? h("div", { className: "wb-empty-note" }, m.none)
-          : h(
+          : rs === undefined
+            ? h(
+                "div",
+                { className: "wb-kv" },
+                h("span", { className: "wb-k" }, m.reflectionStatusTitle),
+                h("span", { className: "wb-v", "data-reflection-state": "" }, m.statusRunning),
+              )
+            : h(
               "div",
               null,
               h(
@@ -1383,6 +1393,7 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
                   "span",
                   { className: "wb-v", "data-reflection-state": "" },
                   (() => {
+                    if (reflectionPending) return m.statusRunning;
                     const reasonText = formatReflectionReason(rs.status, rs.reason, m);
                     return `${reflectionStatusLabel(rs.status, m)}${reasonText !== null ? ` — ${reasonText}` : ""}`;
                   })(),
@@ -1436,6 +1447,8 @@ function memoryPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vie
           {
             className: "wb-btn sm",
             "data-act-reflect-now": "",
+            disabled: reflectionPending,
+            "aria-busy": reflectionPending,
             onClick: () => env.onRequestReflection?.(botId),
           },
           wbIcon(env, "HistoryIcon", "wb-ic xs"),
@@ -1773,6 +1786,7 @@ function sessionPanel(props: WorkbenchAppProps, env: WorkbenchAppEnv, m: Msg, vi
                   className: "wb-md-edit wb-check-text",
                   "data-pending-text": check.id,
                   spellCheck: false,
+                  rows: 2,
                   value: textValue,
                   // QA Round 1 P1: editing the wording must never bubble
                   // into the card row's done-toggle (green check +

@@ -83,7 +83,7 @@ function validateSchema(schema: unknown, value: unknown, path = "$"): string[] {
 }
 
 async function setupWorker(tmp: TempWorkbench): Promise<{ sessionId: string; worker: BotWorker }> {
-  tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a" });
+  tmp.server.store.registerBot({ botId: "planner", name: "Planner", workspaceId: "ws-a", mainModel: "acme/main" });
   const bot = await tmp.server.ensureBotSession("planner");
   assert.ok(bot.sessionId);
   const worker = new BotWorker({

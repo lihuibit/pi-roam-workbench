@@ -148,6 +148,45 @@ export function normalizeConventionText(text: string): string {
     .trimEnd();
 }
 
+/**
+ * Bullet texts under any of `headings` in a cognition document
+ * (PR #18 §1): heading match is case-insensitive, bullets keep their
+ * trailing `[#e…]` anchors, and collection stops at the next heading
+ * of the same or a higher level. At most `limit` non-empty bullets.
+ */
+export function extractCognitionBullets(
+  cognition: string,
+  headings: readonly string[],
+  limit: number,
+): string[] {
+  const wanted = new Set(headings.map((heading) => heading.trim().toLowerCase()));
+  const bounded = Math.max(1, Math.floor(limit) || 1);
+  const bullets: string[] = [];
+  let sectionLevel: number | null = null;
+  for (const line of cognition.split("\n")) {
+    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (heading !== null) {
+      const level = heading[1]!.length;
+      const text = heading[2]!.trim().toLowerCase();
+      if (sectionLevel !== null && level <= sectionLevel) {
+        sectionLevel = null;
+      }
+      if (wanted.has(text)) {
+        sectionLevel = level;
+      }
+      continue;
+    }
+    if (sectionLevel === null) continue;
+    const bullet = /^\s*[-*+•]\s+(.*)$/.exec(line);
+    if (bullet === null) continue;
+    const text = bullet[1]!.trim();
+    if (text.length === 0) continue;
+    bullets.push(text);
+    if (bullets.length >= bounded) return bullets;
+  }
+  return bullets;
+}
+
 export function estimateTokens(text: string): number {
   let tokens = 0;
   for (const char of text) {

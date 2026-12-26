@@ -33,8 +33,11 @@ import { join, resolve as resolvePath } from "node:path";
 import {
   DEFAULT_CHAT_SEGMENT_IDLE_MS,
   MAX_COGNITION_HISTORY,
+  detectConversationLanguage,
+  hasConversationLanguageSignal,
   STEWARD_DEFAULTS,
   estimateTokens,
+  extractCognitionBullets,
   openMemory,
   stripSenderTags,
   usableTokensFromWindow,
@@ -380,6 +383,28 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * A usable `provider/model` name (PR #18 QA): a bare string without a
+ * `/` (or with an empty side) is never a host-usable model — every
+ * delegation/one-shot candidate must pass this before it can win.
+ */
+function usableProviderModelName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const slash = trimmed.indexOf("/");
+  return slash > 0 && slash < trimmed.length - 1 ? trimmed : null;
+}
+
+/**
+ * Detected conversation language for prompt rules (PR #18 §4): delta
+ * user/bookmark texts first, current cognition as fallback, `"zh"`
+ * when still undecidable (the detector's own default).
+ */
+function promptConversationLanguage(primary: readonly string[], fallback: string): "zh" | "en" {
+  if (hasConversationLanguageSignal(primary)) return detectConversationLanguage(primary);
+  return detectConversationLanguage([fallback]);
+}
+
 function oneShotExcerpt(text: string, max: number): string {
   const flat = stripSenderTags(text).replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
@@ -408,6 +433,16 @@ export function buildReflectionPrompt(input: ReflectionModelInput): string {
     budget -= line.length;
     userLines.push(line);
   }
+  const language = promptConversationLanguage(
+    input.events
+      .filter((event) => event.actor === "user" || event.kind === "bookmark")
+      .map((event) => event.content),
+    input.currentCognition,
+  );
+  const languageRule =
+    language === "zh"
+      ? "7. 语言一致：用中文撰写 cognition、每个 episode 的 title 和 summary，以及每个 pendingChecks[].suspicion。例外：suggestedText 与 conventionExcerpt 保持用户/约定原文，绝不翻译。"
+      : "7. Language consistency: write cognition, every episode title and summary, and every pendingChecks[].suspicion in English. Exception: keep suggestedText and conventionExcerpt verbatim in the user's / convention's original wording — never translate them.";
   return [
     "You are the idle-reflection organizer for a Pi Roam Workbench Bot. You run in an isolated one-shot session; the host parses your reply as JSON and persists it. Do not ask questions.",
     "",
@@ -418,6 +453,7 @@ export function buildReflectionPrompt(input: ReflectionModelInput): string {
     "4. If an existing convention looks outdated or conflicts with newer evidence, add a conflict: {\"type\":\"conflict\",\"conventionEventId\":<id or null>,\"conventionExcerpt\":\"<existing convention wording>\",\"suspicion\":\"<why it may be outdated>\",\"evidenceEventIds\":[...]}.",
     "5. episodes is normally [] (chat is already segmented). Add one only for a distinct titled segment: {\"kind\":\"chat_segment\",\"title\":\"...\",\"summary\":\"...\",\"startEventId\":N,\"endEventId\":M}.",
     "6. Do NOT copy or repeat the read-only `## Conventions` reference block below into `cognition` (the `cognitionMarkdown` value): `cognitionMarkdown` holds only `# Cognition` facts/observations, never conventions. Omit the `## Conventions (read-only reference — never modify)` section entirely from your reply.",
+    languageRule,
     "",
     "## Current cognition.md",
     input.currentCognition.length > 0 ? input.currentCognition : "(none)",
@@ -544,8 +580,19 @@ export function buildChatSegmentPrompt(input: ChatSegmentModelInput): string {
   const lines = input.events
     .slice(0, 120)
     .map((event) => `- [#e${event.id}] ${event.actor}/${event.kind}: ${oneShotExcerpt(event.content, 400)}`);
+  const language = promptConversationLanguage(
+    input.events
+      .filter((event) => event.actor === "user" || event.kind === "bookmark")
+      .map((event) => event.content),
+    input.events.map((event) => event.content).join("\n"),
+  );
+  const languageRule =
+    language === "zh"
+      ? "语言一致：用中文撰写 title 和 summary。"
+      : "Language consistency: write the title and summary in English.";
   return [
     "Summarize one chat segment of a Pi Roam Workbench Bot conversation. Reply with ONLY one JSON object: {\"title\": \"<short high-signal title>\", \"summary\": \"<2-4 sentence factual summary: what the user asked, what was decided/done, open items>\"}. No markdown fences.",
+    languageRule,
     "",
     ...lines,
   ].join("\n");
@@ -1354,14 +1401,52 @@ export class WorkbenchServer implements WorkbenchBridge {
       briefEvent: row.brief_event,
     }));
     const events = memory.listRecentEvents(12);
-    const userEvents = events.filter((event) => event.actor === "user" && event.kind === "message");
-    const latestUser = userEvents[userEvents.length - 1];
     // §4.1: handoff narratives never surface raw `<sender …/>` tags
     // (the stored event content itself is untouched).
     const truncate = (text: string, max = 160): string => {
       const clean = stripSenderTags(text);
       return clean.length > max ? `${clean.slice(0, max)}…` : clean;
     };
+    const flatten = (text: string): string => truncate(text.replace(/\s+/g, " ").trim());
+    // PR #18 §1: deterministic goal/decisions — cognition focus bullets,
+    // then dedicated newest-user-message / since-rollover-bookmark
+    // queries (never the mixed 12-event window), then cognition
+    // decision bullets / newest chat-segment summary. Caller-supplied
+    // fields still win via the caller's merge order.
+    const cognition = memory.readCognition();
+    const goalBullets = extractCognitionBullets(
+      cognition,
+      ["Current focus", "当前重点", "当前目标"],
+      3,
+    )
+      .map((bullet) => flatten(bullet))
+      .filter((bullet) => bullet.length > 0);
+    let currentGoal = goalBullets.length > 0 ? goalBullets.join("；") : "";
+    if (currentGoal.length === 0) {
+      const latestUser = memory.listRecentUserMessages(1)[0];
+      if (latestUser) currentGoal = flatten(latestUser.content);
+    }
+    if (currentGoal.length === 0) {
+      const episodes = memory.listEpisodes({ botId: memory.botId, limit: 50 });
+      const segment = episodes.find(
+        (episode) =>
+          episode.kind === "chat_segment" && stripSenderTags(episode.summary).trim().length > 0,
+      );
+      if (segment) currentGoal = flatten(segment.summary);
+    }
+    const bookmarks = memory
+      .listBookmarksSinceLastRollover(5)
+      .map((event) => ({ text: flatten(event.content), eventId: event.id }))
+      .filter((decision) => decision.text.length > 0);
+    // Bookmarks render with their `[#e<id>]` anchor; cognition bullets
+    // carry their own inline anchors in text and stay text-only.
+    const decisionInput: StewardInput["keyDecisions"] =
+      bookmarks.length > 0
+        ? bookmarks
+        : extractCognitionBullets(cognition, ["Decisions", "关键决定", "决定"], 5)
+            .map((bullet) => flatten(bullet))
+            .filter((text) => text.length > 0)
+            .map((text) => ({ text }));
     return {
       verbatimConventions,
       ...(runningAgents.length > 0 ? { runningAgents } : {}),
@@ -1373,16 +1458,9 @@ export class WorkbenchServer implements WorkbenchBridge {
             nextStep: `等执行 Agent ${active[0]?.exec_id} 回报后继续`,
           }
         : {}),
-      ...(latestUser
-        ? { currentGoal: truncate(latestUser.content.replace(/\s+/g, " ").trim()) }
-        : {}),
-      ...(userEvents.length > 0
-        ? {
-            keyDecisions: userEvents.slice(-3).map((event) => ({
-              text: truncate(event.content.replace(/\s+/g, " ").trim()),
-              eventId: event.id,
-            })),
-          }
+      ...(currentGoal.length > 0 ? { currentGoal } : {}),
+      ...(decisionInput !== undefined && decisionInput.length > 0
+        ? { keyDecisions: decisionInput }
         : {}),
       ...(events.length > 0 ? { evidenceAnchors: events.slice(-5).map((event) => event.id) } : {}),
     };
@@ -1465,6 +1543,19 @@ export class WorkbenchServer implements WorkbenchBridge {
     const { bot, memory } = this.memoryFor(botId);
     const nowMs = options.nowMs ?? this.clockFn();
     const manual = options.trigger === "manual";
+    // PR #18 §3: a manual pass is visibly `running` from its very
+    // start (before segmentation), so a second 立即整理 click / status
+    // poll never shows the stale previous terminal status.
+    if (manual) {
+      try {
+        memory.recordReflectionStatus({
+          status: "running",
+          reason: "Reflection in progress",
+        });
+      } catch {
+        // Status recording is best-effort against a broken store.
+      }
+    }
     try {
       await memory.segmentChat({
         force: manual,
@@ -1499,6 +1590,16 @@ export class WorkbenchServer implements WorkbenchBridge {
       ? pending.events > 0 || pending.episodes > 0
       : pending.episodes > 0 || pending.bookmarks > 0;
     if (!hasReflectTrigger) {
+      // PR #18 §3: a manual click with nothing new must still end in a
+      // terminal status — never leave the `running` recorded above
+      // stuck. Idle passes keep their previous recorded status.
+      if (manual) {
+        try {
+          memory.recordReflectionStatus({ status: "idle", reason: "No new events" });
+        } catch {
+          // Best-effort status write; the view below still reports truth.
+        }
+      }
       return await this.reflectionStatusViewFor(bot, memory);
     }
     if (!manual) {
@@ -1526,6 +1627,17 @@ export class WorkbenchServer implements WorkbenchBridge {
     } catch (error) {
       // The engine already recorded `failed` + reason; keep it for the timer path.
       this.lastMemoryLoopError = error instanceof Error ? error : new Error(errorMessage(error));
+    }
+    // PR #18 §3 backstop: a manual pass whose engine no-ops without
+    // recording a status must not strand the opening `running`.
+    if (manual) {
+      try {
+        if (memory.getReflectionState().status === "running") {
+          memory.recordReflectionStatus({ status: "idle", reason: "No new events" });
+        }
+      } catch {
+        // Best-effort status write.
+      }
     }
     return await this.reflectionStatusViewFor(bot, memory);
   }
@@ -1590,13 +1702,8 @@ export class WorkbenchServer implements WorkbenchBridge {
   private async resolveOneShotModel(
     bot: BotRecord,
   ): Promise<{ hostModel: string | SessionModelChoice; runnerModel: string; label: string } | null> {
-    const usableName = (value: string | null | undefined): string | null => {
-      if (typeof value !== "string") return null;
-      const trimmed = value.trim();
-      const slash = trimmed.indexOf("/");
-      return slash > 0 && slash < trimmed.length - 1 ? trimmed : null;
-    };
-    const fromName = usableName(bot.reflectModel) ?? usableName(bot.mainModel);
+    const fromName =
+      usableProviderModelName(bot.reflectModel) ?? usableProviderModelName(bot.mainModel);
     if (fromName !== null) {
       return { hostModel: fromName, runnerModel: fromName, label: fromName };
     }
@@ -2263,7 +2370,6 @@ export class WorkbenchServer implements WorkbenchBridge {
     }
     const explicitModel =
       typeof input.model === "string" && input.model.trim().length > 0 ? input.model.trim() : null;
-    const model = explicitModel ?? this.defaultDelegationModel(bot, workspace, role);
     const session = this.requireBotSession(memory, bot.botId);
     const botSession = bot.sessionId ?? sessionId;
 
@@ -2279,6 +2385,14 @@ export class WorkbenchServer implements WorkbenchBridge {
       throw new Error(prohibition.message);
     }
 
+    // PR #18 §5: resolve the model BEFORE persisting the brief —
+    // explicit → workspace role default (research uses the dev
+    // default) → bot.mainModel → parent session's selected choice
+    // (raw object through to the host) → no_model. The resolved label
+    // (+ choice object) is stored in the brief meta so crash recovery
+    // reuses exactly the same model.
+    const resolvedModel = await this.resolveDelegationModel(bot, workspace, role, explicitModel);
+
     // PR-13 lifecycle logging: the dispatch-start `agent_task` event
     // carries scope/workspace/bot/session, is secret-redacted by the
     // append path, and dedupes on (session, exec_id) so a retried
@@ -2292,7 +2406,16 @@ export class WorkbenchServer implements WorkbenchBridge {
       workspaceId,
       scope: "bot",
       dedupeKey: `agent_task:${botSession}:${execId}`,
-      meta: { exec_id: execId, role, workspaceId, model },
+      meta: {
+        exec_id: execId,
+        role,
+        workspaceId,
+        model: resolvedModel?.label ?? null,
+        ...(resolvedModel !== null && typeof resolvedModel.hostModel === "object"
+          ? { modelChoice: resolvedModel.hostModel }
+          : {}),
+        ...(resolvedModel === null ? { noModel: true } : {}),
+      },
     });
     const delegation = memory.createDelegation({
       execId,
@@ -2303,6 +2426,21 @@ export class WorkbenchServer implements WorkbenchBridge {
       briefEvent: briefEvent.id,
       dispatchedPart: session.part,
     });
+    if (resolvedModel === null) {
+      // Fail cleanly: terminal `failed` row, NO execution session is
+      // created for a delegation that cannot run.
+      const reason =
+        "no_model: no resolvable delegation model (explicit model, workspace role default, bot mainModel, and parent session selection are all unavailable)";
+      this.delegationErrors.set(execId, reason);
+      const finished = memory.finishDelegation(execId, {
+        status: "failed",
+        content: reason,
+        title: `Delegation ${execId} failed`,
+        summary: conciseDelegationSummary(reason),
+      });
+      const current = finished.delegation ?? memory.getDelegation(execId) ?? delegation;
+      return this.delegationView(memory, current, reason);
+    }
     const error = await this.dispatchDelegation(memory, delegation);
     const current = memory.getDelegation(delegation.exec_id) ?? delegation;
     return this.delegationView(memory, current, error);
@@ -3471,7 +3609,25 @@ export class WorkbenchServer implements WorkbenchBridge {
           execSession = (await sessionHost.findSessionByName(execName)) || undefined;
         }
         if (execSession === undefined) {
-          const model = this.resolvedModelForDelegation(memory, current, bot, workspace);
+          const model = await this.resolvedModelForDelegation(memory, current, bot, workspace);
+          if (model === null) {
+            // PR #18 §5: no resolvable model — terminal-fail the row
+            // instead of creating a session that cannot run.
+            const reason =
+              "no_model: no resolvable delegation model (explicit model, workspace role default, bot mainModel, and parent session selection are all unavailable)";
+            this.delegationErrors.set(current.exec_id, reason);
+            try {
+              memory.finishDelegation(current.exec_id, {
+                status: "failed",
+                content: reason,
+                title: `Delegation ${current.exec_id} failed`,
+                summary: conciseDelegationSummary(reason),
+              });
+            } catch {
+              // A raced cancel/terminal wins; the reason still surfaces.
+            }
+            return reason;
+          }
           const made = await sessionHost.makeWorkspace({
             name: execName,
             model,
@@ -3634,30 +3790,87 @@ export class WorkbenchServer implements WorkbenchBridge {
     workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
     role: DelegationRole,
   ): string | null {
-    if (role === "dev" && workspace.defaultDevModel) return workspace.defaultDevModel;
-    if (role === "review" && workspace.defaultReviewModel) return workspace.defaultReviewModel;
-    return bot.mainModel ?? null;
+    const main = usableProviderModelName(bot.mainModel);
+    // PR #18 QA: `review` checks ONLY its own workspace default — it
+    // never falls through to `defaultDevModel`; unset/unusable goes
+    // straight to `bot.mainModel`. Only dev/research use the dev default.
+    if (role === "review") {
+      return usableProviderModelName(workspace.defaultReviewModel) ?? main;
+    }
+    return usableProviderModelName(workspace.defaultDevModel) ?? main;
   }
 
-  /** The model resolved at dispatch: the brief event's recorded choice wins (exact recovery), else current defaults. */
-  private resolvedModelForDelegation(
+  /**
+   * Async delegation model resolution (PR #18 §5), mirroring
+   * `resolveOneShotModel`: explicit model → workspace role default
+   * (research uses the dev default) → `bot.mainModel` → parent Bot
+   * session's selected choice (raw object for `makeWorkspace`) →
+   * `null` (callers fail `no_model` and create no session).
+   */
+  private async resolveDelegationModel(
+    bot: BotRecord,
+    workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
+    role: DelegationRole,
+    explicitModel: string | null,
+  ): Promise<{ hostModel: string | SessionModelChoice; label: string } | null> {
+    // Every string candidate must be a usable `provider/model` name;
+    // bare strings are skipped down the chain (PR #18 QA).
+    const explicit = usableProviderModelName(explicitModel);
+    if (explicit !== null) return { hostModel: explicit, label: explicit };
+    const fallback = usableProviderModelName(this.defaultDelegationModel(bot, workspace, role));
+    if (fallback !== null) return { hostModel: fallback, label: fallback };
+    const info = await this.sessionModelInfoFor(bot).catch(() => undefined);
+    const choice = normalizeSessionModelChoice(info?.choice);
+    if (choice !== null) {
+      return { hostModel: choice, label: `${choice.provider}/${choice.model}` };
+    }
+    return null;
+  }
+
+  /** Stored resolved-model label from a brief event's meta (PR #18 §5). */
+  private delegationModelLabel(memory: Memory, delegation: DelegationRecord): string | null {
+    const briefEvent = memory.getEvent(delegation.brief_event);
+    if (!briefEvent) return null;
+    try {
+      const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown; modelChoice?: unknown };
+      const choice = normalizeSessionModelChoice(meta.modelChoice);
+      if (choice !== null) return `${choice.provider}/${choice.model}`;
+      return usableProviderModelName(meta.model);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The model resolved at dispatch (PR #18 §5): the brief event's
+   * recorded choice object wins (exact crash recovery), else its
+   * recorded label, else a fresh resolution for legacy rows whose
+   * stored model was `null`.
+   */
+  private async resolvedModelForDelegation(
     memory: Memory,
     delegation: DelegationRecord,
     bot: BotRecord | undefined,
     workspace: { defaultDevModel: string | null; defaultReviewModel: string | null },
-  ): string | null {
+  ): Promise<string | SessionModelChoice | null> {
     const briefEvent = memory.getEvent(delegation.brief_event);
     if (briefEvent) {
       try {
-        const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown };
-        if (typeof meta.model === "string" && meta.model.trim().length > 0) return meta.model.trim();
-        if (meta.model === null) return null;
+        const meta = JSON.parse(briefEvent.meta_json) as { model?: unknown; modelChoice?: unknown };
+        const choice = normalizeSessionModelChoice(meta.modelChoice);
+        if (choice !== null) return choice;
+        const stored = usableProviderModelName(meta.model);
+        if (stored !== null) return stored;
+        // meta.model null or a bare non-`provider/model` string is not
+        // a usable stored model: fall through to a fresh resolution
+        // below instead of dispatching a session that cannot run.
       } catch {
-        // Fall through to current registry defaults.
+        // Fall through to a fresh resolution.
       }
     }
     if (!bot) return null;
-    return this.defaultDelegationModel(bot, workspace, delegation.role);
+    const resolved = await this.resolveDelegationModel(bot, workspace, delegation.role, null);
+    return resolved?.hostModel ?? null;
   }
 
   private delegationView(
@@ -3685,6 +3898,7 @@ export class WorkbenchServer implements WorkbenchBridge {
       workspaceId: delegation.workspace_id,
       execSession: delegation.exec_session,
       role: delegation.role,
+      model: this.delegationModelLabel(memory, delegation),
       status: delegation.status,
       briefEvent: delegation.brief_event,
       resultEvent: delegation.result_event,

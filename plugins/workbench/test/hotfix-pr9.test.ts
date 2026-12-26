@@ -260,7 +260,7 @@ describe("PR #9: PartSelf release lifecycle (no cross-instance handle caching)",
     try {
       server.registerSessionHost(host1.host);
       server.store.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: projectDir });
-      server.store.registerBot({ botId: "bot-one", name: "One", workspaceId: "ws-a" });
+      server.store.registerBot({ botId: "bot-one", name: "One", workspaceId: "ws-a", mainModel: "acme/main" });
       const bot1 = await server.ensureBotSession("bot-one");
       assert.ok(bot1.sessionId);
       const delegation = await server.delegateToAgent(bot1.sessionId!, { role: "dev", brief: "do the thing" });

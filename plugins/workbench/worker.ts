@@ -364,6 +364,8 @@ const delegationViewSchema = {
     workspaceId: schemaString,
     execSession: schemaStringOrNull,
     role: { type: "string", enum: ["dev", "review", "research"] },
+    // PR #18 §5: optional resolved-model label (declared, never required).
+    model: schemaStringOrNull,
     status: schemaString,
     briefEvent: schemaInteger,
     resultEvent: schemaIntegerOrNull,
