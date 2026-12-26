@@ -1535,6 +1535,13 @@ export function WorkbenchAppWrapper(props: unknown, deps: WebWrapperDeps = {}): 
 
   const selectAgentByRecord = (sessionRecordId: string): void => {
     setEditingCognition(false);
+    // PR #20: switching to a Workspace Agent session must also drop
+    // any armed archive confirmation (sub-agent and Agent-session
+    // alike), exactly like `selectBot`/`onSelectWorker` — otherwise
+    // a stale armed confirmation resurfaces if selection falls back
+    // to a Bot whose task card still shows it.
+    setConfirmingArchiveExecId(null);
+    setConfirmingArchiveFor(null);
     setSelection({ kind: "agent", workspaceId: agentRecord?.workspaceId ?? "", sessionRecordId });
     // Resolve the owning workspace from the snapshot (selection carries it
     // for breadcrumb/context; `selectedAgentSession` matches by record id).

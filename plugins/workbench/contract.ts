@@ -780,6 +780,13 @@ export interface WorkbenchExecView {
   status: DelegationStatus;
   delivered: boolean;
   createdAt: number;
+  /**
+   * PR #20: epoch-ms when the delegation reached a terminal state
+   * (completion time); null while active. Archived task cards show
+   * this (falling back to `createdAt`), never the archive time.
+   * Optional so older fixtures/views without it stay valid.
+   */
+  endedAt?: number | null | undefined;
   /** PR #19: optional human-readable sub-agent name; null when unnamed. */
   name: string | null;
   /** PR #19: resolved model label (same source as `DelegationView.model`). */

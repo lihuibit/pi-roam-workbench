@@ -159,6 +159,7 @@ describe("PR #19 delegate_to_agent name + views", () => {
       assert.equal(exec?.name, "月度预算 开发");
       assert.equal(exec?.model, "acme/chosen");
       assert.equal(exec?.archivedAt, null);
+      assert.equal(exec?.endedAt, null, "running exec view carries endedAt null (PR #20)");
     } finally {
       tmp.cleanup();
     }
@@ -184,6 +185,15 @@ describe("PR #19 delegate_to_agent name + views", () => {
       tmp.fakeHost.controlFor(delegated.execSession ?? "").setAnswerText("reviewed");
       setBotIdle(tmp, botSession);
       await tmp.server.reconcileDelegations();
+      const snapAfterDone = await tmp.server.workbenchSnapshot();
+      const execAfterDone = snapAfterDone.workspaces[0]?.bots[0]?.executions.find(
+        (e) => e.execId === delegated.execId,
+      );
+      assert.equal(
+        typeof execAfterDone?.endedAt,
+        "number",
+        "terminal exec view carries endedAt from the delegation row (PR #20)",
+      );
 
       const archived = (await callTool(worker, "archive_delegation", { execId: delegated.execId }, botSession)) as DelegationView;
       assert.equal(archived.status, "done");

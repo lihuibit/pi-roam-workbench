@@ -55,6 +55,8 @@ import serverFacetDefault, {
   buildProductionWorkbenchServer,
   createDefaultServerFacet,
   createServerFacet,
+  isReleasedHandleError,
+  sessionHostForPartSelf,
 } from "../server.ts";
 import { WorkbenchStore } from "../store.ts";
 import {
@@ -1282,6 +1284,251 @@ describe("real chord setUp/contractData verification (peer installed)", () => {
         assert.deepEqual(hostErrors, []);
       } finally {
         await hostB?.close().catch(() => undefined);
+        await hostA?.close().catch(() => undefined);
+        await chordStore?.close(BG).catch(() => undefined);
+        rmSync(dataDir, { recursive: true, force: true });
+        rmSync(projectDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "PR #20: a captured host reports not alive (or released-classified errors) after its Served instance ends on real chord",
+    {
+      skip:
+        realChord === null || piRoamPeer === null || piRoamServerPeer === null || piRoamSessionsPeer === null,
+      timeout: 30_000,
+    },
+    async () => {
+      // Real-peer probe (PR #20 §1.3/§4.7), verified during
+      // development in /tmp/pi-roam-probe on
+      // @earendil-works/pi-roam@1.11.0: after the Served instance
+      // ends (host close here), the captured `Things` reference's
+      // `state.value` flips to
+      // `{ kind: "ended", error: { code: "released", reason: "ended",
+      // message: "pi.things.things: ended" } }` and calls reject
+      // with `code: "released"` — while the `ServerRuntime`
+      // registry handle's `.value` KEEPS returning the runtime
+      // (the stale-instance bug). This test asserts the captured
+      // host observes the release via `isAlive()`, falling back to
+      // released-error classification if state were unobservable.
+      const chord = (await import(realChord!.indexUrl)) as {
+        createHost(options: Record<string, unknown>): {
+          load(facets: unknown[], context: unknown): Promise<{ failed: Array<{ plugin: string }> }>;
+          get(type: unknown, params: unknown, context: unknown): Promise<unknown>;
+          close(): Promise<void>;
+        };
+        defineFacet(setup: (host: { serve(type: unknown, impl: unknown): void }, self: unknown) => void): {
+          setup: (host: never, self: never) => void;
+        };
+      };
+      const peer = piRoamPeer as unknown as {
+        Server(): unknown;
+        BACKGROUND_CONTEXT: object;
+        constant(value: unknown): unknown;
+        plugin(name: string): {
+          table(name: string, declaration: Record<string, unknown>): unknown;
+        };
+        str(): unknown;
+        query(table: unknown): { where(predicate: (row: any) => unknown): unknown };
+        eq(left: unknown, right: unknown): unknown;
+        openStore(backend: unknown, context: unknown): Promise<{ close(context: unknown): Promise<void> }>;
+        sqliteBackend(database: unknown): unknown;
+        openNodeSqliteDatabase(path: string): Promise<unknown>;
+      };
+      const BG = peer.BACKGROUND_CONTEXT;
+
+      const dataDir = mkdtempSync(join(tmpdir(), "pi-workbench-pr20-"));
+      const projectDir = mkdtempSync(join(tmpdir(), "pi-workbench-pr20-proj-"));
+      const BOT_SESSION = "bot-session-pr20";
+      const seedStore = new WorkbenchStore({ dataDir });
+      seedStore.registerWorkspace({ workspaceId: "ws-a", name: "A", dir: projectDir });
+      seedStore.registerBot({ botId: "planner", name: "planner", workspaceId: "ws-a", mainModel: "acme/dev-1" });
+      seedStore.bindBotSessionId("planner", BOT_SESSION);
+      seedStore.close();
+
+      // Real-shaped fake Things (same enumeration as MF1: real chord
+      // validates the whole implementation at raise time).
+      const thingsImpl: Record<string, unknown> = {
+        restoring: peer.constant(false),
+        stuckRestore: peer.constant(null),
+      };
+      const KeptRows = peer.plugin("lihui.workbench.pr20-test").table("kept", {
+        version: 1,
+        columns: {
+          thing: peer.str(),
+          kind: peer.str(),
+          keeper: peer.str(),
+          layer: peer.str(),
+          file: peer.str(),
+        },
+        key: ["thing"],
+      });
+      {
+        const entry = realpathSync(fileURLToPath(import.meta.resolve("@earendil-works/pi-roam/v1/server")));
+        const dts = readFileSync(join(dirname(entry), "..", "..", "things", "contract.server.d.ts"), "utf8");
+        const start = dts.indexOf("export declare const Things:");
+        const rest = dts.slice(start);
+        const end = rest.indexOf("\nexport declare const", 1);
+        const slice = end > 0 ? rest.slice(0, end) : rest;
+        const methodNames = [
+          ...slice.matchAll(/readonly (\w+): import\("@earendil-works\/pi-roam\/v1"\)\.Method/g),
+        ].map((match) => match[1]);
+        assert.ok(methodNames.length > 10, "Things contract methods enumerated from the installed peer");
+        for (const name of methodNames) {
+          if (name === undefined) continue;
+          thingsImpl[name] = async () => {
+            throw new Error(`fake Things.${name} not implemented`);
+          };
+        }
+      }
+      const fakeThings = {
+        ...thingsImpl,
+        pi: async () => "pi-ws-pr20",
+        makeWorkspace: async (args: Record<string, unknown>) => ({
+          workspace: `sess-pr20-${String(args.name)}`,
+        }),
+      };
+      const fakeRoot = {
+        get: async (contract: unknown, params: Record<string, string>) => {
+          const name = (contract as { name?: unknown })?.name;
+          void params;
+          if (name === "pi.things.one") {
+            return { thing: { value: "machine-pr20" } };
+          }
+          if (name === "pi.things.workspace") {
+            return {
+              children: {
+                watch: async () => ({
+                  value: { rows: [] },
+                  stop: () => undefined,
+                }),
+              },
+            };
+          }
+          throw new Error(`unexpected root contract ${String(name)}`);
+        },
+      };
+      const fakeRuntime = {
+        host: { root: async (fn: (root: unknown) => Promise<unknown>) => fn(fakeRoot) },
+        dataDir,
+      };
+
+      const capturedHosts: Array<ReturnType<typeof sessionHostForPartSelf>> = [];
+      const hostErrors: string[] = [];
+      const onError = (error: { error?: { message?: string }; message?: string }): void => {
+        hostErrors.push(error.error?.message ?? error.message ?? "host error");
+      };
+      let hostA: Awaited<ReturnType<typeof chord.createHost>> | undefined;
+      let chordStore: { close(context: unknown): Promise<void> } | undefined;
+      try {
+        const openNodeSqliteDatabase = (
+          piRoamServerPeer as unknown as { openNodeSqliteDatabase?: (path: string) => Promise<unknown> }
+        ).openNodeSqliteDatabase;
+        assert.equal(typeof openNodeSqliteDatabase, "function", "peer openNodeSqliteDatabase present");
+        chordStore = await peer.openStore(
+          peer.sqliteBackend(await openNodeSqliteDatabase!(join(dataDir, "chord-store.sqlite"))),
+          BG,
+        );
+        hostA = chord.createHost({
+          address: peer.Server(),
+          principal: { kind: "host-a" },
+          onError,
+          readyTimeout: 5000,
+          store: chordStore,
+        });
+        const providersFacet = chord.defineFacet((host) => {
+          host.serve(ServerRuntimeToken, { compose: () => fakeRuntime });
+          host.serve(piRoamServerPeer!.OneThing, () => ({ thing: peer.constant("machine-pr20") }));
+          host.serve(piRoamServerPeer!.Things, (_params: unknown, self: any) => {
+            const rows = self.table(KeptRows);
+            return {
+              ...fakeThings,
+              kept: self.queries(
+                rows,
+                {
+                  map: (row: { thing: string; kind: string; keeper: string; layer: string; file: string }) => ({
+                    thing: row.thing,
+                    kind: row.kind,
+                    kept: { keeper: row.keeper, layer: row.layer, file: row.file },
+                  }),
+                },
+                {
+                  ofKeeper: ({ keeper }: { keeper: string }) =>
+                    peer.query(KeptRows).where((row: any) => peer.eq(row.keeper, keeper)),
+                },
+              ),
+            };
+          });
+        });
+        const serverLoad = await hostA.load(
+          [
+            { name: "lihui.workbench.providers", facet: providersFacet },
+            {
+              name: "lihui.workbench.server",
+              facet: createDefaultServerFacet({
+                dataDir,
+                delegationReconcileIntervalMs: 0,
+                idleSweepIntervalMs: 0,
+                memoryLoopIntervalMs: 0,
+                sessionHostForSelf: (self) => {
+                  const sessionHost = sessionHostForPartSelf(self);
+                  capturedHosts.push(sessionHost);
+                  return sessionHost;
+                },
+              }),
+            },
+          ],
+          BG,
+        );
+        assert.deepEqual(serverLoad.failed, []);
+
+        // Mounting the bridge instance runs its factory, which
+        // captures this instance's host from its PartSelf.
+        await hostA.get(WorkbenchBridgeContract, { session: BOT_SESSION }, BG);
+        const captured = capturedHosts.filter((h) => h !== undefined);
+        assert.ok(captured.length >= 1, "the Served instance built and captured its session host");
+        const sessionHost = captured[captured.length - 1]!;
+        assert.equal(sessionHost.isAlive?.(), true, "host alive while its instance is mounted");
+        const made = await sessionHost.makeWorkspace({
+          name: "pr20-probe",
+          model: null,
+          location: projectDir,
+          shared: false,
+        });
+        assert.ok(made.sessionId, "makeWorkspace works on the live instance");
+
+        // End the instance (host close ends every served instance
+        // on it, releasing their captured handles).
+        await hostA.close();
+        hostA = undefined;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+
+        let aliveAfter: boolean | undefined;
+        try {
+          aliveAfter = sessionHost.isAlive?.();
+        } catch {
+          aliveAfter = false;
+        }
+        let errorAfter: unknown;
+        try {
+          await sessionHost.makeWorkspace({
+            name: "pr20-probe-after",
+            model: null,
+            location: projectDir,
+            shared: false,
+          });
+        } catch (error) {
+          errorAfter = error;
+        }
+        assert.ok(
+          aliveAfter === false || isReleasedHandleError(errorAfter),
+          `captured host must observe the release (alive=${String(aliveAfter)}, error=${errorMessageOf(errorAfter)})`,
+        );
+        function errorMessageOf(error: unknown): string {
+          return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        }
+      } finally {
         await hostA?.close().catch(() => undefined);
         await chordStore?.close(BG).catch(() => undefined);
         rmSync(dataDir, { recursive: true, force: true });

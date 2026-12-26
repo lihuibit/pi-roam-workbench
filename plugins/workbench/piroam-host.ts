@@ -37,7 +37,16 @@
 // later call throws "pi.things.things: released". The production
 // facet builds a fresh host per instance (see `server.ts`);
 // `isAlive()` lets the shared server prune a released instance's host
-// and fall back to any currently alive instance's host.
+// and fall back to any currently alive instance's host. NOTE (PR #20,
+// verified on the real Chord peer): the `ServerRuntime` registry
+// value does NOT signal release — `self.registry(ServerRuntime)`
+// keeps returning the last/current host-wide runtime even after a
+// Served instance ends — whereas the captured `Things` (and
+// `ThisDevice`) references DO: their `ref.state.value` flips to
+// `{ kind: "ended", error: { code: "released", … } }` and calls on
+// them reject with a released-handle error. `isAlive()` therefore
+// probes the reference states (plus the registry getter as an
+// additional signal) and never relies on the registry alone.
 
 import * as piRoamEnvironmentsModule from "@earendil-works/pi-roam/v1/environments";
 import * as piRoamServerModule from "@earendil-works/pi-roam/v1/server";
@@ -314,6 +323,68 @@ function watchRows(value: unknown): Array<Record<string, unknown>> {
   if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
   const rows = (value as { rows?: unknown })?.rows;
   return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : [];
+}
+
+/**
+ * Whether `error` is a released-handle failure (PR #20): a chord
+ * handle captured from a Served instance that has since unmounted
+ * rejects with a `ChordError` carrying `code: "released"` (message
+ * e.g. `pi.things.things: ended` on Pi Roam 1.11) — older spellings
+ * name it in the message (`pi.things.things: released`). Either
+ * signal classifies it; anything else is not a release.
+ */
+export function isReleasedHandleError(error: unknown): boolean {
+  if (error === null || error === undefined) return false;
+  if (typeof error === "object" || typeof error === "function") {
+    if ((error as { code?: unknown }).code === "released") return true;
+  }
+  const message =
+    typeof error === "string"
+      ? error
+      : typeof (error as { message?: unknown })?.message === "string"
+        ? ((error as { message: string }).message as string)
+        : "";
+  return /: released\b/.test(message);
+}
+
+/**
+ * Synchronous released-state probe over one captured chord reference
+ * (PR #20): reads `ref.state.value` (the watchable's current
+ * `RefState`) WITHOUT calling any RPC method on the reference.
+ * Definite release only: `ended`, or `failed` whose error (the
+ * `error` field, or the real chord `cause.error` shape) is a
+ * released-handle error. `loading`/`live`, a missing `state`, and a
+ * throwing getter on a fake all read as NOT released, so test fakes
+ * and older shapes keep reporting alive.
+ */
+function refStateLooksReleased(ref: unknown): boolean {
+  try {
+    if (ref === null || (typeof ref !== "object" && typeof ref !== "function")) return false;
+    const holder = (ref as { state?: unknown }).state;
+    if (holder === null || holder === undefined) return false;
+    let stateVal: unknown;
+    try {
+      stateVal = (holder as { value?: unknown }).value;
+    } catch {
+      return false;
+    }
+    if (stateVal === null || typeof stateVal !== "object") {
+      // Tolerate a bare RefState carried directly on `.state`.
+      stateVal = holder;
+    }
+    if (stateVal === null || typeof stateVal !== "object") return false;
+    const record = stateVal as { kind?: unknown; error?: unknown; cause?: unknown };
+    if (record.kind === "ended") return true;
+    if (record.kind === "failed") {
+      if (isReleasedHandleError(record.error)) return true;
+      const cause = record.cause as { error?: unknown } | null | undefined;
+      if (isReleasedHandleError(cause?.error)) return true;
+      if (isReleasedHandleError(cause)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** Build the real Pi Roam `SessionHost` (see module header for the wiring). */
@@ -855,21 +926,59 @@ export function createPiRoamSessionHost(deps: PiRoamSessionHostDeps = {}): Sessi
      * Liveness for the server's dead-host pruning: this host is bound
      * to ONE Served instance's `PartSelf` (captured `Things`/`OneThing`
      * references and the `ServerRuntime` registry handle). Once that
-     * instance unmounts, chord releases those handles — the registry
-     * read (or the getter over the captured handle) then throws
-     * "released", and the host must never be reused. Only plain ids
-     * are cached across calls (`cachedPiWorkspace`, `cachedMachineId`,
-     * `agentThingIds` — strings, not handles), so a live instance's
-     * host stays correct for its whole lifetime.
+     * instance unmounts, chord releases those handles and the host
+     * must never be reused. Only plain ids are cached across calls
+     * (`cachedPiWorkspace`, `cachedMachineId`, `agentThingIds` —
+     * strings, not handles), so a live instance's host stays correct
+     * for its whole lifetime.
+     *
+     * PR #20 — the registry probe alone is NOT a release signal on
+     * real Chord: `self.registry(ServerRuntime)` keeps returning the
+     * last/current host-wide runtime even after a Served instance
+     * ends (verified against the real peer: the captured handle's
+     * `.value` still yields the runtime after the instance ended,
+     * while the captured `Things` reference's `state.value` flips to
+     * `{ kind: "ended", error: { code: "released", … } }`). So this
+     * probe checks the captured references' synchronous
+     * `ref.state.value` IN ADDITION TO the registry getter:
+     * - dead ONLY on a definite released/ended reference state
+     *   (`ended`, or `failed` with a released error) — never on
+     *   `loading`/`live`, a missing `state`, or a throwing fake
+     *   getter (those keep reporting alive);
+     * - the `getServerRuntime` getter throwing stays an additional
+     *   dead signal (older shapes / a getter over a released handle).
      */
     isAlive() {
+      // Captured reference states first (the signal that actually
+      // flips on real Chord release). Read synchronously via
+      // `ref.state.value` — never an RPC call on the reference.
+      try {
+        const things = resolveThings();
+        if (refStateLooksReleased(things)) return false;
+      } catch (error) {
+        if (isReleasedHandleError(error)) return false;
+        // A throwing resolver/getter on a fake or an older shape is
+        // not a release signal: keep probing below.
+      }
+      if (deps.thisDeviceOneThing !== undefined && deps.thisDeviceOneThing !== null) {
+        try {
+          const captured: any = deps.thisDeviceOneThing;
+          if (refStateLooksReleased(captured) || refStateLooksReleased(captured?.thing)) {
+            return false;
+          }
+        } catch {
+          // Same rule as above: a throwing getter keeps the host alive.
+        }
+      }
       // Probe ONLY the captured factory-window handle: reading its
       // `.value` at call time is the one registry access real chord
       // allows outside the factory (a fresh `self.registry()` call
       // there throws even while the instance is perfectly alive —
       // verified against real chord in the MF1/PR#8 suites). When
-      // chord releases the instance, the captured handle's `.value`
-      // getter throws "released" instead of yielding a runtime.
+      // chord releases the instance, an older getter over the
+      // captured handle throws "released" instead of yielding a
+      // runtime; on current Chord the value remains readable, which
+      // is why the reference-state probe above runs first.
       if (deps.getServerRuntime) {
         try {
           void deps.getServerRuntime();

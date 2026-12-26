@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createPiRoamSessionHost } from "../piroam-host.ts";
+import { createPiRoamSessionHost, isReleasedHandleError } from "../piroam-host.ts";
 
 /**
  * Strict `#private`-field regression tests for the Pi Roam 1.10.0
@@ -639,5 +639,114 @@ describe("#private-field binding regression (Pi Roam 1.10.0 hotfix)", () => {
     const location = (world.thingsState.madeArgs[0]?.["input"] as { location?: { location?: { machine?: string } } })
       ?.location?.location;
     assert.equal(location?.machine, "machine-fallback");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #20: `isAlive()` observes the released `Things` reference state
+// (the `ServerRuntime` registry value does NOT signal release on
+// real Chord — it keeps returning the runtime after the instance
+// ends, verified against the real peer).
+// ---------------------------------------------------------------------------
+
+describe("PR #20: isAlive observes released Things reference state", () => {
+  function releasedError(): Error & { code: string } {
+    const error = new Error("pi.things.things: released") as Error & { code: string };
+    error.code = "released";
+    return error;
+  }
+
+  /** A real-shaped Things reference: sync `state.value` watchable + RPC methods. */
+  function fakeThingsRef(initialState: unknown) {
+    const ref = {
+      state: { value: initialState as { kind: string } | undefined },
+      async pi() {
+        if (ref.state.value?.kind === "ended") throw releasedError();
+        return "pi-ws-pr20";
+      },
+      async makeWorkspace() {
+        if (ref.state.value?.kind === "ended") throw releasedError();
+        return { workspace: "sess-pr20" };
+      },
+    };
+    return ref;
+  }
+
+  function hostWithThings(things: unknown, extra: Record<string, unknown> = {}) {
+    return createPiRoamSessionHost({
+      things: things as never,
+      // The registry stays readable forever (the real-Chord bug
+      // shape): only the reference state can signal release.
+      getServerRuntime: () => ({ host: { root: async () => undefined } }) as never,
+      sessionWorkspaceKind: SESSION_KIND,
+      context: () => ({}),
+      ...extra,
+    } as never);
+  }
+
+  it("real-shaped release: state flips to ended while the registry value remains -> not alive", async () => {
+    const things = fakeThingsRef({ kind: "live" });
+    const host = hostWithThings(things);
+    assert.equal(host.isAlive?.(), true, "live reference reads alive");
+    const made = await host.makeWorkspace({ name: "pr20-1", model: null, location: "", shared: false });
+    assert.equal(made.sessionId, "sess-pr20");
+
+    // The Served instance ends: chord flips the reference state and
+    // releases its methods; the registry value is unaffected.
+    things.state.value = { kind: "ended", error: releasedError() } as never;
+    assert.equal(host.isAlive?.(), false, "ended Things state reads dead despite readable registry");
+    await assert.rejects(
+      () => host.makeWorkspace({ name: "pr20-2", model: null, location: "", shared: false }),
+      (error: unknown) => {
+        assert.ok(isReleasedHandleError(error), "the released failure classifies");
+        return true;
+      },
+    );
+  });
+
+  it("failed state with a released cause (real chord shape) reads dead; spec error shape too", () => {
+    const realShape = fakeThingsRef({
+      kind: "failed",
+      cause: { kind: "broken", error: releasedError() },
+    } as never);
+    assert.equal(hostWithThings(realShape).isAlive?.(), false);
+
+    const specShape = fakeThingsRef({ kind: "failed", error: releasedError() } as never);
+    assert.equal(hostWithThings(specShape).isAlive?.(), false);
+  });
+
+  it("loading/live/missing state and a throwing state getter keep the host alive", () => {
+    assert.equal(hostWithThings(fakeThingsRef({ kind: "loading" })).isAlive?.(), true);
+    assert.equal(hostWithThings(fakeThingsRef({ kind: "live" })).isAlive?.(), true);
+    assert.equal(hostWithThings(fakeThingsRef(undefined)).isAlive?.(), true);
+    assert.equal(hostWithThings({ pi: async () => "pi" }).isAlive?.(), true, "no state at all");
+
+    const throwing = {
+      get state(): never {
+        throw new Error("fake getter boom");
+      },
+      pi: async () => "pi",
+      makeWorkspace: async () => ({ workspace: "sess" }),
+    };
+    assert.equal(hostWithThings(throwing).isAlive?.(), true, "a throwing getter is not a release");
+  });
+
+  it("a released ThisDevice OneThing reference also reads dead", () => {
+    const things = fakeThingsRef({ kind: "live" });
+    const thisDevice = { state: { value: { kind: "ended", error: releasedError() } } };
+    const host = hostWithThings(things, { thisDeviceOneThing: thisDevice });
+    assert.equal(host.isAlive?.(), false);
+  });
+
+  it("things supplied as a function is resolved through the same helper for the probe", () => {
+    const things = fakeThingsRef({ kind: "live" });
+    const host = createPiRoamSessionHost({
+      things: () => things as never,
+      getServerRuntime: () => ({}) as never,
+      context: () => ({}),
+    } as never);
+    assert.equal(host.isAlive?.(), true);
+    things.state.value = { kind: "ended", error: releasedError() } as never;
+    assert.equal(host.isAlive?.(), false);
   });
 });
